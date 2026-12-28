@@ -1,0 +1,454 @@
+diff --git a/studio/backend/core/inference/diffusion_device.py b/studio/backend/core/inference/diffusion_device.py
+index 3a1cbb1400d..0fb8e615604 100644
+--- a/studio/backend/core/inference/diffusion_device.py
++++ b/studio/backend/core/inference/diffusion_device.py
+@@ -664,12 +664,24 @@ def _ordinals_without_torch_kernels() -> set[int]:
+         return set()
+ 
+ 
++def _kernels_for_several_arches() -> bool:
++    try:
++        import torch
++
++        from utils.hardware import hardware as hw
++        return bool(hw.IS_ROCM) and len(hw._torch_kernel_pack_arches(torch) or ()) > 1
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def rocm_card_with_torch_kernels() -> Optional[int]:
+     missing = _ordinals_without_torch_kernels()
+-    if not missing:
+-        return None
+-    if 0 not in missing:
+-        return 0
++    # With packs for several arches, installed for unlike cards, the first card may be the smallest.
++    if not _kernels_for_several_arches():
++        if not missing:
++            return None
++        if 0 not in missing:
++            return 0
+     try:
+         import torch
+ 
+diff --git a/studio/backend/tests/test_diffusion_rocm_card_without_kernels.py b/studio/backend/tests/test_diffusion_rocm_card_without_kernels.py
+index ac3bc039648..38b2cae1a4f 100644
+--- a/studio/backend/tests/test_diffusion_rocm_card_without_kernels.py
++++ b/studio/backend/tests/test_diffusion_rocm_card_without_kernels.py
+@@ -103,6 +103,16 @@ def test_a_discrete_card_beats_an_integrated_one_with_more_memory(host):
+     assert dd.auto_cuda_ordinal_for_load() == 1
+ 
+ 
++def test_with_kernels_for_both_cards_the_one_with_more_free_memory_is_used(host, monkeypatch):
++    host(REPORTED, ["gfx1030", "gfx1102"])
++    assert dd.auto_cuda_ordinal_for_load() == 1
++    free = {0: 8 * GIB, 1: 2 * GIB, 2: 24 * GIB}
++    monkeypatch.setattr(sys.modules["torch"].cuda, "mem_get_info", lambda o: (free[o], 16 * GIB))
++    assert dd.auto_cuda_ordinal_for_load() == 0
++    for picked in (0, 1):
++        dd.refuse_card_without_torch_kernels(picked)
++
++
+ def test_no_card_with_kernels_is_refused_with_the_fix(host):
+     from core.inference.video import assert_video_precision_available
+ 
+@@ -116,6 +126,14 @@ def test_no_card_with_kernels_is_refused_with_the_fix(host):
+     assert "UNSLOTH_ROCM_GFX_ARCH=gfx1102" in message
+ 
+ 
++@pytest.mark.parametrize("system,told", [("nt", True), ("posix", False)])
++def test_the_refusal_says_that_windows_ignores_the_override(host, monkeypatch, system, told):
++    host(REPORTED, ["gfx1030"])
++    monkeypatch.setenv("HSA_OVERRIDE_GFX_VERSION", "11.0.0")
++    monkeypatch.setattr(hw, "os", types.SimpleNamespace(name = system, environ = hw.os.environ))
++    assert ("no effect on Windows" in hw.torch_kernels_refusal(0)) is told
++
++
+ def test_image_and_video_preflights_refuse_the_picked_card(host):
+     from core.inference.diffusion import DiffusionBackend
+     from core.inference.video import assert_video_precision_available
+diff --git a/studio/backend/utils/hardware/hardware.py b/studio/backend/utils/hardware/hardware.py
+index 21632268468..6358d0ae7fe 100644
+--- a/studio/backend/utils/hardware/hardware.py
++++ b/studio/backend/utils/hardware/hardware.py
+@@ -7905,6 +7905,8 @@ def torch_kernels_refusal(ordinal: int) -> str:
+         f"{getattr(props, 'name', '') or f'GPU {ordinal}'} ({arch}) cannot run the PyTorch build this "
+         f"Unsloth Studio installed, which has kernels for {built_for} only."
+     )
++    if os.name == "nt" and os.environ.get("HSA_OVERRIDE_GFX_VERSION"):
++        message += " HSA_OVERRIDE_GFX_VERSION has no effect on Windows."
+     if _torch_kernel_pack_arches(torch) is None:
+         return f"{message} Pick another GPU, or reinstall Unsloth Studio for that card."
+     return (
+diff --git a/studio/install_python_stack.py b/studio/install_python_stack.py
+index 005daff099f..95cd28f61bd 100644
+--- a/studio/install_python_stack.py
++++ b/studio/install_python_stack.py
+@@ -1802,6 +1802,107 @@ def _hip_sdk_hipinfo() -> str | None:
+     return None
+ 
+ 
++def _hipinfo_gfx_arches() -> list[str]:
++    hipinfo = _hip_sdk_hipinfo()
++    if not hipinfo:
++        return []
++    result = subprocess.run(
++        [hipinfo],
++        stdout = subprocess.PIPE,
++        stderr = subprocess.DEVNULL,
++        timeout = 10,
++    )
++    # Accept partial output when hipinfo crashes (0xC0000005 on some RDNA 4).
++    text = result.stdout.decode(errors = "replace")
++    return [
++        t.split(":")[0].strip().lower()
++        for t in re.findall(r"(?im)^\s*gcnArchName\s*:\s*(\S+)", text)
++    ]
++
++
++def _windows_amd_adapter_names() -> "list[str] | None":
++    """AMD adapters by marketing name, in WMI's order; None if WMI did not answer."""
++    result = subprocess.run(
++        [
++            "powershell.exe",
++            "-NoProfile",
++            "-NonInteractive",
++            "-Command",
++            "Get-CimInstance Win32_VideoController | Where-Object { "
++            "$_.Name -match 'AMD|Radeon' } | ForEach-Object { "
++            '"$($_.Name)|$($_.ConfigManagerErrorCode)" }',
++        ],
++        stdout = subprocess.PIPE,
++        stderr = subprocess.DEVNULL,
++        timeout = 30,
++        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0),
++    )
++    if result.returncode != 0:
++        return None
++    _all_names, _healthy = [], []
++    for _line in result.stdout.decode(errors = "replace").splitlines():
++        _line = _line.strip()
++        if not _line:
++            continue
++        _nm, _sep, _code = _line.rpartition("|")
++        if not _sep:
++            _nm, _code = _line, "0"
++        _nm = _nm.strip()
++        # Re-apply the vendor filter: a non-AMD adapter would shift the mask index.
++        if not _nm or not re.search(r"AMD|Radeon", _nm, re.IGNORECASE):
++            continue
++        _all_names.append(_nm)
++        if _code.strip() in ("", "0"):
++            _healthy.append(_nm)
++    # Fall back to all adapters: code 45 is routine on muxless laptops.
++    return _healthy or _all_names
++
++
++def _other_windows_cards_without_packs(gfx_arch: "str | None") -> list[str]:
++    """Arches of this PC's other discrete AMD cards that still lack their kernel pack.
++
++    torch numbers the cards in HIP's order, not WMI's, so the card without a pack can be cuda:0 (#27136)."""
++    if not _windows_routes_multiarch(gfx_arch):
++        return []
++    try:
++        arches = _hipinfo_gfx_arches()
++    except Exception:  # noqa: BLE001 - the adapter names can still answer
++        arches = []
++    # hipinfo lists only the cards a mask leaves visible; WMI lists every card.
++    if not arches and not _visible_devices_pinned():
++        try:
++            arches = [_gfx_arch_from_gpu_name(n) for n in _windows_amd_adapter_names() or ()]
++        except Exception:  # noqa: BLE001 - an unreadable host has no known other card
++            return []
++    return [
++        arch
++        for arch in dict.fromkeys(arches)
++        if arch != _bare_gfx(gfx_arch)
++        and arch not in _SHADOWING_INTEGRATED_GFX
++        and _is_windows_multiarch_gfx(arch)
++        and not _multiarch_device_pack_installed(arch)
++    ]
++
++
++def _install_packs_of_other_windows_cards(gfx_arch: "str | None") -> None:
++    others = _other_windows_cards_without_packs(gfx_arch)
++    if not others:
++        return
++    extras = ",".join(f"device-{arch}" for arch in others)
++    if not pip_install_try(
++        f"ROCm kernels for this PC's other AMD GPUs ({', '.join(others)})",
++        "--index-url",
++        _windows_rocm_index_url(gfx_arch),
++        f"torch[{extras}]=={_ROCM_MULTIARCH_TORCH_VERSION}+{_ROCM_MULTIARCH_TAG}",
++        f"torchvision[{extras}]=={_ROCM_MULTIARCH_TORCHVISION_VERSION}+{_ROCM_MULTIARCH_TAG}",
++        constrain = False,
++    ):
++        _safe_print(
++            f"   Warning: no ROCm kernels for {', '.join(others)}; PyTorch runs on {gfx_arch} only. "
++            "Re-run 'unsloth studio update' later to retry."
++        )
++
++
+ def _detect_windows_gfx_arch() -> str | None:
+     _override = os.environ.get("UNSLOTH_ROCM_GFX_ARCH")
+     if _override and _override.strip():
+@@ -1858,61 +1959,16 @@ def _detect_windows_gfx_arch() -> str | None:
+         )
+         return _pick
+ 
+-    hipinfo = _hip_sdk_hipinfo()
+-    if hipinfo:
+-        try:
+-            result = subprocess.run(
+-                [hipinfo],
+-                stdout = subprocess.PIPE,
+-                stderr = subprocess.DEVNULL,
+-                timeout = 10,
+-            )
+-            # Keep partial output if hipinfo crashes (0xC0000005 on some RDNA 4).
+-            text = result.stdout.decode(errors = "replace")
+-            _tokens = [
+-                t.split(":")[0].strip().lower()
+-                for t in re.findall(r"(?im)^\s*gcnArchName\s*:\s*(\S+)", text)
+-            ]
+-            _pick = _dedup_pick(_tokens, mask_resolved = True)
+-            if _pick:
+-                return _pick
+-        except Exception:
+-            pass
++    try:
++        _pick = _dedup_pick(_hipinfo_gfx_arches(), mask_resolved = True)
++        if _pick:
++            return _pick
++    except Exception:
++        pass
+ 
+     try:
+-        result = subprocess.run(
+-            [
+-                "powershell.exe",
+-                "-NoProfile",
+-                "-NonInteractive",
+-                "-Command",
+-                "Get-CimInstance Win32_VideoController | Where-Object { "
+-                "$_.Name -match 'AMD|Radeon' } | ForEach-Object { "
+-                '"$($_.Name)|$($_.ConfigManagerErrorCode)" }',
+-            ],
+-            stdout = subprocess.PIPE,
+-            stderr = subprocess.DEVNULL,
+-            timeout = 30,
+-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0),
+-        )
+-        if result.returncode == 0:
+-            _all_names, _healthy = [], []
+-            for _line in result.stdout.decode(errors = "replace").splitlines():
+-                _line = _line.strip()
+-                if not _line:
+-                    continue
+-                _nm, _sep, _code = _line.rpartition("|")
+-                if not _sep:
+-                    _nm, _code = _line, "0"
+-                _nm = _nm.strip()
+-                # Refilter by vendor: a non-AMD adapter would shift the mask index.
+-                if not _nm or not re.search(r"AMD|Radeon", _nm, re.IGNORECASE):
+-                    continue
+-                _all_names.append(_nm)
+-                if _code.strip() in ("", "0"):
+-                    _healthy.append(_nm)
+-            # Else use all adapters: code 45 is routine on muxless laptops.
+-            _names = _healthy or _all_names
++        _names = _windows_amd_adapter_names()
++        if _names is not None:
+             _tokens = [_a for _a in map(_gfx_arch_from_gpu_name, _names) if _a]
+             # Resolve the mask over the adapter list, not the shorter token list.
+             _sel = _pick_visible_index(len(_names)) if _names else 0
+@@ -4793,7 +4849,11 @@ def _windows_rocm_device_packs_need_dependency_pass() -> bool:
+         return False
+     if not tag.startswith("rocm"):
+         return False
+-    return tag in _ROCM_MULTIARCH_BROKEN_TAGS or not _multiarch_device_pack_installed(gfx_arch)
++    return (
++        tag in _ROCM_MULTIARCH_BROKEN_TAGS
++        or not _multiarch_device_pack_installed(gfx_arch)
++        or bool(_other_windows_cards_without_packs(gfx_arch))
++    )
+ 
+ 
+ def _ensure_rocm_torch() -> "bool | None":
+@@ -4821,6 +4881,8 @@ def _ensure_rocm_torch() -> "bool | None":
+                     and (_version or "").lower().rpartition("+")[2]
+                     not in _ROCM_MULTIARCH_BROKEN_TAGS
+                 )
++                if _torch_ok:
++                    _install_packs_of_other_windows_cards(_marker_gfx)
+         if _torch_ok:
+             _rocm_windows_torch_installed = True
+             return
+@@ -4914,6 +4976,8 @@ def _ensure_rocm_torch() -> "bool | None":
+                     "later to retry ROCm."
+                 )
+                 return
++        if _win_rocm_pin is None:
++            _install_packs_of_other_windows_cards(gfx_arch)
+         # No bitsandbytes on Windows: unsloth/bnb_shim replaces it.
+         _rocm_windows_torch_installed = True
+         return
+diff --git a/tests/studio/install/test_windows_packs_of_every_amd_card_27136.py b/tests/studio/install/test_windows_packs_of_every_amd_card_27136.py
+new file mode 100644
+index 00000000000..782c04758f1
+--- /dev/null
++++ b/tests/studio/install/test_windows_packs_of_every_amd_card_27136.py
+@@ -0,0 +1,153 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++"""On Windows each AMD GPU architecture needs its own kernel pack, so a PC with two different cards needs two (#27136)."""
++
++from __future__ import annotations
++
++import importlib.util
++import sys
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++MODULE_PATH = Path(__file__).resolve().parents[3] / "studio" / "install_python_stack.py"
++SPEC = importlib.util.spec_from_file_location("studio_install_python_stack_27136", MODULE_PATH)
++stack = importlib.util.module_from_spec(SPEC)
++sys.modules[SPEC.name] = stack
++SPEC.loader.exec_module(stack)
++
++# The PC of the report, in WMI's order. torch lists the RX 7600M XT first.
++REPORTED = [
++    "AMD Radeon RX 6950 XT",
++    "AMD Radeon RX 7600M XT",
++    "AMD Radeon(TM) Graphics",
++]
++
++
++@pytest.fixture
++def pc(monkeypatch):
++    for var in (
++        "CUDA_VISIBLE_DEVICES",
++        "HIP_VISIBLE_DEVICES",
++        "ROCR_VISIBLE_DEVICES",
++        "HIP_PATH",
++        "ROCM_PATH",
++        "UNSLOTH_ROCM_GFX_ARCH",
++        "UNSLOTH_ROCM_TORCH_INSTALLED",
++        "UNSLOTH_ROCM_WINDOWS_MIRROR",
++        "UNSLOTH_ROCM_WINDOWS_MULTIARCH_MIRROR",
++        "UNSLOTH_TORCH_INDEX_URL",
++        "UNSLOTH_TORCH_INDEX_FAMILY",
++    ):
++        monkeypatch.delenv(var, raising = False)
++
++    def build(
++        names,
++        packs,
++        hipinfo = None,
++    ):
++        installs = []
++
++        def run(cmd, **_kwargs):
++            if cmd[0] == "hipinfo":
++                out = "".join(f"device# {i}\ngcnArchName: {a}\n" for i, a in enumerate(hipinfo))
++            elif "powershell" in cmd[0]:
++                out = "".join(f"{name}|0\r\n" for name in names)
++            else:
++                out = f"{stack._TORCH_PROBE_MARKER}2.11.0+rocm7.14.0|7.14.60850|\n"
++            text = (
++                _kwargs.get("text") or _kwargs.get("encoding") or _kwargs.get("universal_newlines")
++            )
++            return SimpleNamespace(returncode = 0, stdout = out if text else out.encode(), stderr = "")
++
++        def install(label, *args, **_kwargs):
++            installs.append([a for a in args if a.startswith(("torch", "--force"))])
++            return True
++
++        monkeypatch.setattr(stack, "IS_WINDOWS", True)
++        monkeypatch.setattr(stack, "IS_MACOS", False)
++        monkeypatch.setattr(stack, "NO_TORCH", False)
++        monkeypatch.setattr(stack, "_TORCH_BACKEND", "")
++        monkeypatch.setattr(stack, "_TORCH_RUNTIME_PROBE", None)
++        monkeypatch.setattr(stack, "_has_usable_nvidia_gpu", lambda: False)
++        monkeypatch.setattr(stack, "_hip_sdk_hipinfo", lambda: "hipinfo" if hipinfo else None)
++        monkeypatch.setattr(
++            stack,
++            "_multiarch_device_pack_installed",
++            lambda arch: stack._bare_gfx(arch) in packs,
++        )
++        monkeypatch.setattr(stack.subprocess, "run", run)
++        monkeypatch.setattr(stack, "pip_install_try", install)
++        monkeypatch.setattr("importlib.metadata.version", lambda _name: "2.11.0+rocm7.14.0")
++        return installs
++
++    return build
++
++
++GFX1102_PACKS = [
++    [
++        "torch[device-gfx1102]==2.11.0+rocm7.14.0",
++        "torchvision[device-gfx1102]==0.26.0+rocm7.14.0",
++    ]
++]
++
++
++@pytest.mark.parametrize("from_setup", [False, True])
++def test_the_other_card_gets_its_pack_without_a_new_torch(pc, monkeypatch, from_setup):
++    installs = pc(REPORTED, {"gfx1030"})
++    if from_setup:
++        monkeypatch.setenv("UNSLOTH_ROCM_TORCH_INSTALLED", "1")
++    assert stack._windows_rocm_device_packs_need_dependency_pass()
++    stack._ensure_rocm_torch()
++    assert installs == GFX1102_PACKS
++
++
++def test_an_update_leaves_a_complete_pc_alone(pc):
++    installs = pc(REPORTED, {"gfx1030", "gfx1102"})
++    assert not stack._windows_rocm_device_packs_need_dependency_pass()
++    stack._ensure_rocm_torch()
++    assert installs == []
++
++
++def test_the_named_card_does_not_hide_the_others(pc, monkeypatch):
++    installs = pc(REPORTED, {"gfx1102"})
++    monkeypatch.setenv("UNSLOTH_ROCM_GFX_ARCH", "gfx1102")
++    stack._ensure_rocm_torch()
++    assert [a for call in installs for a in call][0].startswith("torch[device-gfx1030]==")
++
++
++@pytest.mark.parametrize(
++    "names,packs",
++    [
++        (["AMD Radeon RX 6950 XT"], {"gfx1030"}),
++        (["AMD Radeon RX 7900 XTX", "AMD Radeon RX 7900 XT"], {"gfx1100"}),
++        (["AMD Radeon RX 9070 XT", "AMD Radeon 780M Graphics"], {"gfx1201"}),
++        (["AMD Radeon RX 6950 XT", "Radeon RX 580 Series"], {"gfx1030"}),
++    ],
++    ids = ["one card", "two of one kind", "an integrated one", "a card AMD has no pack for"],
++)
++def test_nothing_is_added_for(pc, names, packs):
++    installs = pc(names, packs)
++    assert not stack._windows_rocm_device_packs_need_dependency_pass()
++    stack._ensure_rocm_torch()
++    assert installs == []
++
++
++def test_a_mask_limits_the_packs_to_the_visible_cards(pc, monkeypatch):
++    installs = pc(REPORTED, {"gfx1030"})
++    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
++    stack._ensure_rocm_torch()
++    assert installs == []
++    installs = pc(REPORTED, {"gfx1030"}, hipinfo = ["gfx1030", "gfx1102"])
++    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1,0")
++    stack._ensure_rocm_torch()
++    assert installs == GFX1102_PACKS
++
++
++def test_a_failed_download_keeps_the_working_card(pc, monkeypatch, capsys):
++    pc(REPORTED, {"gfx1030"})
++    monkeypatch.setattr(stack, "pip_install_try", lambda *_a, **_k: False)
++    stack._ensure_rocm_torch()
++    assert stack._rocm_windows_torch_installed
++    assert "PyTorch runs on gfx1030 only" in capsys.readouterr().out
