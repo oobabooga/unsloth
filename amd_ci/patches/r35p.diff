@@ -1,0 +1,626 @@
+diff --git a/studio/backend/core/inference/diffusion_gguf_mmap.py b/studio/backend/core/inference/diffusion_gguf_mmap.py
+index dc3e92823b2..285dd1b15ee 100644
+--- a/studio/backend/core/inference/diffusion_gguf_mmap.py
++++ b/studio/backend/core/inference/diffusion_gguf_mmap.py
+@@ -1,12 +1,14 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
+ 
+-"""GGUF reads are copy-on-write mmap views; off on Windows, where a mapped file cannot be deleted or replaced."""
++"""GGUF reads are copy-on-write mmap views. Windows reads into RAM: a mapped file cannot be deleted or replaced there."""
+ 
+ from __future__ import annotations
+ 
++import functools
+ import inspect
+ import os
++import sys
+ import threading
+ from typing import Any
+ 
+@@ -16,6 +18,7 @@ _STOCK_COPY_LINE = "torch.from_numpy(tensor.data.copy())"
+ _LOCK = threading.Lock()
+ _STATE: dict = {}
+ MAPPED_LOADS: list = []
++_LOCAL = threading.local()
+ 
+ 
+ def gguf_mmap_enabled() -> bool:
+@@ -32,13 +35,85 @@ def _stock_is_copying(fn: Any) -> bool:
+     return _STOCK_COPY_LINE in source
+ 
+ 
++class _ReadStopped(BaseException):
++    """diffusers' load_state_dict answers an Exception by reading the whole file as text."""
++
++
++def _stoppable_load_state_dict(load_state_dict: Any) -> Any:
++    @functools.wraps(load_state_dict)
++    def load(*args: Any, **kwargs: Any) -> Any:
++        outer = getattr(_LOCAL, "stoppable", False)
++        _LOCAL.stoppable = True
++        try:
++            return load_state_dict(*args, **kwargs)
++        except _ReadStopped as stopped:
++            raise stopped.__cause__ from None
++        finally:
++            _LOCAL.stoppable = outer
++
++    load._unsloth_stoppable = True
++    return load
++
++
++def _check_quant_type(name: Any, quant_type: Any) -> None:
++    from diffusers.quantizers.gguf.utils import SUPPORTED_GGUF_QUANT_TYPES
++    if quant_type not in SUPPORTED_GGUF_QUANT_TYPES:
++        _supported_quants_str = "\n".join([str(type) for type in SUPPORTED_GGUF_QUANT_TYPES])
++        raise ValueError(
++            (
++                f"{name} has a quantization type: {str(quant_type)} which is unsupported."
++                "\n\nCurrently the following quantization types are supported: \n\n"
++                f"{_supported_quants_str}"
++                "\n\nTo request support for this quantization type please open an issue here: "
++                "https://github.com/huggingface/diffusers"
++            )
++        )
++
++
++def _threaded_load_gguf_checkpoint(gguf_checkpoint_path, return_tensors = False):
++    """The stock loader's result, BF16 as raw bytes included."""
++    from .diffusion_load_stop import raise_if_load_stopped
++    from .gguf_threaded_read import read_arrays, read_threads
++
++    if not read_threads(gguf_checkpoint_path):
++        return _STATE["stock"](gguf_checkpoint_path, return_tensors)
++    import gguf
++    import torch
++    from diffusers.quantizers.gguf.utils import GGUFParameter
++    from gguf import GGUFReader
++
++    reader = GGUFReader(gguf_checkpoint_path)
++    unquantized = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16)
++    for tensor in reader.tensors:
++        if tensor.tensor_type not in unquantized:
++            _check_quant_type(tensor.name, tensor.tensor_type)
++    try:
++        arrays = read_arrays(gguf_checkpoint_path, reader)
++    except Exception:
++        if getattr(_LOCAL, "stoppable", False):
++            try:
++                raise_if_load_stopped()
++            except Exception as stopped:
++                raise _ReadStopped() from stopped
++        raise
++    parsed_parameters = {}
++    for tensor, array in zip(reader.tensors, arrays):
++        weights = torch.from_numpy(array)
++        parsed_parameters[tensor.name] = (
++            weights
++            if tensor.tensor_type in unquantized
++            else GGUFParameter(weights, quant_type = tensor.tensor_type)
++        )
++    return parsed_parameters
++
++
+ def _mapped_load_gguf_checkpoint(gguf_checkpoint_path, return_tensors = False):
+     stock = _STATE.get("stock")
+     if not gguf_mmap_enabled() and stock is not None:
+         return stock(gguf_checkpoint_path, return_tensors)
+     import gguf
+     import torch
+-    from diffusers.quantizers.gguf.utils import SUPPORTED_GGUF_QUANT_TYPES, GGUFParameter
++    from diffusers.quantizers.gguf.utils import GGUFParameter
+     from gguf import GGUFReader
+ 
+     # "c" = MAP_PRIVATE: writable views, the file is never written.
+@@ -53,17 +128,8 @@ def _mapped_load_gguf_checkpoint(gguf_checkpoint_path, return_tensors = False):
+         quant_type = tensor.tensor_type
+         is_bf16 = bf16 is not None and quant_type == bf16
+         is_gguf_quant = quant_type not in unquantized and not is_bf16
+-        if is_gguf_quant and quant_type not in SUPPORTED_GGUF_QUANT_TYPES:
+-            _supported_quants_str = "\n".join([str(type) for type in SUPPORTED_GGUF_QUANT_TYPES])
+-            raise ValueError(
+-                (
+-                    f"{name} has a quantization type: {str(quant_type)} which is unsupported."
+-                    "\n\nCurrently the following quantization types are supported: \n\n"
+-                    f"{_supported_quants_str}"
+-                    "\n\nTo request support for this quantization type please open an issue here: "
+-                    "https://github.com/huggingface/diffusers"
+-                )
+-            )
++        if is_gguf_quant:
++            _check_quant_type(name, quant_type)
+         weights = torch.from_numpy(tensor.data)
+         if is_bf16:
+             weights = weights.view(torch.bfloat16)
+@@ -82,12 +148,15 @@ def install_gguf_mmap(logger: Any = None) -> bool:
+         read_padded_ggufs()
+     except ImportError:
+         pass
+-    if not gguf_mmap_enabled():
++    mapped = gguf_mmap_enabled()
++    if not mapped and sys.platform != "win32":
+         return False
+     try:
+         from diffusers.models import model_loading_utils as mlu
+     except Exception:  # noqa: BLE001
+         return False
++    if not mapped:
++        return _install_threaded(mlu)
+     with _LOCK:
+         current = getattr(mlu, "load_gguf_checkpoint", None)
+         if current is _mapped_load_gguf_checkpoint:
+@@ -106,6 +175,23 @@ def install_gguf_mmap(logger: Any = None) -> bool:
+     return True
+ 
+ 
++def _install_threaded(mlu: Any) -> bool:
++    from diffusers.loaders import single_file_utils
++    with _LOCK:
++        current = getattr(mlu, "load_gguf_checkpoint", None)
++        if current is _threaded_load_gguf_checkpoint:
++            return True
++        if current is None or not _stock_is_copying(current):
++            return False
++        _STATE["stock"] = current
++        mlu.load_gguf_checkpoint = _threaded_load_gguf_checkpoint
++        outer = getattr(single_file_utils, "load_state_dict", None)
++        if outer is not None and not getattr(outer, "_unsloth_stoppable", False):
++            _STATE["outer"] = outer
++            single_file_utils.load_state_dict = _stoppable_load_state_dict(outer)
++    return True
++
++
+ def uninstall_gguf_mmap() -> None:
+     try:
+         from diffusers.models import model_loading_utils as mlu
+@@ -114,5 +200,12 @@ def uninstall_gguf_mmap() -> None:
+         return
+     with _LOCK:
+         stock = _STATE.pop("stock", None)
+-        if stock is not None and mlu.load_gguf_checkpoint is _mapped_load_gguf_checkpoint:
++        if stock is not None and mlu.load_gguf_checkpoint in (
++            _mapped_load_gguf_checkpoint,
++            _threaded_load_gguf_checkpoint,
++        ):
+             mlu.load_gguf_checkpoint = stock
++        outer = _STATE.pop("outer", None)
++        if outer is not None:
++            from diffusers.loaders import single_file_utils
++            single_file_utils.load_state_dict = outer
+diff --git a/studio/backend/core/inference/diffusion_weight_only_quant.py b/studio/backend/core/inference/diffusion_weight_only_quant.py
+index 580e1f5c40e..dc7f92418c5 100644
+--- a/studio/backend/core/inference/diffusion_weight_only_quant.py
++++ b/studio/backend/core/inference/diffusion_weight_only_quant.py
+@@ -8,23 +8,21 @@ from __future__ import annotations
+ from typing import Any, Optional
+ 
+ 
+-def gguf_tensor(reader_tensor: Any) -> tuple[Any, Optional[int]]:
+-    """(tensor, quant_type or None): quantized as a raw [rows, bytes] uint8 copy, floats as [rows, cols]."""
++def gguf_tensor(reader_tensor: Any, owned: Any = None) -> tuple[Any, Optional[int]]:
++    """(tensor, quant_type or None): quantized as a raw [rows, bytes] uint8 copy, floats as [rows, cols].
++    ``owned``: an array with the tensor's bytes that nobody else uses, instead of a copy."""
+     import gguf
+     import numpy as np
+     import torch
+ 
+     qtype = reader_tensor.tensor_type
+-    data = reader_tensor.data
++    data = np.ascontiguousarray(reader_tensor.data).copy() if owned is None else owned
+     shape = tuple(int(x) for x in reversed(list(reader_tensor.shape)))
+     if qtype == gguf.GGMLQuantizationType.BF16:
+-        raw = torch.from_numpy(np.ascontiguousarray(data).view(np.int16).copy()).view(
+-            torch.bfloat16
+-        )
+-        return raw.reshape(shape), None
++        return torch.from_numpy(data.view(np.int16)).view(torch.bfloat16).reshape(shape), None
+     if qtype in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.F16):
+-        return torch.from_numpy(np.ascontiguousarray(data).copy()).reshape(shape), None
+-    return torch.from_numpy(np.ascontiguousarray(data).copy()), int(qtype)
++        return torch.from_numpy(data).reshape(shape), None
++    return torch.from_numpy(data), int(qtype)
+ 
+ 
+ def gguf_weight_only_linear(
+diff --git a/studio/backend/core/inference/gguf_threaded_read.py b/studio/backend/core/inference/gguf_threaded_read.py
+new file mode 100644
+index 00000000000..f9f8377055a
+--- /dev/null
++++ b/studio/backend/core/inference/gguf_threaded_read.py
+@@ -0,0 +1,114 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""GGUF weights on Windows: read by several threads, as copying them out of a mapping takes one thread 0.5 s per GB."""
++
++from __future__ import annotations
++
++import os
++import sys
++import threading
++import time
++from typing import Any, Iterable, Optional
++
++from loggers import get_logger
++
++GGUF_READ_THREADS_ENV = "UNSLOTH_DIFFUSION_GGUF_READ_THREADS"
++_CHUNK_BYTES = 8 << 20
++_MAX_THREADS = 8
++_STOP_POLL_S = 0.05
++
++logger = get_logger(__name__)
++
++
++def read_threads(path: Any) -> int:
++    """0: the reader's own copies. Hard disks, USB and network drives get one thread: several would seek."""
++    if sys.platform != "win32":
++        return 0
++    raw = (os.environ.get(GGUF_READ_THREADS_ENV) or "").strip().lower()
++    if raw in ("0", "off", "false", "no"):
++        return 0
++    if raw.isdigit():
++        return int(raw)
++    from .page_read_ahead import _drive_is_fast
++
++    return min(_MAX_THREADS, os.cpu_count() or 1) if _drive_is_fast(os.path.realpath(path)) else 1
++
++
++def _address(array: Any) -> int:
++    return int(array.__array_interface__["data"][0])
++
++
++def _jobs(reader: Any, tensors: list, arrays: list) -> list[tuple[int, memoryview]]:
++    import numpy as np
++
++    base = _address(reader.data)
++    jobs = []
++    for tensor, array in zip(tensors, arrays):
++        start = _address(tensor.data) - base
++        view = memoryview(array.reshape(-1).view(np.uint8))
++        at = 0
++        while at < len(view):
++            size = min(_CHUNK_BYTES - (start + at) % _CHUNK_BYTES, len(view) - at)
++            jobs.append((start + at, view[at : at + size]))
++            at += size
++    jobs.sort(key = lambda job: job[0])
++    return jobs
++
++
++def _read(path: str, jobs: Iterable, before_each: Any) -> None:
++    from .diffusion_fast_load import read_exactly
++    with open(path, "rb", buffering = 0) as handle:
++        for offset, view in jobs:
++            if before_each():
++                return
++            read_exactly(handle, offset, view)
++
++
++def _read_on(threads: int, path: str, jobs: list) -> None:
++    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
++
++    from .diffusion_load_stop import raise_if_load_stopped
++
++    if threads == 1:
++        return _read(path, jobs, raise_if_load_stopped)
++    ended = threading.Event()
++    todo = iter(jobs)  # shared: each thread takes the next chunk
++    with ThreadPoolExecutor(threads, thread_name_prefix = "unsloth-gguf-read") as pool:
++        try:
++            running = {pool.submit(_read, path, todo, ended.is_set) for _ in range(threads)}
++            while running:
++                done, running = wait(running, timeout = _STOP_POLL_S, return_when = FIRST_EXCEPTION)
++                for future in done:
++                    future.result()
++                raise_if_load_stopped()
++        finally:
++            ended.set()
++
++
++def read_arrays(
++    path: Any,
++    reader: Any,
++    tensors: Optional[list] = None,
++) -> Optional[list]:
++    """An owned array per tensor of the reader, equal to ``tensor.data.copy()``; None: copy them yourself."""
++    import numpy as np
++
++    threads = read_threads(path)
++    if not threads:
++        return None
++    path = str(path)
++    tensors = list(reader.tensors if tensors is None else tensors)
++    start = time.perf_counter()
++    arrays = [np.empty(tensor.data.shape, dtype = tensor.data.dtype) for tensor in tensors]
++    jobs = _jobs(reader, tensors, arrays)
++    threads = max(1, min(threads, len(jobs)))
++    _read_on(threads, path, jobs)
++    logger.info(
++        "diffusion.gguf: %.1f GiB of %s read into RAM in %.1f s on %d thread(s)",
++        sum(array.nbytes for array in arrays) / 2**30,
++        os.path.basename(path),
++        time.perf_counter() - start,
++        threads,
++    )
++    return arrays
+diff --git a/studio/backend/core/inference/video_minimax_h3_te.py b/studio/backend/core/inference/video_minimax_h3_te.py
+index fae1b8d52c0..fb7fe7de70c 100644
+--- a/studio/backend/core/inference/video_minimax_h3_te.py
++++ b/studio/backend/core/inference/video_minimax_h3_te.py
+@@ -646,15 +646,18 @@ def _h3_gguf_state(encoder: Any, path: str, dtype: Any) -> tuple[dict, set, set]
+     from utils.gguf_dims import read_padded_ggufs
+ 
+     from .diffusion_weight_only_quant import gguf_tensor, gguf_weight_only_linear
++    from .gguf_threaded_read import read_arrays
+ 
+     read_padded_ggufs()
+     reader = gguf.GGUFReader(path)
++    arrays = read_arrays(path, reader) or [None] * len(reader.tensors)
+     state: dict = {}
+     quantized: set = set()
+     swapped: set = set()
+-    for t in reader.tensors:
++    for i, t in enumerate(reader.tensors):
+         target = h3_te_remap_key(t.name)
+-        tensor, qtype = gguf_tensor(t)
++        tensor, qtype = gguf_tensor(t, arrays[i])
++        arrays[i] = None
+         if qtype is None:
+             if tensor.is_floating_point() and dtype is not None:
+                 tensor = tensor.to(dtype)
+diff --git a/studio/backend/tests/test_diffusion_gguf_mmap.py b/studio/backend/tests/test_diffusion_gguf_mmap.py
+index 441cb23fe9b..680210d1b99 100644
+--- a/studio/backend/tests/test_diffusion_gguf_mmap.py
++++ b/studio/backend/tests/test_diffusion_gguf_mmap.py
+@@ -204,10 +204,11 @@ def test_a_changed_upstream_loader_is_left_alone(monkeypatch):
+     assert mlu.load_gguf_checkpoint is load_gguf_checkpoint
+ 
+ 
+-def test_off_on_windows(monkeypatch):
++def test_no_mapping_on_windows(monkeypatch):
+     monkeypatch.setattr(gm.os, "name", "nt")
+     assert gm.gguf_mmap_enabled() is False
+-    assert gm.install_gguf_mmap() is False
++    gm.install_gguf_mmap()
++    assert mlu.load_gguf_checkpoint is not gm._mapped_load_gguf_checkpoint
+ 
+ 
+ def _write_bf16_mix(path):
+diff --git a/studio/backend/tests/test_gguf_threaded_read.py b/studio/backend/tests/test_gguf_threaded_read.py
+new file mode 100644
+index 00000000000..90a7b237182
+--- /dev/null
++++ b/studio/backend/tests/test_gguf_threaded_read.py
+@@ -0,0 +1,232 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import os
++import sys
++import threading
++import time
++
++import pytest
++
++torch = pytest.importorskip("torch")
++np = pytest.importorskip("numpy")
++gguf = pytest.importorskip("gguf")
++pytest.importorskip("diffusers.quantizers.gguf.utils")
++mlu = pytest.importorskip("diffusers.models.model_loading_utils")
++sfu = pytest.importorskip("diffusers.loaders.single_file_utils")
++
++from core.inference import diffusion_fast_load as fl  # noqa: E402
++from core.inference import diffusion_gguf_mmap as gm  # noqa: E402
++from core.inference import diffusion_load_stop as ls  # noqa: E402
++from core.inference import gguf_threaded_read as tr  # noqa: E402
++from core.inference import page_read_ahead  # noqa: E402
++
++T = gguf.GGMLQuantizationType
++WINDOWS = sys.platform == "win32"
++
++
++class Stopped(RuntimeError):
++    pass
++
++
++@pytest.fixture(autouse = True)
++def windows(monkeypatch):
++    monkeypatch.delenv(tr.GGUF_READ_THREADS_ENV, raising = False)
++    monkeypatch.setattr(tr, "_CHUNK_BYTES", 64 << 10)
++    monkeypatch.setattr(gm, "gguf_mmap_enabled", lambda: False)
++    monkeypatch.setattr(sys, "platform", "win32")
++    monkeypatch.setattr(page_read_ahead, "_drive_is_fast", lambda path: True)
++    monkeypatch.setattr(tr.os, "cpu_count", lambda: 6)
++    gm.uninstall_gguf_mmap()
++    yield
++    gm.uninstall_gguf_mmap()
++
++
++@pytest.fixture
++def path(tmp_path):
++    rng = np.random.default_rng(0)
++    writer = gguf.GGUFWriter(str(tmp_path / "m.gguf"), "flux")
++    for i, kind in enumerate((T.Q8_0, T.Q4_0, T.BF16)):
++        raw = gguf.quants.quantize(rng.standard_normal((300, 1024)).astype(np.float32), kind)
++        writer.add_tensor(f"blocks.{i}.weight", raw, raw_shape = raw.shape, raw_dtype = kind)
++    writer.add_tensor("norm.weight", rng.standard_normal(77).astype(np.float32))
++    writer.add_tensor("proj.bias", rng.standard_normal((3, 5)).astype(np.float16))
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++    return str(tmp_path / "m.gguf")
++
++
++@pytest.fixture
++def reads(monkeypatch):
++    """(thread, offset, size) of every read of the threaded reader."""
++    seen = []
++    real = fl.read_exactly
++
++    def read_exactly(handle, offset, view):
++        seen.append((threading.current_thread(), offset, len(view)))
++        time.sleep(0.002)
++        real(handle, offset, view)
++
++    monkeypatch.setattr(fl, "read_exactly", read_exactly)
++    return seen
++
++
++def _reader_threads():
++    return [t for t in threading.enumerate() if t.name.startswith("unsloth-gguf-read")]
++
++
++def test_same_weights_as_the_stock_reader_on_several_threads(path, reads):
++    stock = mlu.load_gguf_checkpoint(path)
++    assert gm.install_gguf_mmap() is True
++    got = sfu.load_state_dict(path)
++    assert list(got) == list(stock)
++    for name, want in stock.items():
++        have = got[name]
++        assert type(have) is type(want) and have.dtype == want.dtype, name
++        assert have.shape == want.shape, name
++        assert getattr(have, "quant_type", None) == getattr(want, "quant_type", None), name
++        plain = have.as_subclass(torch.Tensor)
++        assert torch.equal(plain, want.as_subclass(torch.Tensor)), name
++        plain.zero_()  # owned and writable
++    assert len({thread for thread, _at, _size in reads}) > 1
++    assert sum(size for *_rest, size in reads) == sum(
++        t.as_subclass(torch.Tensor).numel() * t.element_size() for t in stock.values()
++    )
++    assert all(
++        at // tr._CHUNK_BYTES == (at + size - 1) // tr._CHUNK_BYTES for _t, at, size in reads
++    )
++    assert not _reader_threads()
++
++
++def test_a_slow_drive_is_read_in_file_order_by_the_load_itself(path, reads, monkeypatch):
++    monkeypatch.setattr(page_read_ahead, "_drive_is_fast", lambda path: False)
++    gm.install_gguf_mmap()
++    mlu.load_gguf_checkpoint(path)
++    assert {thread for thread, _at, _size in reads} == {threading.current_thread()}
++    assert [at for _t, at, _size in reads] == sorted(at for _t, at, _size in reads)
++
++
++@pytest.mark.parametrize("fast", [True, False])
++def test_stop_ends_the_read_at_once(path, reads, monkeypatch, fast):
++    monkeypatch.setattr(page_read_ahead, "_drive_is_fast", lambda path: fast)
++    monkeypatch.setattr(tr, "_STOP_POLL_S", 0.001)
++    monkeypatch.setattr(tr, "_CHUNK_BYTES", 4096)
++    gm.install_gguf_mmap()
++
++    def check():
++        if len(reads) > 8:
++            raise Stopped("stopped")
++
++    opened = []
++    monkeypatch.setattr(mlu, "open", lambda *a, **k: opened.append(a), raising = False)
++    with ls.load_stop_scope(check), pytest.raises(Stopped):
++        sfu.load_state_dict(path)
++    assert not opened, "diffusers read the whole file as text"
++    assert len(reads) < os.path.getsize(path) // 4096 // 2
++    assert not _reader_threads()
++
++
++@pytest.mark.parametrize("fast", [True, False])
++def test_a_failing_read_ends_the_load(path, monkeypatch, fast):
++    monkeypatch.setattr(page_read_ahead, "_drive_is_fast", lambda path: fast)
++    real = fl.read_exactly
++
++    def read_exactly(handle, offset, view):
++        if offset > 200_000:
++            raise OSError("the device is not ready")
++        real(handle, offset, view)
++
++    monkeypatch.setattr(fl, "read_exactly", read_exactly)
++    gm.install_gguf_mmap()
++    with pytest.raises(OSError, match = "not ready"):
++        mlu.load_gguf_checkpoint(path)
++    with pytest.raises(OSError, match = "Unable to load weights"):
++        sfu.load_state_dict(path)
++    assert not _reader_threads()
++
++
++def test_missing_and_short_files_fail_as_before(path):
++    stock = mlu.load_gguf_checkpoint
++    gm.install_gguf_mmap()
++    with open(path, "r+b") as handle:
++        handle.truncate(os.path.getsize(path) // 2)
++    for bad in (path, path + ".gone.gguf"):
++        with pytest.raises(Exception) as before:
++            stock(bad)
++        with pytest.raises(type(before.value)):
++            mlu.load_gguf_checkpoint(bad)
++
++
++@pytest.mark.skipif(not WINDOWS, reason = "only Windows refuses it")
++def test_the_file_can_be_replaced_while_the_weights_are_in_use(path):
++    gm.install_gguf_mmap()
++    weights = mlu.load_gguf_checkpoint(path)
++    os.replace(path, path + ".old")
++    os.remove(path + ".old")
++    assert weights
++
++
++def test_threads_by_drive_cores_and_switch(monkeypatch):
++    assert tr.read_threads("m.gguf") == 6
++    monkeypatch.setattr(tr.os, "cpu_count", lambda: 64)
++    assert tr.read_threads("m.gguf") == tr._MAX_THREADS
++    monkeypatch.setattr(page_read_ahead, "_drive_is_fast", lambda path: False)
++    assert tr.read_threads("m.gguf") == 1
++    monkeypatch.setenv(tr.GGUF_READ_THREADS_ENV, "3")
++    assert tr.read_threads("m.gguf") == 3
++    monkeypatch.setenv(tr.GGUF_READ_THREADS_ENV, "0")
++    assert tr.read_threads("m.gguf") == 0
++
++
++def test_the_switch_gives_the_stock_reader_back(path, reads, monkeypatch):
++    gm.install_gguf_mmap()
++    monkeypatch.setenv(tr.GGUF_READ_THREADS_ENV, "0")
++    assert mlu.load_gguf_checkpoint(path) and not reads
++    gm.uninstall_gguf_mmap()
++    assert not getattr(sfu.load_state_dict, "_unsloth_stoppable", False)
++
++
++@pytest.mark.parametrize("platform", ["linux", "darwin"])
++def test_other_systems_keep_their_reader(monkeypatch, platform):
++    monkeypatch.setattr(sys, "platform", platform)
++    stock = mlu.load_gguf_checkpoint
++    assert gm.install_gguf_mmap() is False
++    assert mlu.load_gguf_checkpoint is stock and tr.read_threads("m.gguf") == 0
++
++
++def test_the_minimax_h3_text_encoder_is_read_the_same_way(tmp_path, reads, monkeypatch):
++    from core.inference import video_minimax_h3_te as te
++
++    class Encoder(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.proj = torch.nn.Linear(1024, 300, bias = False)
++            self.norm = torch.nn.Parameter(torch.zeros(64))
++            self.skip = torch.nn.Parameter(torch.zeros(4, 32))
++
++    rng = np.random.default_rng(1)
++    file = str(tmp_path / "te.gguf")
++    writer = gguf.GGUFWriter(file, "qwen3vl")
++    raw = gguf.quants.quantize(rng.standard_normal((300, 1024)).astype(np.float32), T.Q4_0)
++    writer.add_tensor("proj.weight", raw, raw_shape = raw.shape, raw_dtype = T.Q4_0)
++    writer.add_tensor("norm", rng.standard_normal(64).astype(np.float32))
++    raw = gguf.quants.quantize(rng.standard_normal((4, 32)).astype(np.float32), T.BF16)
++    writer.add_tensor("skip", raw, raw_shape = raw.shape, raw_dtype = T.BF16)
++    writer.write_header_to_file()
++    writer.write_kv_data_to_file()
++    writer.write_tensors_to_file()
++    writer.close()
++    states = []
++    for switch in ("0", "4"):
++        monkeypatch.setenv(tr.GGUF_READ_THREADS_ENV, switch)
++        encoder = Encoder()
++        state, quantized, _swapped = te._h3_gguf_state(encoder, file, torch.bfloat16)
++        assert quantized == {"proj"} and bool(reads) == (switch == "4")
++        states.append({**state, "proj": encoder.proj.weight.as_subclass(torch.Tensor)})
++    assert states[0].keys() == states[1].keys()
++    for name, want in states[0].items():
++        assert states[1][name].dtype == want.dtype and torch.equal(states[1][name], want), name
