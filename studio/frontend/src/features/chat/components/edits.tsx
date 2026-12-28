@@ -2,6 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { sandboxSessionIdFor } from "@/components/assistant-ui/sandbox-files";
+import { sandboxUploadListeners } from "@/components/assistant-ui/sandbox-upload";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -14,23 +15,38 @@ import { useAuiState } from "@assistant-ui/react";
 import { MoreHorizontalIcon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { getNetChanges } from "../api/chat-api";
 import { useChatProjects } from "../hooks/use-chat-projects";
-import { type FoundEdit, editsByFile, foundEdits } from "../lib/chat-edits";
+import {
+  type FoundEdit,
+  editsByFile,
+  editsOfTurn,
+  foundEdits,
+  replyIds,
+  withNetChanges,
+} from "../lib/chat-edits";
 import { stableList } from "../lib/stable-list";
 import { useChatActive } from "../runtime-provider";
 import { useEditsStore } from "../stores/chat-edits-store";
 import { useChatRuntimeStore } from "../stores/chat-runtime-store";
 import { CHAT_FILE_ICON_BUTTON } from "./chat-file-icon";
-import { useFilesProjectId } from "./chat-files-menu";
+import {
+  useFilesProjectId,
+  useFilesProjectTurns,
+  withCutOffNote,
+} from "./chat-files-menu";
+import { useChatTasks } from "./task-controls";
+
+// The server finishes a comparison even if nobody waits for it, so only one is asked for at a time.
+let comparing: Promise<void> | undefined;
 
 export function EditsBridge() {
   const projectId = useFilesProjectId();
   const remoteId = useAuiState(({ threadListItem }) => threadListItem.remoteId);
   const activeThreadId = useChatRuntimeStore((state) => state.activeThreadId);
-  const session =
-    sandboxSessionIdFor(remoteId ?? activeThreadId ?? undefined, projectId) ??
-    "";
+  const threadId = remoteId ?? activeThreadId ?? "";
+  const session = sandboxSessionIdFor(threadId || undefined, projectId) ?? "";
   const [stable] = useState(() => stableList<FoundEdit>());
   const found = useAuiState(({ thread }) => {
     const live = thread.isRunning ? thread.messages.at(-1) : undefined;
@@ -39,14 +55,73 @@ export function EditsBridge() {
   const shown = useChatActive();
   const { projects } = useChatProjects();
   const { folder, unmarkedFolder } = projects.find(({ id }) => id === projectId) ?? {};
+  // A command can change an edited file too, so ask again after every finished call.
+  const finished = useAuiState(({ thread }) =>
+    thread.isRunning
+      ? (thread.messages.at(-1)?.content ?? []).filter(
+          (part) => part.type === "tool-call" && part.result !== undefined,
+        ).length
+      : 0,
+  );
+  const turns = useFilesProjectTurns();
+  // The user can put a file back too, with an upload or in another app.
+  const [returns, setReturns] = useState(0);
   useEffect(() => {
-    useEditsStore.setState({
-      files: shown ? editsByFile(found, session, folder, unmarkedFolder) : [],
+    const listener = () => setReturns((count) => count + 1);
+    sandboxUploadListeners.add(listener);
+    window.addEventListener("focus", listener);
+    return () => {
+      sandboxUploadListeners.delete(listener);
+      window.removeEventListener("focus", listener);
+    };
+  }, []);
+  const running = useChatTasks()
+    .filter(({ state }) => state === "running")
+    .map(({ id }) => id)
+    .join();
+  const files = useMemo(
+    () => (shown ? editsByFile(found, session, folder, unmarkedFolder) : []),
+    [found, session, shown, folder, unmarkedFolder],
+  );
+  const turnId = files[0]?.edits.at(-1)?.turnId;
+  const reply = useAuiState(({ thread }) =>
+    turnId === undefined ? "" : replyIds(thread.messages, turnId).join("\n"),
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: finished, turns, returns and running only ask again
+  useEffect(() => {
+    const listed = {
+      files,
+      latest: turnId === undefined ? [] : editsOfTurn(files, turnId),
       session,
       folder,
-    });
-  }, [found, session, shown, folder, unmarkedFolder]);
-  useEffect(() => () => useEditsStore.setState({ files: [] }), []);
+      threadId,
+    };
+    // This chat keeps its last answer until the next one, so an undone edit does not flash up.
+    if (!files.length || useEditsStore.getState().threadId !== threadId)
+      useEditsStore.setState(listed);
+    if (turnId === undefined) return;
+    let current = true;
+    const latestReply = { turn_id: turnId, ids: reply.split("\n") };
+    const compare = async () => {
+      if (!current) return;
+      const net = await getNetChanges(threadId, files, latestReply).catch(() => null);
+      if (!current) return;
+      useEditsStore.setState(
+        net
+          ? {
+              ...listed,
+              files: withNetChanges(files, net.files.map(withCutOffNote)),
+              latest: withNetChanges(listed.latest, net.latest.map(withCutOffNote)),
+            }
+          : listed,
+      );
+    };
+    comparing = comparing ? comparing.then(compare, compare) : compare();
+    return () => {
+      current = false;
+    };
+  }, [files, turnId, reply, session, threadId, folder, finished, turns, returns, running]);
+  useEffect(() => () => useEditsStore.setState({ files: [], latest: [] }), []);
   return null;
 }
 
