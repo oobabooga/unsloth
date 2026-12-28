@@ -11,8 +11,13 @@ free = int(sp.run([sys.executable, "-c", "import ctypes,glob;c=ctypes.CDLL(glob.
 def post(p, b, t=300): return json.load(U.urlopen(U.Request("http://127.0.0.1:%d/%s" % (PORT, p), json.dumps(b).encode(), {"Content-Type": "application/json", "Authorization": "Bearer localtest"}), timeout=t))
 TX = " ".join("Shelf %d holds %d books about %s." % (i, 7*i % 90 + 3, ("birds", "ships", "bridges", "tea", "maps")[i % 5]) for i in range(180)) + "\nHow many books does shelf 100 hold? Answer in one sentence."
 def start(name, arm, n):
-    D = P2 if arm == "avx2" else P; p = PL[name]; a = [x.replace("@F:", MD + "/").replace("@SLOTS", W + "/slots").replace("@KEY", W + "/key.txt") for x in p["argv"]]; size = 11891 if "12" in name else 15900
-    i = a.index("--fit-target") + 1; a[i] = str(max(0, free - size) + int(a[i])); lf = "out/%s_%s_%d.log" % (name, arm, n); t0 = time.time()
+    D = P2 if arm == "avx2" else P; base, _, mod = name.partition("@"); p = PL[base]; a = [x.replace("@F:", MD + "/").replace("@SLOTS", W + "/slots").replace("@KEY", W + "/key.txt") for x in p["argv"]]; size = 11891 if "12" in base else 15900
+    i = a.index("--fit-target") + 1; a[i] = str(max(0, free - size) + int(a[i])); T_ = re.search(r"t(\d+)", mod)
+    if "cpu" in mod:   # not Studio's launch: every expert on the processor, no expert cache
+        for k, y in (("--moe-cache-mib", "0"), ("--fit", "off"), ("-c", "32768")): a[a.index(k) + 1] = y
+        a += ["-ngl", "99", "--n-cpu-moe", "99"]
+    if T_: a += ["-t", T_[1]]
+    lf = "out/%s_%s_%d.log" % (name, arm, n); t0 = time.time()
     s = sp.Popen([D + "/llama-server"] + a + ["--port", str(PORT)], env={**{k: v for k, v in os.environ.items() if not re.match("LLAMA_|GGML_", k)}, "LD_LIBRARY_PATH": D, "ROCR_VISIBLE_DEVICES": "0", **p["env"]}, stdout=open(lf, "w"), stderr=sp.STDOUT); r = {"at": "load"}
     try:
         while True:
