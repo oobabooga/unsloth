@@ -1,0 +1,404 @@
+diff --git a/studio/backend/core/inference/media_load_ids.py b/studio/backend/core/inference/media_load_ids.py
+index 558ed2b03b9..25dca14f28b 100644
+--- a/studio/backend/core/inference/media_load_ids.py
++++ b/studio/backend/core/inference/media_load_ids.py
+@@ -33,6 +33,9 @@ class _Record:
+     epoch: Any
+     prior: Callable[[], Any]
+     key: Any = None
++    # The accounts that loaded or rejoined this load, and those of the model it replaces (None: unknown).
++    accounts: frozenset = frozenset()
++    prior_accounts: Optional[frozenset] = None
+ 
+ 
+ def _weak(state: Any) -> Callable[[], Any]:
+@@ -46,8 +49,8 @@ def _weak(state: Any) -> Callable[[], Any]:
+ 
+ _lock = threading.Lock()
+ _current: dict[str, _Record] = {}
+-# Previous publisher (token, engine, state) of the resident state; a failed load keeps it.
+-_published: dict[str, tuple[str, Any, Any]] = {}
++# Previous publisher (token, engine, state, accounts) of the resident state; a failed load keeps it.
++_published: dict[str, tuple[str, Any, Any, frozenset]] = {}
+ _seen: dict[tuple[str, str], "OrderedDict[str, None]"] = {}
+ _cancelled: dict[tuple[str, str], "OrderedDict[str, float]"] = {}
+ 
+@@ -106,7 +109,7 @@ def admitting(modality: str, engine: Any, load_token: Optional[str]) -> Any:
+             and not in_flight
+             and _describes(record, engine)
+         ):
+-            _published[modality] = (record.token, engine, _weak(state))
++            _published[modality] = (record.token, engine, _weak(state), record.accounts)
+     # A cached load can publish its state before begin_load returns.
+     return state
+ 
+@@ -129,7 +132,7 @@ def rejoin(
+             return False
+         _generation += 1
+         token = load_token or f"studio-{uuid.uuid4().hex}"
+-        _current[modality] = replace(record, token = token)
++        _current[modality] = replace(record, token = token, accounts = record.accounts | {_account()})
+         _remember(_seen, modality, token)
+         return True
+ 
+@@ -153,8 +156,16 @@ def admitted(
+     with _lock:
+         _generation += 1
+         token = load_token or f"studio-{uuid.uuid4().hex}"
++        published = _published.get(modality)
++        replaced = published is not None and published[1] is engine and published[2]() is prior
+         _current[modality] = _Record(
+-            token, engine, getattr(engine, "_load_token", None), _weak(prior), key
++            token,
++            engine,
++            getattr(engine, "_load_token", None),
++            _weak(prior),
++            key,
++            frozenset({_account()}),
++            published[3] if replaced else None,
+         )
+         _remember(_seen, modality, token)
+ 
+@@ -169,6 +180,28 @@ def _describes(record: _Record, engine: Any) -> bool:
+     return state is not None and state is not record.prior()
+ 
+ 
++def replaces_anothers_model(modality: str, engine: Any) -> bool:
++    """The newest load runs over a model that this managed account neither loaded nor rejoined."""
++    from hub.services.models.account_access import managed_account
++
++    if not managed_account():
++        return False
++    with _lock:
++        record = _current.get(modality)
++        if record is None or record.engine is not engine or record.prior() is None:
++            return False
++        return record.prior_accounts is None or _account() not in record.prior_accounts
++
++
++def holds_anothers_model(modality: str, engine: Any) -> bool:
++    """That model is still in the engine, so its status describes it although this account holds the card."""
++    if engine is None or not replaces_anothers_model(modality, engine):
++        return False
++    with _lock:
++        record = _current.get(modality)
++        return record is not None and getattr(engine, "_state", None) is record.prior()
++
++
+ def _slot_token(modality: str, engine: Any) -> Optional[str]:
+     # Call under _lock.
+     record = _current.get(modality)
+diff --git a/studio/backend/hub/services/models/account_access.py b/studio/backend/hub/services/models/account_access.py
+index 82c69cda1bc..52265432034 100644
+--- a/studio/backend/hub/services/models/account_access.py
++++ b/studio/backend/hub/services/models/account_access.py
+@@ -475,8 +475,23 @@ def joins_resident_runtime(modality: str, reference: str | None = None) -> bool:
+     return _resident_loader(modality) != current_account_id()
+ 
+ 
++HIDDEN_RESIDENT = {"loaded": True, "yours": False}
++
++
+ def hidden_resident_response():
+-    return JSONResponse(content = {"loaded": True, "yours": False})
++    return JSONResponse(content = HIDDEN_RESIDENT)
++
++
++def hidden_load_response(answer):
++    """The hidden answer, with what the load unloaded, or None where the load describes this account's own model."""
++    if not (managed_account() and answer.loaded and answer.repo_id is None):
++        return None
++    return JSONResponse(
++        content = {
++            **HIDDEN_RESIDENT,
++            **answer.model_dump(mode = "json", include = {"evicted", "evicted_slots"}),
++        }
++    )
+ 
+ 
+ def hidden_chat_status_response():
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index e15c905728c..8461baaac15 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -45094,10 +45094,13 @@ def _media_owner(task: str) -> str:
+ def _resident_media_status(task: str) -> Optional[dict]:
+     if account_access.resident_hidden(_media_owner(task)):
+         return None
++    from core.inference import media_load_ids
+     from core.inference.media_keepwarm import engine_if_imported
+ 
+     try:
+         engine = engine_if_imported(_media_owner(task))
++        if media_load_ids.holds_anothers_model(_media_owner(task), engine):
++            return None
+         status = engine.status() if engine is not None else None
+     except Exception as exc:  # noqa: BLE001
+         logger.debug("%s status unavailable for /v1/models: %s", task, exc)
+@@ -58597,6 +58600,9 @@ async def load_diffusion_model(
+         # A raising load skips both wrappers, and the inner loader doesn't know inventory handles.
+         exc.detail = raised_inventory_detail(exc.detail, via_api_key = via_api_key)
+         raise
++    hidden = account_access.hidden_load_response(loaded)
++    if hidden is not None:
++        return hidden
+     return redact_host_paths(
+         restore_inventory_handles(loaded),
+         via_api_key = via_api_key,
+@@ -59166,6 +59172,8 @@ async def load_diffusion_model_gated(
+             _cancel_upsampler_warm_start()
+             # Only after the engine accepted, so a refused pick never relabels the resident model.
+             note_engine_pick(request.engine, engine, prior_state)
++            if media_load_ids.replaces_anothers_model("diffusion", engine):
++                return dict(account_access.HIDDEN_RESIDENT)
+             return started
+ 
+         def _begin_load():
+@@ -62053,12 +62061,18 @@ async def diffusion_status(
+ 
+     # Don't import a never-used backend; off the loop since this can wait on the import.
+     engine = await asyncio.to_thread(engine_if_imported, DIFFUSION)
++    hidden = media_load_ids.holds_anothers_model("diffusion", engine)
+     # Load id from the same state snapshot, so an unload names exactly what this answer shows.
+     raw_status, load_id, resident_load_id = await asyncio.to_thread(
+         media_load_ids.snapshot_ids, "diffusion", engine, dict if engine is None else engine.status
+     )
+     status_dict = await asyncio.to_thread(annotate_status, raw_status)
+-    if account_access.resident_hidden("diffusion", status_dict.get("repo_id")):
++    # Asked before and after the read: a load can begin or end in between.
++    if (
++        hidden
++        or media_load_ids.holds_anothers_model("diffusion", engine)
++        or account_access.resident_hidden("diffusion", status_dict.get("repo_id"))
++    ):
+         return account_access.hidden_resident_response()
+     # Step-skip counters show only to the generating account, from one owner-then-stats read
+     if (
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 40152ab899f..e406e8c5067 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -393,6 +393,9 @@ async def load_video_model(
+         # Raising loads skip the wrappers; the inner loader redacts native paths, not inventory handles.
+         exc.detail = raised_inventory_detail(exc.detail, via_api_key = via_api_key)
+         raise
++    hidden = account_access.hidden_load_response(loaded)
++    if hidden is not None:
++        return hidden
+     return redact_host_paths(
+         restore_inventory_handles(loaded),
+         via_api_key = via_api_key,
+@@ -629,6 +632,8 @@ async def load_video_model_gated(
+                 **_nvfp4_route_kwarg(backend.begin_load, nvfp4_route),
+             )
+             media_load_ids.admitted("video", backend, request.load_token, prior, same_key)
++            if media_load_ids.replaces_anothers_model("video", backend):
++                return dict(account_access.HIDDEN_RESIDENT)
+             return started
+ 
+         from core.inference.chat_swap_kv import (
+@@ -1680,13 +1685,19 @@ async def video_status(
+ 
+     # A never-used backend is not imported; off the loop, as a first import can block.
+     backend = await asyncio.to_thread(engine_if_imported, VIDEO)
++    hidden = media_load_ids.holds_anothers_model("video", backend)
+     status_dict, load_id, resident_load_id = await asyncio.to_thread(
+         media_load_ids.snapshot_ids,
+         "video",
+         backend,
+         unloaded_video_status if backend is None else backend.status,
+     )
+-    if account_access.resident_hidden("video", status_dict.get("repo_id")):
++    # Asked before and after the read: a load can begin or end in between.
++    if (
++        hidden
++        or media_load_ids.holds_anothers_model("video", backend)
++        or account_access.resident_hidden("video", status_dict.get("repo_id"))
++    ):
+         return account_access.hidden_resident_response()
+     # Step-skip counters are shown only to the clip's own account.
+     if (
+diff --git a/studio/backend/tests/test_account_load_over_another_model.py b/studio/backend/tests/test_account_load_over_another_model.py
+new file mode 100644
+index 00000000000..fc0284aa5a5
+--- /dev/null
++++ b/studio/backend/tests/test_account_load_over_another_model.py
+@@ -0,0 +1,178 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""While an account loads its model, the engine still holds, and describes, the one that another account loaded."""
++
++from __future__ import annotations
++
++import types
++
++import pytest
++
++import core.inference.diffusion_device as devices
++import core.inference.diffusion_engine_router as router
++import core.inference.gpu_arbiter as gpu_arbiter
++import core.inference.media_keepwarm as keepwarm
++import core.inference.video as video_module
++from auth import policy
++from core.inference import media_load_ids
++from hub.services.models import account_access as access
++from routes import inference
++from state import active_generations
++from test_account_inference_isolation import ALICE, BOB, OWNER, client_for
++from test_diffusion_routes import _FakeBackend as _ImageFake
++from test_diffusion_routes import _unloaded_status as _no_image
++from test_video_routes import _FakeBackend as _VideoFake
++from test_video_routes import _unloaded_status as _no_video
++from utils.account_context import run_as
++
++HIDDEN = {"loaded": True, "yours": False}
++
++
++class _Slow:
++    """As the real engines do it: the old model stays, and is in the answer, until the new one is in."""
++
++    _state = None
++    _load_token = 0
++    loading: tuple = ()
++
++    def begin_load(self, model_path, **_kwargs):
++        self._load_token += 1
++        self.loading = (model_path,)
++        return self.status()
++
++    def finish(self, failed = False):
++        if not failed:
++            self._state = types.SimpleNamespace(repo_id = self.loading[0], engine = "diffusers")
++        self.loading = ()
++
++    def status(self):
++        if self._state is None:
++            return dict(self.nothing)
++        return {**self.nothing, "loaded": True, "repo_id": self._state.repo_id, "family": "f"}
++
++    def load_progress(self):
++        phase = "downloading" if self.loading else "ready" if self._state else None
++        return {"phase": phase, "fraction": 0.25 if self.loading else 0.0, "error": None}
++
++
++class _Image(_Slow, _ImageFake):
++    nothing = {**_no_image()}
++
++    @property
++    def is_loaded(self):
++        return self._state is not None
++
++
++class _Video(_Slow, _VideoFake):
++    nothing = {**_no_video()}
++
++
++@pytest.fixture(params = ["images", "video"])
++def studio(request, monkeypatch, tmp_path):
++    kind = request.param
++    slot = "diffusion" if kind == "images" else "video"
++    backend = _Image() if kind == "images" else _Video()
++    monkeypatch.setenv("UNSLOTH_STUDIO_HOME", str(tmp_path))
++    monkeypatch.setattr(policy, "installation_is_multi_user", lambda: True)
++    for name in (
++        "_resident_accounts",
++        "_resident_components",
++        "_prior_resident_accounts",
++        "_uncommitted_resident",
++        "_uncommitted_components",
++        "_resident_sharers",
++    ):
++        monkeypatch.setattr(access, name, {})
++    monkeypatch.setattr(access, "require_model_access", lambda *_a, **_k: None)
++    monkeypatch.setattr(access, "repo_is_public", lambda *_a, **_k: False)
++    for name in ("_residents", "_accounts"):
++        monkeypatch.setattr(gpu_arbiter, name, {})
++    for name in ("_owner", "_owner_account", "_prior_account"):
++        monkeypatch.setattr(gpu_arbiter, name, None)
++    monkeypatch.setattr(router, "select_and_activate_engine", lambda *_a, **_k: backend)
++    monkeypatch.setattr(router, "get_active_diffusion_engine", lambda: backend)
++    monkeypatch.setattr(router, "predict_engine", lambda *_a, **_k: "diffusers")
++    monkeypatch.setattr(router, "active_engine_name", lambda: "diffusers")
++    monkeypatch.setattr(video_module, "get_video_backend", lambda: backend)
++    monkeypatch.setattr(keepwarm, "engine_if_imported", lambda _slot: backend)
++    cuda = types.SimpleNamespace(device = "cuda")
++    monkeypatch.setattr(devices, "resolve_diffusion_device_target", lambda **_k: cuda)
++    media_load_ids._reset_for_tests()
++    active_generations.reset_for_tests()
++    names = ("x/z-image", "unsloth/z-image") if slot == "diffusion" else ("a/ltx-2", "b/ltx-2")
++
++    def ask(
++        account,
++        path,
++        model = None,
++    ):
++        with client_for(account) as c:
++            url = f"/api/inference/{kind}/{path}"
++            body = {"model_path": model, "gguf_filename": "q.gguf"}
++            r = c.post(url, json = body) if model else c.get(url)
++        assert r.status_code == 200, r.text
++        return r.json()
++
++    yield types.SimpleNamespace(ask = ask, backend = backend, slot = slot, names = names)
++    media_load_ids._reset_for_tests()
++
++
++def _identity(answer):
++    return {k: answer.get(k) for k in ("loaded", "yours", "repo_id", "phase")}
++
++
++def _shown(model):
++    return {"loaded": True, "yours": None, "repo_id": model, "phase": None}
++
++
++def test_a_load_does_not_name_the_model_it_replaces(studio):
++    ask, (old, new) = studio.ask, studio.names
++    ask(ALICE, "load", old)
++    studio.backend.finish()
++    assert ask(BOB, "status") == HIDDEN
++    answer = ask(BOB, "load", new)
++    # what the load unloads is told without a name, as before
++    kind = "image" if studio.slot == "diffusion" else "video"
++    assert answer == {**HIDDEN, "evicted": [], "evicted_slots": [{"kind": kind, "model": ""}]}
++    assert ask(BOB, "status") == HIDDEN
++    task = "text-to-image" if studio.slot == "diffusion" else "text-to-video"
++    assert run_as(BOB, inference._resident_media_status, task) is None
++    # his progress stays, and nothing changes for the others
++    assert ask(BOB, "load-progress")["phase"] == "downloading"
++    assert ask(ALICE, "status") == ask(ALICE, "load-progress") == HIDDEN
++    assert _identity(ask(OWNER, "status")) == _shown(old)
++    studio.backend.finish()
++    assert ask(BOB, "load-progress")["phase"] == "ready"
++    assert _identity(ask(BOB, "status")) == _shown(new)
++    assert run_as(BOB, inference._resident_media_status, task)["repo_id"] == new
++    # over a model of his own he sees that one until the next is in
++    assert _identity(ask(BOB, "load", old)) == _shown(new)
++    assert _identity(ask(BOB, "status")) == _shown(new)
++
++
++def test_a_failed_load_gives_the_model_back_to_its_account(studio):
++    ask, (old, new) = studio.ask, studio.names
++    ask(ALICE, "load", old)
++    studio.backend.finish()
++    ask(BOB, "load", new)
++    studio.backend.finish(failed = True)
++    # as the engines do it after a failed load
++    assert run_as(BOB, gpu_arbiter.restore_owner_account, studio.slot) is True
++    assert run_as(BOB, access.restore_resident_metadata, studio.slot) is True
++    assert ask(BOB, "status") == HIDDEN
++    assert _identity(ask(ALICE, "status")) == _shown(old)
++    # and her next load is again one over her own model
++    assert _identity(ask(ALICE, "load", new)) == _shown(old)
++
++
++def test_the_owner_and_a_single_account_see_what_is_loaded(studio, monkeypatch):
++    ask, (old, new) = studio.ask, studio.names
++    ask(ALICE, "load", old)
++    studio.backend.finish()
++    assert _identity(ask(OWNER, "load", new)) == _shown(old)
++    assert _identity(ask(OWNER, "status")) == _shown(old)
++    studio.backend.finish()
++    monkeypatch.setattr(policy, "installation_is_multi_user", lambda: False)
++    assert _identity(ask(OWNER, "load", old)) == _shown(new)
++    assert _identity(ask(OWNER, "status")) == _shown(new)
