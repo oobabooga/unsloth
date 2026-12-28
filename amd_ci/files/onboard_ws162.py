@@ -22,7 +22,8 @@ for k in range(1, 16):
     else: print("LIVE dark button", g("dark"), flush=True)
     time.sleep(6)
 print("LIVE chat page reached:", ok, flush=True)
-if ok:
+if ok: g("click?x=2320&y=164"); time.sleep(1)
+if ok and len(sys.argv) > 2:
     g("click?x=2320&y=164"); time.sleep(1); W, t = read("ready"); w = last(W, "today") or last(W, "help"); click(w); time.sleep(1); g("type?t=" + sys.argv[1]); time.sleep(1); g("shot?f=/out/typed.png"); g("key?k=Return")
     for i in range(1, 25):
         time.sleep(15); W, t = read(f"chat-{i:02d}"); print("LIVE chat", i, t[-160:], flush=True)
@@ -37,8 +38,7 @@ if ok:
     g("type?t=" + urllib.parse.quote("Write primes.py that prints the first ten primes, run it and show me the output")); time.sleep(1); g("shot?f=/out/code-typed.png"); g("key?k=Return"); old = ""
     for i in range(1, 21):
         time.sleep(15); W, t = read(f"code-{i:02d}"); print("LIVE code", i, t[-330:], flush=True)
-        w = last(W, "allow") or last(W, "trust") or last(W, "accept") or (last(W, "yes") if "proceed" in t else None)
-        if w: g(f"shot?f=/out/ask-{i:02d}.png")
-        if w: click(w)
+        if "requires approval" in t and last(W, "note"):
+            g(f"shot?f=/out/ask-{i:02d}.png"); n = last(W, "note"); g(f"click?x={n[1] + 304}&y={n[2]}"); print("LIVE allowed the command", flush=True); time.sleep(3)
         elif i > 5 and t == old: break
         old = t
