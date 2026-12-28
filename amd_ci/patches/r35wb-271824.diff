@@ -1,0 +1,443 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index cd48b4eed8d..520ae09d29e 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -1434,6 +1434,40 @@ def _mps_glue_status() -> Optional[dict]:
+         return None
+ 
+ 
++# file -> (id, account that brought it), of the load's LoRAs and of those that a request put in their place
++_LORA_ACCOUNTS_ATTR = "_unsloth_lora_accounts"
++
++
++def _record_lora_accounts(pipe: Any, specs: Any, entries: Any) -> None:
++    ids = [str(i) for (i, weight) in specs or () if i and float(weight)]
++    brought = {e[1]: (i, current_account_id()) for i, e in zip(ids, entries or ()) if len(e) > 1}
++    if brought:
++        held = getattr(pipe, "__dict__", {}).get(_LORA_ACCOUNTS_ATTR) or {}
++        setattr(pipe, _LORA_ACCOUNTS_ATTR, {**held, **brought})
++
++
++def _visible_baked_loras(pipe: Any, everybody: bool = False) -> tuple[list, list]:
++    """Names and specs for this account, or for a record that several share; a hidden LoRA keeps its place."""
++    from core.inference.diffusion_lora import HIDDEN_LORA, hidden_loras
++
++    names, specs = _baked_lora_names(pipe), _baked_lora_specs(pipe)
++    brought = getattr(pipe, "__dict__", {}).get(_LORA_ACCOUNTS_ATTR) if names else None
++    if everybody and brought:
++        # who shares a batch may use the load's
++        ids = {i for i, _account in brought.values()} - {s["id"] for s in _default_lora_specs(pipe)}
++    else:
++        ids = hidden_loras((brought or {}).values())
++    if ids:
++        # an entry without a file is one that a failed change left half written
++        files = [e[1] for e in pipe._unsloth_loras if e[0]]
++        names = [
++            name if file and brought.get(file, ("",))[0] not in ids else HIDDEN_LORA
++            for name, file in zip(names, files)
++        ]
++        specs = [{**spec, "id": HIDDEN_LORA} if spec["id"] in ids else spec for spec in specs]
++    return names, specs
++
++
+ def _baked_lora_names(pipe: Any) -> list:
+     """A baked adapter at scale 0 is not the same pipeline as none, so the recipe must record it."""
+     if not getattr(pipe, "_unsloth_loras_baked", False):
+@@ -1487,6 +1521,7 @@ def _record_load_lora_specs(pipe: Any, loras: Any) -> None:
+             specs.append((str(lora_id), weight))
+     try:
+         setattr(pipe, _LOAD_LORA_SPECS_ATTR, tuple(specs))
++        _record_lora_accounts(pipe, specs, getattr(pipe, "_unsloth_loras", ()))
+     except Exception:  # noqa: BLE001 - a pipe that refuses attributes just reports none
+         pass
+ 
+@@ -20588,6 +20623,7 @@ class DiffusionBackend:
+                 return False
+             raise
+         else:
++            _record_lora_accounts(pipe, specs, desired)
+             pipe._unsloth_loras = now
+             setattr(
+                 pipe,
+@@ -20742,6 +20778,7 @@ class DiffusionBackend:
+             logger.warning("diffusion.lora_merge: the new set needs a reload: %s", exc)
+             return False
+         else:
++            _record_lora_accounts(pipe, specs, desired)
+             pipe._unsloth_loras = desired
+             _record_baked_lora_specs(pipe, specs)
+             logger.info(
+@@ -22918,7 +22955,9 @@ class DiffusionBackend:
+                         "transformer_cache": state.transformer_cache,
+                         "cpu_offload": state.cpu_offload,
+                         # Adapters baked at LOAD time: disabling them at generate time is a different build, so record them.
+-                        "baked_loras": _baked_lora_names(state.pipe),
++                        "baked_loras": _visible_baked_loras(state.pipe)[0],
++                        # what the accounts that share one batch record
++                        "baked_loras_shared": _visible_baked_loras(state.pipe, everybody = True)[0],
+                         "active_loras": _active_lora_pairs(state.pipe),
+                         "workflow": workflow,
+                         "reference_resolution": ref_resolution,
+@@ -24710,6 +24749,7 @@ class DiffusionBackend:
+         lora_reason = lora_block or diffusion_lora.lora_unavailable_reason(
+             compiled = compiled, **lora_gate
+         )
++        baked_loras, baked_lora_specs = _visible_baked_loras(state.pipe)
+         return {
+             "loaded": True,
+             "repo_id": state.repo_id,
+@@ -24745,8 +24785,8 @@ class DiffusionBackend:
+             "render_engagement": _render_engagement(state.pipe),
+             "mps_glue": _mps_glue_status(),
+             "digest_gates": _digest_gate_status(),
+-            "baked_loras": _baked_lora_names(state.pipe),
+-            "baked_lora_specs": _baked_lora_specs(state.pipe),
++            "baked_loras": baked_loras,
++            "baked_lora_specs": baked_lora_specs,
+             "lora_slots": lora_slot.count(state.pipe),
+             "lora_fuse": lora_fuse_status(state.pipe),
+             "load_lora_specs": _default_lora_specs(state.pipe),
+diff --git a/studio/backend/core/inference/diffusion_lora.py b/studio/backend/core/inference/diffusion_lora.py
+index 86185eb1564..c32c76d200e 100644
+--- a/studio/backend/core/inference/diffusion_lora.py
++++ b/studio/backend/core/inference/diffusion_lora.py
+@@ -17,6 +17,7 @@ import struct
+ import threading
+ from dataclasses import dataclass, field
+ from pathlib import Path
++from types import SimpleNamespace
+ from typing import Any, Optional
+ 
+ from utils.hf_xet_fallback import hf_hub_download_with_xet_fallback
+@@ -317,6 +318,36 @@ def _account_allows():
+     return allows
+ 
+ 
++HIDDEN_LORA = "another account's LoRA"
++
++
++def may_use(lora_id: str) -> bool:
++    """The rule that a request with this LoRA has to pass, without asking the Hub."""
++    from fastapi import HTTPException
++    from hub.services.models import account_access
++
++    if not account_access.managed_account():
++        return True
++    pick = SimpleNamespace(loras = [SimpleNamespace(id = lora_id)])
++    try:
++        for reference in account_access.media_adapter_references(pick):
++            account_access.require_model_access(reference, offline = True)
++    except HTTPException:
++        return False
++    return True
++
++
++def hidden_loras(brought: Any) -> set[str]:
++    """Of (id, account that brought it) the ids whose names this account may not know."""
++    from hub.services.models import account_access
++    from utils.account_context import current_account_id
++
++    if not account_access.managed_account():
++        return set()
++    me = current_account_id()
++    return {i for i, account in set(brought) if account != me and not may_use(i)}
++
++
+ def _open_pinned(path: Path):
+     """Check the handle is the resolved file, so a swapped link cannot redirect."""
+     f = open(path, "rb")
+diff --git a/studio/backend/core/inference/generate_image_tool.py b/studio/backend/core/inference/generate_image_tool.py
+index 77c919c1f20..e35ef655408 100644
+--- a/studio/backend/core/inference/generate_image_tool.py
++++ b/studio/backend/core/inference/generate_image_tool.py
+@@ -238,7 +238,6 @@ def chat_loras(status: Optional[dict]) -> list[_ChatLora]:
+     if not family or family in _MERGES_LORAS_AT_LOAD:
+         return []
+     from core.inference import diffusion_lora
+-    from hub.services.models import account_access
+ 
+     try:
+         entries = diffusion_lora.list_loras(family = family)
+@@ -250,10 +249,10 @@ def chat_loras(status: Optional[dict]) -> list[_ChatLora]:
+     tp = status.get("tp_lora") is True
+     if baked or (quant in _BAKING_SCHEMES and not tp):
+         known = {entry.id: entry for entry in entries}
+-        offered = dict(_load_specs(status, "load_lora_specs")) if baked else {}
+-        for i, w in baked:
+-            # One that a request put in place of the load's may be another account's private file.
+-            if i in known or not account_access.managed_account():
++        offered: dict[str, float] = {}
++        for i, w in (*_load_specs(status, "load_lora_specs"), *baked) if baked else ():
++            # It may be another account's private file.
++            if i in known or (i != diffusion_lora.HIDDEN_LORA and diffusion_lora.may_use(i)):
+                 offered.setdefault(i, w)
+         return [
+             _ChatLora(i, known[i].display_name, w or 1.0, _trigger_of(known[i]))
+@@ -263,6 +262,8 @@ def chat_loras(status: Optional[dict]) -> list[_ChatLora]:
+         ]
+     offers = _installed_offers(entries, engine = status.get("engine"), tp = tp)
+     for lora_id, weight in _load_specs(status, "load_lora_specs"):
++        if lora_id in offers or not diffusion_lora.may_use(lora_id):
++            continue
+         offers.setdefault(lora_id, _ChatLora(lora_id, lora_id, weight or 1.0))
+     return list(offers.values())
+ 
+diff --git a/studio/backend/core/inference/image_request_batching.py b/studio/backend/core/inference/image_request_batching.py
+index 4cf8f2576ac..09332e151a2 100644
+--- a/studio/backend/core/inference/image_request_batching.py
++++ b/studio/backend/core/inference/image_request_batching.py
+@@ -157,6 +157,8 @@ def _split(
+         raise ValueError(f"a batch of {wanted} images returned {len(images)}")
+     if len({member.owner for member in members}) > 1:
+         result = {k: v for k, v in result.items() if k not in _PROMPT_DERIVED_FIELDS}
++        if "baked_loras_shared" in result:
++            result["baked_loras"] = result["baked_loras_shared"]
+     parts = []
+     start = 0
+     call_size = sum(len(member.seeds) for member in members)
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 7cc2355c655..3d1f9cbbe3c 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -23747,13 +23747,10 @@ class VideoBackend:
+             "precision_options_card": physical_gpu_id_for_ordinal(
+                 state.placed_ordinal if state.placed_ordinal is not None else state.gpu_ordinal
+             ),
+-            "baked_loras": video_lora.baked_lora_names(getattr(state, "pipe", None)),
+-            "baked_lora_specs": video_lora.baked_lora_specs(getattr(state, "pipe", None)),
+-            "baked_lora_files": video_lora.baked_lora_files(getattr(state, "pipe", None)),
++            **video_lora.visible_loras(getattr(state, "pipe", None)),
+             "lora_fuse": video_lora.lora_fuse_status(getattr(state, "pipe", None)),
+             "lora_strength_in_place": video_lora.strength_in_place(getattr(state, "pipe", None)),
+             "lora_change_in_place": video_lora_swap.offered(state),
+-            "switchable_loras": video_lora.switchable_loras(getattr(state, "pipe", None)),
+             # Structural refusal only (kind, two experts); the transformer_quant refusal depends on the next load.
+             "lora_refusal": video_lora.load_refusal(fam, state.kind, None),
+             **_nvfp4_backend_fields(_video_transformer_quant_backend(state), owner = self),
+diff --git a/studio/backend/core/inference/video_lora.py b/studio/backend/core/inference/video_lora.py
+index 422d4684593..8bfa9de7214 100644
+--- a/studio/backend/core/inference/video_lora.py
++++ b/studio/backend/core/inference/video_lora.py
+@@ -15,6 +15,7 @@ from pathlib import Path
+ from typing import Any, Iterable, Optional
+ 
+ from loggers import get_logger
++from utils.account_context import current_account_id
+ 
+ from .diffusion_load_stop import raise_if_load_stopped
+ 
+@@ -24,6 +25,7 @@ logger = get_logger(__name__)
+ LORAS_ATTR = "_unsloth_loras"
+ LORAS_BAKED_ATTR = "_unsloth_loras_baked"
+ BAKED_SPECS_ATTR = "_unsloth_baked_lora_specs"
++LOADED_BY_ATTR = "_unsloth_loras_loaded_by"
+ 
+ _PREFIXES = ("transformer.", "base_model.model.", "diffusion_model.", "model.diffusion_model.")
+ _A_SUFFIXES = (".lora_A.weight", ".lora_A.default.weight", ".lora_down.weight")
+@@ -1571,6 +1573,30 @@ def mark_baked(pipe: Any, baked: tuple, specs: Any) -> None:
+     setattr(pipe, LORAS_ATTR, tuple(baked))
+     setattr(pipe, LORAS_BAKED_ATTR, bool(baked))
+     setattr(pipe, BAKED_SPECS_ATTR, tuple(active_specs(specs)) if baked else ())
++    setattr(pipe, LOADED_BY_ATTR, current_account_id())
++
++
++def visible_loras(pipe: Any) -> dict[str, Any]:
++    """The status fields that name LoRAs, for this account. The model of another account shows them while a load
++    of this account still runs."""
++    from .diffusion_lora import HIDDEN_LORA, hidden_loras
++
++    specs, files = baked_lora_specs(pipe), baked_lora_files(pipe)
++    names, switchable = baked_lora_names(pipe), switchable_loras(pipe)
++    account = getattr(pipe, LOADED_BY_ATTR, None)
++    ids = hidden_loras((spec["id"], account) for spec in specs)
++    if ids:
++        baked = [i for (i, _w) in getattr(pipe, BAKED_SPECS_ATTR, ()) or ()]
++        names = [HIDDEN_LORA if i in ids else name for i, name in zip(baked, names)]
++        specs = [{**spec, "id": HIDDEN_LORA} if spec["id"] in ids else spec for spec in specs]
++        files = {i: file for i, file in files.items() if i not in ids}
++        switchable = [i for i in switchable if i not in ids]
++    return {
++        "baked_loras": names,
++        "baked_lora_specs": specs,
++        "baked_lora_files": files,
++        "switchable_loras": switchable,
++    }
+ 
+ 
+ def baked_lora_names(pipe: Any) -> list[str]:
+diff --git a/studio/backend/tests/test_diffusion_lora_of_one_request.py b/studio/backend/tests/test_diffusion_lora_of_one_request.py
+index 39ead7bf43d..991b2d0260c 100644
+--- a/studio/backend/tests/test_diffusion_lora_of_one_request.py
++++ b/studio/backend/tests/test_diffusion_lora_of_one_request.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import dataclasses
+ import sys
+ from pathlib import Path
+ 
+@@ -13,7 +14,7 @@ import pytest
+ torch = pytest.importorskip("torch")
+ np = pytest.importorskip("numpy")
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+-from test_account_inference_isolation import ALICE, OWNER, client_for  # noqa: E402
++from test_account_inference_isolation import ALICE, BOB, OWNER, client_for  # noqa: E402
+ from test_diffusion_gguf_int8_real_load import DIM, _transformer, _write_base  # noqa: E402
+ from test_diffusion_routes import client  # noqa: E402,F401
+ from test_openai_images_generations_route import _make_client  # noqa: E402
+@@ -30,6 +31,7 @@ from core.inference.diffusion_torchao_patches import (  # noqa: E402
+ 
+ LAYERS = [f"layers.0.attention.to_{x}" for x in "qkv"]
+ ONE, TWO = [("one", 1.0)], [("two", 1.0)]
++HIDDEN = "another account's LoRA"
+ 
+ 
+ @pytest.fixture
+@@ -203,3 +205,109 @@ def test_another_account_never_gets_the_lora_it_may_not_use(engine, monkeypatch)
+             r = c.post(path, json = {**BODY, **body})
+             assert r.status_code == 200, r.text
+             assert _used(engine) == ONE
++
++
++def test_another_accounts_private_lora_is_in_the_model_without_its_name(engine, monkeypatch):
++    """Alice loaded the model with "one"; the owner's private "two" goes in for one picture."""
++    from core.inference import gpu_arbiter
++    from fastapi import HTTPException
++    from hub.services.models import account_access
++
++    def allowed(reference, *_a, **_k):
++        if "two" in Path(str(reference)).name:
++            raise HTTPException(status_code = 404, detail = "Model not found")
++
++    recipes = []
++    save = _make_client(engine)[2]
++    monkeypatch.setattr(account_access, "require_model_access", allowed)
++    monkeypatch.setattr(gpu_arbiter, "_owner", "diffusion")
++    monkeypatch.setattr(gpu_arbiter, "_owner_account", ALICE.account_id)
++    monkeypatch.setattr(gallery, "save", lambda *a, **k: recipes.append(a[1]) or save(*a, **k))
++    monkeypatch.setattr(gallery, "image_b64", lambda i: "QUJD")
++    size = {"width": 256, "height": 256}
++
++    def draw(account, *loras):
++        body = {**BODY, **size, "loras": [{"id": i, "weight": w} for i, w in loras]}
++        with client_for(account) as c:
++            r = c.post("/api/inference/images/generate", json = body)
++        assert r.status_code == 200, r.text
++        return recipes[-1]["baked_loras"]
++
++    def seen(account):
++        with client_for(account) as c:
++            r = c.get("/api/inference/images/status")
++        body = r.json()
++        names, specs = body["baked_loras"], body["baked_lora_specs"]
++        return names, [(s["id"], s["weight"]) for s in specs], body["lora_slots"], r.text
++
++    draw(OWNER, *ONE)
++    before = seen(ALICE)
++    assert before[:3] == (["one"], ONE, 1)
++    assert draw(OWNER, *TWO) == ["two"]
++    assert seen(OWNER)[:3] == (["two"], TWO, 1)
++    names, specs, slots, text = seen(ALICE)
++    assert '"two"' not in text
++    # not the LoRA of the load, and there is still one: the page has to know both
++    assert (names, specs, slots) == ([HIDDEN], [(HIDDEN, 1.0)], 1)
++    # switched off it stays part of the build that the recipe records
++    assert draw(ALICE) == draw(BOB) == [HIDDEN]
++    assert seen(ALICE)[:2] == (names, specs)
++    assert draw(ALICE, *ONE) == ["one"]
++    assert seen(ALICE)[:3] == before[:3]
++
++    # the one who brought it, and everybody who may use the file, see the name
++    assert draw(OWNER, *TWO) == ["two"]
++    monkeypatch.setattr(account_access, "require_model_access", lambda *_a, **_k: None)
++    assert seen(ALICE)[:2] == (["two"], TWO)
++    assert draw(ALICE, *ONE) == ["one"] and draw(ALICE, *TWO) == ["two"]
++    monkeypatch.setattr(account_access, "require_model_access", allowed)
++    assert seen(ALICE)[:2] == (["two"], TWO)
++
++
++def test_accounts_in_one_batch_do_not_record_the_leaders_lora_name(engine):
++    from core.inference.image_request_batching import _Member, _split
++
++    def batch(*owners):
++        members = [_Member(owner = o, seeds = [i], **rest) for i, o in enumerate(owners)]
++        return [part["baked_loras"] for part in _split(dict(result), members)]
++
++    fields = {f.name for f in dataclasses.fields(_Member)} - {"owner", "seeds"}
++    rest = {name: None for name in fields}
++    _draw(engine, TWO)
++    result = engine.generate(
++        prompt = "a cat", loras = [], width = 256, height = 256, steps = 2, seed = 0, batch_size = 2
++    )
++    assert batch("owner", "owner") == [["two"], ["two"]]
++    assert batch("owner", "alice") == [[HIDDEN]] * 2
++    _draw(engine, ONE)
++    result = engine.generate(
++        prompt = "a cat", loras = [], width = 256, height = 256, steps = 2, seed = 0, batch_size = 2
++    )
++    assert batch("owner", "alice") == [["one"], ["one"]]
++
++
++def test_a_load_over_another_accounts_model_does_not_name_its_lora(engine, monkeypatch):
++    """Until the new model is in, the status still describes the owner's, which was loaded with "one"."""
++    from core.inference import gpu_arbiter
++    from fastapi import HTTPException
++    from hub.services.models import account_access
++
++    def refuse(*_a, **_k):
++        raise HTTPException(status_code = 404, detail = "Model not found")
++
++    monkeypatch.setattr(dl, "list_loras", lambda **_: [])
++    monkeypatch.setattr(gpu_arbiter, "_owner", "diffusion")
++    monkeypatch.setattr(gpu_arbiter, "_owner_account", ALICE.account_id)
++
++    def seen():
++        with client_for(ALICE) as c:
++            status = c.get("/api/inference/images/status")
++            offers = c.get("/api/inference/images/loaded-loras").json()["loras"]
++        return status.json()["baked_lora_specs"], [o["id"] for o in offers], status.text
++
++    monkeypatch.setattr(account_access, "require_model_access", lambda *_a, **_k: None)
++    assert seen()[:2] == ([{"id": "one", "weight": 1.0}], ["one"])
++    monkeypatch.setattr(account_access, "require_model_access", refuse)
++    specs, offers, text = seen()
++    assert (specs, offers) == ([{"id": HIDDEN, "weight": 1.0}], [])
++    assert '"one"' not in text
+diff --git a/studio/backend/tests/test_video_gguf_lora.py b/studio/backend/tests/test_video_gguf_lora.py
+index 9dfa5a0354b..4108466a061 100644
+--- a/studio/backend/tests/test_video_gguf_lora.py
++++ b/studio/backend/tests/test_video_gguf_lora.py
+@@ -22,6 +22,7 @@ from safetensors.torch import save_file  # noqa: E402
+ import core.inference.video as video_mod  # noqa: E402
+ from core.inference import video_lora  # noqa: E402
+ from core.inference.video_families import detect_video_family  # noqa: E402
++from utils.account_context import OWNER, AccountContext, run_as  # noqa: E402
+ 
+ _TESTS_DIR = str(Path(__file__).resolve().parent)
+ if _TESTS_DIR not in sys.path:
+@@ -433,6 +434,24 @@ def test_a_real_gguf_load_attaches_them(fake_runtime, monkeypatch, tmp_path, lor
+     assert asked == ([(True, [(path, 0.8)], "ltx-2.5", True)] if loras else [])
+     assert status["baked_loras"] == (["style"] if loras else [])
+     assert status["lora_strength_in_place"] is bool(loras)
++    assert (status["baked_lora_files"], status["switchable_loras"]) == (
++        {},
++        ["style"] if loras else [],
++    )
++    # an account that starts a load of its own reads this status until its model is in
++    names = ("baked_loras", "baked_lora_specs", "baked_lora_files", "switchable_loras")
++    seen = {
++        account.username: run_as(account, backend.status)
++        for account in (OWNER, AccountContext("a" * 32, "alice"))
++    }
++    assert {k: seen[OWNER.username][k] for k in names} == {k: status[k] for k in names}
++    hidden = "another account's LoRA"
++    assert {k: seen["alice"][k] for k in names} == {
++        "baked_loras": [hidden] if loras else [],
++        "baked_lora_specs": [{"id": hidden, "weight": 0.8}] if loras else [],
++        "baked_lora_files": {},
++        "switchable_loras": [],
++    }
+     assert video_mod._memory_levers_key(backend._state).get("loras") == ("style" if loras else None)
+ 
+ 
