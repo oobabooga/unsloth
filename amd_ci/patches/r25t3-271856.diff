@@ -1,0 +1,540 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index c0842921db9..ee60b050b80 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -159,6 +159,7 @@ from .diffusion_multigpu import (
+     end_cfg_render,
+     flux3_rows_pair_render,
+     release_cfg_prefix_kv,
++    cfg_replica_is_current,
+     drop_displaced_cfg_router,
+     install_cfg_parallel,
+     multigpu_mode,
+@@ -168,6 +169,7 @@ from .diffusion_multigpu import (
+     set_cfg_parallel_fallback,
+     placement_status as multigpu_placement_status,
+     refine_plan_for_multigpu,
++    replica_scales_enabled,
+     uninstall_cfg_parallel,
+     with_load_selection,
+ )
+@@ -1667,6 +1669,20 @@ def _set_pinned_lora_scales(pipe: Any, weights: dict) -> bool:
+     return True
+ 
+ 
++def _follow_pinned_scales(pipe: Any, current_copy: bool) -> None:
++    """The denoiser's copy on the second card takes the new scales too; one that cannot is built again."""
++    # LoKR keeps its scales in buffers and some LoRAs change norms too: the mirror writes neither.
++    follows = (
++        current_copy
++        and replica_scales_enabled()
++        and not lora_files.kron_names(pipe)
++        and not lora_changes.held(pipe)
++    )
++    if follows and mirror_cfg_replica_adapter_scales(pipe, logger):
++        return
++    invalidate_cfg_replica(pipe, "the LoRA adapters changed", logger)
++
++
+ def _bypass_zero_baked_loras(pipe: Any, weights: dict) -> bool:
+     """Compiled, a zero-scale LoRA still changes bf16 rounding; when True is returned, drop captured graphs."""
+     layers = []
+@@ -20620,12 +20636,13 @@ class DiffusionBackend:
+                 disabled = tuple((n, p, 0.0) for (n, p, _w) in current)
+                 if _remerge_quant_loras(state, pipe, disabled):
+                     return
++                current_copy = cfg_replica_is_current(pipe)
+                 # Pinned scales are read at run time (no recompile or recapture); bypassing all-zero layers takes one recapture.
+                 if _set_pinned_lora_scales(pipe, {}):
+                     pipe._unsloth_loras = disabled
+                     if _bypass_zero_baked_loras(pipe, {}):
+                         cuda_graph.reset_all(getattr(state, "cuda_graphs", ()))
+-                        invalidate_cfg_replica(pipe, "the LoRA adapters were switched off", logger)
++                    _follow_pinned_scales(pipe, current_copy)
+                     return
+                 lora_files.set_adapter_weights(pipe, names, [0.0] * len(names))
+                 _bypass_zero_baked_loras(pipe, {})
+@@ -20669,11 +20686,12 @@ class DiffusionBackend:
+         _refuse_weight_change_on_streamed_graph(state, weights)
+         if _remerge_quant_loras(state, pipe, updated):
+             return
++        current_copy = cfg_replica_is_current(pipe)
+         if _set_pinned_lora_scales(pipe, weights):
+             pipe._unsloth_loras = updated
+             if _bypass_zero_baked_loras(pipe, weights):
+                 cuda_graph.reset_all(getattr(state, "cuda_graphs", ()))
+-                invalidate_cfg_replica(pipe, "the LoRA adapters were switched on or off", logger)
++            _follow_pinned_scales(pipe, current_copy)
+             return
+         lora_files.set_adapter_weights(
+             pipe,
+diff --git a/studio/backend/core/inference/diffusion_multigpu.py b/studio/backend/core/inference/diffusion_multigpu.py
+index 3e4749f71ee..685ecdb39ea 100644
+--- a/studio/backend/core/inference/diffusion_multigpu.py
++++ b/studio/backend/core/inference/diffusion_multigpu.py
+@@ -4048,14 +4048,16 @@ def _copy_module(module: Any, device: Any) -> Any:
+     if "_unsloth_adaln" in module.__dict__:
+         from .diffusion_adaln_precompute import replica_memo
+         replica_memo(module, device, memo)
+-    # A baked LoRA's pinned scale is in a plain dict, not a buffer: the copy needs its own on ``device``.
+-    for sub in module.modules():
+-        scaling = sub.__dict__.get("scaling")
+-        if isinstance(scaling, dict):
+-            for value in scaling.values():
+-                if isinstance(value, torch.Tensor) and id(value) not in memo:
+-                    memo[id(value)] = value.detach().to(device)
+-                    keep.append(value)
++    # A baked LoRA's pinned scale is in a plain dict, not a buffer. The copy needs its own on ``device``, a normal
++    # tensor although a picture builds it in inference mode: a new strength is written into it later.
++    with torch.inference_mode(False):
++        for sub in module.modules():
++            scaling = sub.__dict__.get("scaling")
++            if isinstance(scaling, dict):
++                for value in scaling.values():
++                    if isinstance(value, torch.Tensor) and id(value) not in memo:
++                        memo[id(value)] = value.detach().to(device).clone()
++                        keep.append(value)
+     memo[id(memo)] = keep
+     replica = copy.deepcopy(module, memo)
+     router = module.__dict__.get("forward")
+@@ -4866,6 +4868,7 @@ class CfgParallelRouter:
+         self.replica_factory = replica_factory or (lambda: build_replica(module, self.secondary))
+         self.worker: Optional[_ReplicaWorker] = None
+         self.disabled_reason: Optional[str] = None
++        self.dropped = False  # a copy whose memory on the card may still be held
+         self.lent = False
+         self.short_this_render: Optional[str] = None
+         self.prev_latent: Any = None
+@@ -4982,6 +4985,7 @@ class CfgParallelRouter:
+             self.worker.close()
+             self.worker = None
+         self._drop_pending()
++        self.dropped = self.dropped or self.replica is not None
+         self.replica = None
+         self.kv_mirrors.clear()
+         self.kv_declined.clear()
+@@ -4997,6 +5001,17 @@ class CfgParallelRouter:
+         self.template = None
+         self.b0_leaves = {}
+ 
++    def _free_dropped(self) -> None:
++        """What is left of an earlier copy looks like another program on the card, and the new one is refused."""
++        if not self.dropped:
++            return
++        from .diffusion_cuda_graph import outside_capture
++
++        with outside_capture(), _device_context(self.secondary):
++            gc.collect()  # swapped kernels refer back to their modules
++            _empty_cache_synced()
++        self.dropped = False
++
+     def end_render(self) -> None:
+         self.short_this_render = None
+         self._drop_pending()
+@@ -5848,6 +5863,7 @@ class CfgParallelRouter:
+             tokens = latent_tokens(module, latent)
+             need_mib = replica_need_mib(module, tokens)
+             automatic = getattr(self, "automatic_idle_only", False)
++            self._free_dropped()
+             # Read utilization before the memory read opens our context, which itself shows as busy.
+             own_mib = int(getattr(self, "own_mib", 0) or 0)
+             util = (
+@@ -7008,10 +7024,49 @@ def invalidate_cfg_replica(
+ 
+ 
+ _ADAPTER_SCALE_ATTRS = ("scaling", "_active_adapter", "_disable_adapters")
++# 0: another strength of a LoRA that an INT8 / FP8 load holds builds the second-card copy again
++REPLICA_SCALES_ENV = "UNSLOTH_DIFFUSION_REPLICA_LORA_SCALES"
++
++
++def replica_scales_enabled() -> bool:
++    raw = (os.environ.get(REPLICA_SCALES_ENV) or "").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
++def cfg_replica_is_current(pipe: Any) -> bool:
++    """Whether the second-card copy still is the denoiser as it stands: only such a copy may take just new LoRA scales."""
++    try:
++        router = _CFG_ROUTERS.get(pipe) if pipe is not None else None
++        module = router.module_ref() if router is not None and router.replica is not None else None
++        return module is not None and weights_fingerprint(module) == router.fingerprint
++    except Exception:  # noqa: BLE001 - unverifiable: the copy is built again
++        return False
++
++
++def _mirror_scales(held: dict, wanted: dict) -> bool:
++    """Bring one layer's scales on the copy to ``wanted``, inside the dict and the tensors it already has: its compiled
++    code and kernels read a pinned scale at run time. True when a Python value changed, which is a compile guard."""
++    torch = _torch()
++    changed = False
++    for name, value in wanted.items():
++        mine = held[name]
++        if isinstance(value, torch.Tensor):
++            if not isinstance(mine, torch.Tensor):
++                raise ValueError(f"the copy holds no tensor for the scale of {name}")
++            mine.copy_(value)
++        elif isinstance(mine, torch.Tensor):
++            raise ValueError(f"the copy holds a tensor for the scale of {name}")
++        elif mine != value:
++            held[name] = value
++            changed = True
++    return changed
+ 
+ 
+ def mirror_cfg_replica_adapter_scales(pipe: Any, logger: Any = None) -> bool:
+-    """Mirror LoRA scales after a weight-only change; on False the caller must drop the replica."""
++    """After a LoRA weight-only change (``set_adapters`` on the same adapter set, or new values in pinned scales), copy
++    each adapter layer's scales and active-adapter state onto the CFG-parallel replica instead of dropping it. True when
++    mirrored (the replica now computes what the source does); False when there was nothing to mirror or the layers do not
++    line up, in which case the caller drops the replica as before."""
+     try:
+         router = _CFG_ROUTERS.get(pipe) if pipe is not None else None
+     except TypeError:
+@@ -7035,22 +7090,29 @@ def mirror_cfg_replica_adapter_scales(pipe: Any, logger: Any = None) -> bool:
+         copy_layer = dst.get(name)
+         if copy_layer is None or set(copy_layer.scaling) != set(layer.scaling):
+             return False  # a different adapter set: only a rebuild is right
+-    for name, layer in src:
+-        copy_layer = dst[name]
+-        for attr in _ADAPTER_SCALE_ATTRS:
+-            if attr in layer.__dict__:
+-                value = layer.__dict__[attr]
+-                copy_layer.__dict__[attr] = (
+-                    dict(value) if isinstance(value, dict) else copy.copy(value)
+-                )
++    guards_changed = False
+     try:
+-        # the fingerprint covers adapter scales: without this the next step rebuilds the replica
++        with _torch().no_grad():
++            for name, layer in src:
++                copy_layer = dst[name]
++                for attr in _ADAPTER_SCALE_ATTRS:
++                    if attr not in layer.__dict__:
++                        continue
++                    value = layer.__dict__[attr]
++                    held = copy_layer.__dict__.get(attr)
++                    if isinstance(value, dict):
++                        guards_changed |= _mirror_scales(held, value)
++                    elif held != value:
++                        copy_layer.__dict__[attr] = copy.copy(value)
++                        guards_changed = True
++        # the fingerprint covers adapter scales: record the new ones as the replica's, else the next step rebuilds it
+         router.fingerprint = weights_fingerprint(module)
+-    except Exception:  # noqa: BLE001 - unverifiable: drop the replica as before
++    except Exception:  # noqa: BLE001 - half written or unverifiable: drop the replica as before
+         return False
+-    # Python-valued scales are compile guards: both sides may recompile, so they warm one at a time again
+-    router.warm_primary.clear()
+-    router.warm_replica.clear()
++    if guards_changed:
++        # Python values are guards of a compiled region: both sides may recompile, so they warm one at a time again
++        router.warm_primary.clear()
++        router.warm_replica.clear()
+     router.stats["adapter_scale_mirrors"] = router.stats.get("adapter_scale_mirrors", 0) + 1
+     try:
+         from .diffusion_int8_lora_columns import refit
+diff --git a/studio/backend/tests/test_diffusion_int8_lora_columns.py b/studio/backend/tests/test_diffusion_int8_lora_columns.py
+index b66d25a9f86..b2e453ea580 100644
+--- a/studio/backend/tests/test_diffusion_int8_lora_columns.py
++++ b/studio/backend/tests/test_diffusion_int8_lora_columns.py
+@@ -18,6 +18,7 @@ from core.inference import diffusion_int8_fused as int8_fused  # noqa: E402
+ from core.inference import diffusion_int8_gemm as gemm  # noqa: E402
+ from core.inference import diffusion_int8_lora_columns as cols  # noqa: E402
+ from core.inference import diffusion_lora_addmm as addmm  # noqa: E402
++from core.inference.diffusion_multigpu import _mirror_scales  # noqa: E402
+ 
+ BF = torch.bfloat16
+ K = 512
+@@ -701,7 +702,14 @@ def test_a_copy_on_another_card_builds_its_own_columns():
+         )
+         assert cols.rebuild_replica(m, replica) == 3
+         assert replica.to_q.__dict__[cols.REC] is not m.to_q.__dict__[cols.REC]
+-        assert torch.equal(cols.forward(replica.to_q, x), cols.forward(m.to_q, x))
++        before = cols.forward(replica.to_q, x)
++        assert torch.equal(before, cols.forward(m.to_q, x))
++        # another strength reaches the copy's own columns in place
++        for t in QKV:
++            getattr(m, t).scaling["style"].fill_(0.3)
++            assert not _mirror_scales(getattr(replica, t).scaling, getattr(m, t).scaling)
++        after = cols.forward(replica.to_q, x)
++        assert torch.equal(after, cols.forward(m.to_q, x)) and not torch.equal(after, before)
+     assert cols.rebuild_replica(_attn(), _attn()) == 0
+ 
+ 
+@@ -879,3 +887,35 @@ def test_an_eager_load_keeps_its_bit_identical_routes():
+         gemm.lora_base(getattr(m, t)).__dict__[gemm._EXACT] = True
+     with torch.no_grad():
+         assert cols.install(m) == 0
++
++
++@pytest.mark.parametrize("raised", [1.5, 2.0])
++def test_a_raised_strength_reaches_the_columns_on_the_second_card(monkeypatch, raised):
++    from core.inference import diffusion_multigpu as mg
++
++    m, replica = _attn(), _attn()
++    set_strength, x = _pinned(m, monkeypatch), _close_rows(m, 0.45)
++    pipe = types.SimpleNamespace()
++    router = types.SimpleNamespace(
++        replica = replica,
++        module_ref = lambda: m,
++        fingerprint = None,
++        warm_primary = {1},
++        warm_replica = {1},
++        stats = {},
++    )
++    monkeypatch.setattr(mg, "_CFG_ROUTERS", types.SimpleNamespace(get = lambda _pipe: router))
++    with torch.no_grad():
++        cols.install(m)
++        assert cols.rebuild_replica(m, replica) == 3
++        its = replica.to_q.__dict__[cols.REC]
++        for strength in (raised, 0.3, raised):
++            assert set_strength(strength)
++            assert mg.mirror_cfg_replica_adapter_scales(pipe)
++            assert replica.to_q.__dict__[cols.REC] is its
++            assert all(map(torch.equal, its.wide, m.to_q.__dict__[cols.REC].wide))
++            for t in QKV:
++                assert torch.equal(
++                    cols.forward(getattr(replica, t), x), cols.forward(getattr(m, t), x)
++                )
++    assert router.warm_replica == {1}  # nothing compiles again
+diff --git a/studio/backend/tests/test_diffusion_replica_lora_strength.py b/studio/backend/tests/test_diffusion_replica_lora_strength.py
+new file mode 100644
+index 00000000000..fe5daad8df7
+--- /dev/null
++++ b/studio/backend/tests/test_diffusion_replica_lora_strength.py
+@@ -0,0 +1,235 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Two cards, an INT8 load with a LoRA: another strength reaches the copy on the second card without building it again.
++The engine, the router, PEFT and a tiny random Z-Image pipeline are real; both "cards" are the CPU."""
++
++from __future__ import annotations
++
++import gc
++import sys
++import types
++import weakref
++from pathlib import Path
++
++import pytest
++
++torch = pytest.importorskip("torch")
++peft = pytest.importorskip("peft")
++pytest.importorskip("diffusers.models.transformers.transformer_z_image")
++
++_TESTS = Path(__file__).resolve().parent
++if str(_TESTS) not in sys.path:
++    sys.path.insert(0, str(_TESTS))
++
++from core.inference import diffusion as D  # noqa: E402
++from core.inference import diffusion_multigpu as mg  # noqa: E402
++from core.inference import diffusion_sequence_parallel as sp  # noqa: E402
++from core.inference.diffusion_quant_pad import PadToMinM  # noqa: E402
++from test_diffusion_zimage_rows_pairs import (  # noqa: E402,F401  (fixture)
++    _backend,
++    _clean,
++    _equal,
++    _render,
++)
++
++SWITCH = "UNSLOTH_DIFFUSION_REPLICA_LORA_SCALES"
++PATHS = {"style": "/loras/style.safetensors", "ink": "/loras/ink.safetensors"}
++
++
++@pytest.fixture(autouse = True)
++def _default_switch(monkeypatch):
++    monkeypatch.delenv(SWITCH, raising = False)
++
++
++def _lora_layers(module):
++    return [m for m in module.modules() if isinstance(m.__dict__.get("scaling"), dict)]
++
++
++def _engine(
++    monkeypatch,
++    *,
++    two_cards,
++    names = ("style",),
++    padded = False,
++):
++    """A load that baked ``names`` at 0.8, as ``load_pipeline`` leaves it: adapters attached, scales pinned."""
++    engine, pipe, router = _backend(monkeypatch, two_cards = two_cards)
++    dit = pipe.transformer
++    for i, name in enumerate(names):
++        torch.manual_seed(100 + i)
++        config = peft.LoraConfig(
++            r = 4, lora_alpha = 4, target_modules = ["to_q", "to_k", "to_v"], init_lora_weights = False
++        )
++        peft.inject_adapter_in_model(config, dit, adapter_name = name)
++    layers = _lora_layers(dit)
++    assert layers
++    for layer in layers:
++        layer.set_adapter(list(names))
++        for name in names:
++            layer.set_scale(name, 0.8)
++    if padded:  # as an INT8 load on NVIDIA wraps its small layers
++        parents = [m for m in dit.modules() if getattr(m, "to_q", None) in layers]
++        assert parents
++        for parent in parents:
++            parent.to_q = PadToMinM(parent.to_q)
++    dit.requires_grad_(False)
++    pipe._unsloth_loras = tuple((n, PATHS[n], 0.8) for n in names)
++    pipe._unsloth_loras_baked = True
++    object.__setattr__(engine._state, "transformer_quant", "int8")
++    assert D._pin_baked_lora_scales(pipe, torch.device("cpu")) == len(layers) * len(names)
++    monkeypatch.setattr(
++        engine,
++        "_resolve_lora_set",
++        lambda specs, **_kw: tuple((n, PATHS[n], float(w)) for n, w in specs),
++    )
++    return engine, pipe, router
++
++
++def test_the_copy_holds_scales_of_its_own_that_can_be_written(monkeypatch):
++    engine, pipe, router = _engine(monkeypatch, two_cards = True)
++    _sweep(engine, GRID[:1], batch_size = 2)  # built at the first step, inside inference mode
++    for mine, first in zip(_lora_layers(router.replica), _lora_layers(pipe.transformer)):
++        assert not mine.scaling["style"].is_inference()
++        assert mine.scaling["style"].data_ptr() != first.scaling["style"].data_ptr()
++
++
++def _sweep(engine, strengths, **call):
++    out = []
++    for loras in strengths:
++        out += _render(engine, seed = 5, loras = loras, **call)
++    return out
++
++
++GRID = [[("style", w)] for w in (0.8, 0.4, 1.0, 0.8)]
++
++
++@pytest.mark.parametrize("pictures", [1, 2])
++def test_a_strength_grid_builds_the_second_card_copy_once(monkeypatch, pictures):
++    alone, _pipe, _none = _engine(monkeypatch, two_cards = False)
++    want = _sweep(alone, GRID, batch_size = pictures)
++    assert not (want[0] == want[pictures]).all()  # the strength shows in the picture
++    engine, pipe, router = _engine(monkeypatch, two_cards = True)
++    if pictures == 1:
++        sp.note_min_tokens(
++            pipe.transformer, 1
++        )  # a tiny picture splits its steps by tokens like a large one
++    got = _sweep(engine, GRID, batch_size = pictures)
++    assert router.stats["steps_parallel"] > 0 and router.disabled_reason is None, router.stats
++    assert router.stats["replica_rebuilds"] == 0, router.stats
++    if pictures == 2:  # one whole picture per card: the one-card pixels
++        _equal(got, want)
++    else:
++        assert max(int(abs(a.astype(int) - b.astype(int)).max()) for a, b in zip(got, want)) <= 2
++
++
++def test_a_padded_int8_layer_follows_too(monkeypatch):
++    alone, _pipe, _none = _engine(monkeypatch, two_cards = False, padded = True)
++    want = _sweep(alone, GRID, batch_size = 2)
++    engine, _pipe, router = _engine(monkeypatch, two_cards = True, padded = True)
++    got = _sweep(engine, GRID, batch_size = 2)
++    assert router.stats["pairs_parallel"] > 0
++    assert router.stats["replica_rebuilds"] == 0, router.stats
++    _equal(got, want)
++
++
++def test_off_and_on_again_keeps_the_copy(monkeypatch):
++    steps = [[("style", 0.8)], [], [("style", 0.8)]]
++    alone, _pipe, _none = _engine(monkeypatch, two_cards = False)
++    want = _sweep(alone, steps, batch_size = 2)
++    engine, _pipe, router = _engine(monkeypatch, two_cards = True)
++    got = _sweep(engine, steps, batch_size = 2)
++    assert router.stats["pairs_parallel"] > 0
++    assert router.stats["replica_rebuilds"] == 0, router.stats
++    _equal(got, want)
++
++
++def test_two_loras_keep_their_own_strengths_on_both_cards(monkeypatch):
++    names = ("style", "ink")
++    steps = [
++        [("style", 0.8), ("ink", 0.8)],
++        [("style", 0.2), ("ink", 1.0)],
++        [("ink", 0.6)],
++    ]
++    alone, _pipe, _none = _engine(monkeypatch, two_cards = False, names = names)
++    want = _sweep(alone, steps, batch_size = 2)
++    engine, _pipe, router = _engine(monkeypatch, two_cards = True, names = names)
++    got = _sweep(engine, steps, batch_size = 2)
++    assert router.stats["replica_rebuilds"] == 0, router.stats
++    _equal(got, want)
++
++
++def test_the_compiled_calls_stay_warm_for_a_new_strength_only(monkeypatch):
++    engine, _pipe, router = _engine(monkeypatch, two_cards = True)
++    _sweep(engine, GRID[:1], batch_size = 2)
++    warm = set(router.warm_replica)
++    layers = _lora_layers(router.replica)
++    dicts, held = [m.scaling for m in layers], [m.scaling["style"] for m in layers]
++    assert warm and held
++    engine._apply_loras(engine._state, [("style", 0.4)], None)
++    assert set(router.warm_replica) == warm  # a tensor's value is no compile guard
++    # Written in place: the INT8 kernels of the copy read these very tensors (views of one, with LoRA columns).
++    assert all(m.scaling is d for m, d in zip(layers, dicts))
++    now = [m.scaling["style"] for m in layers]
++    assert all(a is b and a.item() == pytest.approx(0.4) for a, b in zip(held, now))
++    engine._apply_loras(engine._state, [], None)
++    assert not router.warm_replica  # the layers' off flag is one
++
++
++@pytest.mark.parametrize(
++    "why", ["switch", "copy out of date", "scale is no tensor", "lokr", "norms"]
++)
++def test_a_copy_that_cannot_follow_is_built_again(monkeypatch, why):
++    alone, _pipe, _none = _engine(monkeypatch, two_cards = False)
++    engine, pipe, router = _engine(monkeypatch, two_cards = True)
++    _sweep(engine, GRID[:1], batch_size = 2)
++    _sweep(alone, GRID[:1], batch_size = 2)
++    if why == "switch":
++        monkeypatch.setenv(SWITCH, "0")
++    elif why == "copy out of date":
++        for each in (engine, alone):
++            weight = _lora_layers(each._state.pipe.transformer)[0].lora_B["style"].weight
++            with torch.no_grad():
++                weight.mul_(3.0)
++    elif why == "lokr":
++        monkeypatch.setattr(D.lora_files, "kron_names", lambda _pipe: ("lokr",))
++    elif why == "norms":  # the LoRA changes a norm as well, by its strength
++        for each in (engine, alone):
++            dit = each._state.pipe.transformer
++            name = next(n for n, _p in dit.named_parameters() if "norm" in n)
++            change = torch.full_like(dit.get_parameter(name), 0.5)
++            D.lora_changes.attach(each._state.pipe, "style", {name: change})
++            D.lora_changes.set_weights(each._state.pipe, {"style": 0.8})
++        _equal(
++            _sweep(engine, GRID[:1], batch_size = 2),
++            _sweep(alone, GRID[:1], batch_size = 2),
++        )
++        router.stats["replica_rebuilds"] = 0
++    else:
++        _lora_layers(router.replica)[-1].scaling["style"] = 0.8
++    got = _sweep(engine, GRID[1:2], batch_size = 2)
++    assert router.stats["replica_rebuilds"] == 1, router.stats
++    _equal(got, _sweep(alone, GRID[1:2], batch_size = 2))
++
++
++def test_a_rebuilt_copy_does_not_count_the_dropped_one_as_another_program(monkeypatch):
++    """The INT8 kernels point back at their modules, so only a full collection frees a dropped copy."""
++    monkeypatch.setenv(SWITCH, "0")
++    engine, _pipe, router = _engine(monkeypatch, two_cards = True)
++    _sweep(engine, GRID[:1], batch_size = 2)
++    block = _lora_layers(router.replica)[0]
++    block.kernel = types.MethodType(lambda _self: None, block)
++    first = weakref.ref(block)
++    del block
++    router.automatic_idle_only = True
++    held = lambda: 4_129 if first() is not None else 105  # noqa: E731
++    monkeypatch.setattr(router, "_secondary_free_total_mib", lambda: (14_911 - held(), 14_911))
++    monkeypatch.setattr(mg, "_smi_util_pct", lambda _ordinal: 0.0)
++    gc.collect()
++    gc.disable()
++    try:
++        _sweep(engine, GRID[1:2], batch_size = 2)
++    finally:
++        gc.enable()
++    assert router.disabled_reason is None, router.disabled_reason
++    assert router.replica is not None and router.stats["replica_rebuilds"] == 1
