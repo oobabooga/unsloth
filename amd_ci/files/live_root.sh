@@ -1,7 +1,7 @@
 #!/bin/bash
 # root inside the container: packages, then the user part
 export DEBIAN_FRONTEND=noninteractive; set -x
-apt-get update -qq && apt-get install -y -qq curl ca-certificates git xvfb x11-utils procps python3 python3-xlib python3-pil fonts-ubuntu fonts-noto-color-emoji mesa-vulkan-drivers libvulkan1 dbus-x11 libgomp1 > /out/apt.log 2>&1; tail -n 2 /out/apt.log
+apt-get update -qq && apt-get install -y -qq curl ca-certificates git xvfb x11-utils procps python3 python3-xlib python3-pil tesseract-ocr fonts-ubuntu fonts-noto-color-emoji mesa-vulkan-drivers libvulkan1 dbus-x11 libgomp1 > /out/apt.log 2>&1; tail -n 2 /out/apt.log
 curl -fsSLo /usr/share/keyrings/claude-desktop-archive-keyring.asc https://downloads.claude.ai/claude-desktop/key.asc
 echo "deb [arch=amd64 signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main" > /etc/apt/sources.list.d/claude-desktop.list
 apt-get update -qq && apt-get install -y -qq claude-desktop >> /out/apt.log 2>&1; tail -n 2 /out/apt.log; dpkg -s claude-desktop | grep Version
