@@ -6,7 +6,7 @@
 #include <vector>
 int main(int c0, char ** v) {
     if (c0 > 1) ggml_backend_load_all_from_path(v[1]); else ggml_backend_load_all();
-    ggml_backend_t b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr); int nt = c0 > 2 ? atoi(v[2]) : 8;
+    ggml_backend_t b = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr); int nt = c0 > 2 ? (v[2][1] ? (v[2][0] - 48)*10 + v[2][1] - 48 : v[2][0] - 48) : 8;
     auto fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(b)), "ggml_backend_set_n_threads"); fn(b, nt);
     for (int k : {1, 2}) for (int m : {1, 3, 16}) for (int n : {1, 7, 3072}) for (int r = 0; r < 3; r++) {
         ggml_init_params p = { ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true }; ggml_context * c = ggml_init(p); int bad = 0;

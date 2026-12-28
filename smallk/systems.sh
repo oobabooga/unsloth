@@ -1,0 +1,18 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# systems.sh WORK [SYSTEMS] : the published ROCm package on this processor with the C library of several systems, each through its own ld.so.
+# Per system: 54 small products on new threads (no pattern), Qwen3-0.6B on the processor alone; then the package without its AVX-512 files.
+set -u; H=$(cd "$(dirname "$0")" && pwd); mkdir -p $1/out; cd $1; W=$PWD; SYS=${2:-"library/ubuntu:22.04 library/ubuntu:24.04 library/ubuntu:25.10 library/ubuntu:26.04 library/debian:13 library/fedora:43 library/archlinux:latest"}; T=b13683-mix-c46bd51; U=https://github.com/unslothai/llama.cpp/releases/download/$T; CPUV="skylakex cannonlake cascadelake icelake cooperlake zen4 sapphirerapids"
+[ -d "${PKG:-}" ] && ln -sfn $PKG r || { mkdir -p r; curl -sSfL --retry 5 $U/app-$T-linux-x64-rocm-gfx1151.tar.gz | tar xz -C r; }; mkdir -p s; curl -sSfL --retry 5 $U/llama.cpp-source-$T.tar.gz | tar xz --strip-components=1 -C s; [ -s "${MODEL:-}" ] && ln -sfn $MODEL m.gguf || curl -sSfL --retry 8 -o m.gguf https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-UD-Q4_K_XL.gguf
+B=$(dirname "$(find -L $W/r -name llama-server | head -1)"); g++ -O1 -static-libgcc -Is/ggml/include $H/one.cpp -o one $B/libggml.so.1 $B/libggml-base.so.1 -Wl,--allow-shlib-undefined || exit 2
+mkdir -p z n p; cp $B/libggml-cpu-zen4.so z/; cp -rs $B/. n/; cp -rs $B/. p/; for v in $CPUV; do rm -f n/libggml-cpu-$v.so; done; grep -m1 'model name' /proc/cpuinfo; uname -r; nproc
+prod() { local WV= t=$1 d=$2 r=0 w=0 c=0 i o; for i in 1 2 3 4 5 6 7 8 9 10; do o=$("${RUN[@]}" $W/one $d $t 2>&1); if [ $(grep -c 'wrong 0$' <<< "$o") = 54 ]; then r=$((r+1)); elif [ $(grep -c 'wrong' <<< "$o") = 54 ]; then w=$((w+1)); else c=$((c+1)); fi; [ $(grep -c "wrong 0$" <<< "$o") = 54 ] || WV="$(grep -v "wrong 0$" <<< "$o" | grep wrong | head -2 | tr "\n" ";")"; done; echo "$r right, $w wrong, $c crash of 10${WV:+ | $WV}"; }
+srv() { local P=$1 t=$2 S i o; "${RUN[@]}" $P/llama-server -m $W/m.gguf -ngl 0 -t $t -c 4096 --port 18744 > srv.txt 2>&1 & S=$!; for i in $(seq 300); do curl -s localhost:18744/health | grep -q ok && break; kill -0 $S 2>/dev/null || { wait $S; echo "ENDED rc $?"; return; }; sleep .1; done
+  grep -oE '[^ ]*/libc\.so\.6|libggml-cpu-[a-z0-9]+' /proc/$S/maps | sort -u | tr '\n' ' ' > maps.txt; o=$(curl -s -m 60 localhost:18744/completion -d '{"prompt":"The three states of water are","n_predict":40,"temperature":0,"n_probs":1}' | python3 -c "import json,sys; j=json.load(sys.stdin); print(repr(j['content'][:40]), round(sum(p['logprob'] for p in j['completion_probabilities']),4))" 2>/dev/null); [ -n "$o" ] || o="NO REPLY"; kill $S 2>/dev/null; wait $S 2>/dev/null; echo "$o"; }
+for s in $SYS; do n=$(basename $s | tr : _); python3 $H/rootfs.py $s root/$n || { echo "SYSTEM $s NOT LOADED"; continue; }; R=$W/root/$n; LD=$(find $R -name 'ld-linux-x86-64.so.2' | head -1); L=$(dirname "$(find $R/usr/lib* $R/lib* -name libc.so.6 2>/dev/null | head -1)"); L2=$(dirname "$(find $R/usr/lib* $R/lib* -name 'libstdc++.so.6' 2>/dev/null | head -1)"); LD=$(readlink -f $LD)
+  V=$($LD --version | head -1); echo "SYSTEM $n | $V"
+  for d in z n; do P=$W/p; [ $d = n ] && P=$W/n; cp $LD $P/ld.so; RUN=($P/ld.so --inhibit-cache --library-path $P:$L:$L2); [ $d = z ] && K="as published" || K="without the 7 files"
+    [ $d = z ] && X=$W/z || X=$W/n; for t in ${PT:-2 8 16 32}; do echo "  PRODUCTS $n | $K | threads $t: $(prod $t $X)"; done
+    for t in ${MT:-2 8 16 24 32}; do for i in 1 2 3 4 5; do echo "  MODEL $n | $K | threads $t: $(srv $P $t 2>/dev/null)"; done; done | sort | uniq -c; echo "  loaded: $(sed "s|$W/||g" maps.txt)"; done
+  case $n in ?*) rm -rf "$W/root/${n:?}";; esac; done
+echo "ALL DONE"
