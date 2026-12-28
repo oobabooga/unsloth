@@ -14,9 +14,11 @@ init = f(B, "ggml_init", P, IP); free = f(B, "ggml_free", None, P); t2 = f(B, "g
 ng = f(B, "ggml_new_graph", P, P); ex = f(B, "ggml_build_forward_expand", None, P, P); al = f(B, "ggml_backend_alloc_ctx_tensors", P, P, P); bf = f(B, "ggml_backend_buffer_free", None, P)
 st = f(B, "ggml_backend_tensor_set", None, P, P, Z, Z); gt = f(B, "ggml_backend_tensor_get", None, P, P, Z, Z); gc = f(B, "ggml_backend_graph_compute", I, P, P); dn = f(B, "ggml_backend_dev_name", C.c_char_p, P); dd = f(B, "ggml_backend_dev_description", C.c_char_p, P); di = f(B, "ggml_backend_dev_init", P, P, P)
 f(G, "ggml_backend_load_all_from_path", None, C.c_char_p)(D.encode()); cnt = f(G, "ggml_backend_dev_count", Z)(); get = f(G, "ggml_backend_dev_get", P, Z)
-dev = [get(i) for i in range(cnt) if b"ROCm" in dn(get(i)) or b"HIP" in dn(get(i))]
+CPU = os.environ.get("DEV") == "CPU"; dev = [get(i) for i in range(cnt) if (dn(get(i)) == b"CPU" if CPU else b"ROCm" in dn(get(i)) or b"HIP" in dn(get(i)))]
 if not dev: sys.exit("NO ROCm DEVICE: %s" % [dn(get(i)) for i in range(cnt)])
-print("DEVICE", dn(dev[0]).decode(), dd(dev[0]).decode(), "libs", D, flush=True); be = di(dev[0], None); R = np.random.default_rng(7)
+print("DEVICE", dn(dev[0]).decode(), dd(dev[0]).decode(), "libs", D, flush=True); be = di(dev[0], None); R = np.random.default_rng(int(os.environ.get("SEED") or 7))
+if CPU:   # as many threads as test-backend-ops takes: all
+    f(B, "ggml_backend_dev_backend_reg", P, P); sn = f(B, "ggml_backend_reg_get_proc_address", P, P, C.c_char_p)(B.ggml_backend_dev_backend_reg(dev[0]), b"ggml_backend_set_n_threads"); NT = int(os.environ.get("THREADS") or os.cpu_count()); C.CFUNCTYPE(None, P, I)(sn)(be, NT); print("CPU threads", NT)
 def run(ty, k, m, n, rep):
     c = init(IP(1 << 20, None, True)); a = t2(c, 1 if ty == "f16" else 0, k, m); b = t2(c, 0, k, n); d = mm(c, a, b); g = ng(c); ex(g, d); buf = al(c, be); x = R.uniform(-1, 1, (m, k)).astype(ty.replace("f", "float")); y = R.uniform(-1, 1, (n, k)).astype("float32"); o = np.full((n, m), 9e9, "float32")
     st(a, x.ctypes.data, 0, x.nbytes); st(b, y.ctypes.data, 0, y.nbytes); rc = gc(be, g); gt(d, o.ctypes.data, 0, o.nbytes); bk = np.empty_like(y); gt(b, bk.ctypes.data, 0, bk.nbytes); w = (y.astype("float64") @ x.astype("float64").T); bf(buf); free(c)
