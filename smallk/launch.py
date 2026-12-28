@@ -13,7 +13,7 @@ def post(p, b, t=300): return json.load(U.urlopen(U.Request("http://127.0.0.1:%d
 TX = " ".join("Shelf %d holds %d books about %s." % (i, 7*i % 90 + 3, ("birds", "ships", "bridges", "tea", "maps")[i % 5]) for i in range(180)) + "\nHow many books does shelf 100 hold? Answer in one sentence."
 def start(name, arm, n):
     D = P2 if arm == "avx2" else P; base, _, mod = name.partition("@"); p = PL[base]; a = [x.replace("@F:", MD + "/").replace("@SLOTS", W + "/slots").replace("@KEY", W + "/key.txt") for x in p["argv"]]; size = 11891 if "12" in base else 15900
-    i = a.index("--fit-target") + 1; a[i] = str(max(0, free - size) + int(a[i])); T_ = re.search(r"t(\d+)", mod)
+    i = a.index("--fit-target") + 1 if "--fit-target" in a else 0; a = a[:i] + [str(max(0, free - size) + int(a[i]))] + a[i + 1:] if i else a; T_ = re.search(r"t(\d+)", mod)
     if "cpu" in mod:   # not Studio's launch: every expert on the processor, no expert cache
         for k, y in (("--moe-cache-mib", "0"), ("--fit", "off"), ("-c", "32768")): a[a.index(k) + 1] = y
         a += ["-ngl", "99", "--n-cpu-moe", "99"]
@@ -35,20 +35,20 @@ def start(name, arm, n):
             except Exception: time.sleep(.25)
             if time.time() - t0 > 400: raise RuntimeError("no start in 400 s")
         r["load"] = round(time.time() - t0, 1); m = open("/proc/%d/maps" % s.pid).read(); r["lib"] = sorted(set(re.findall(r"libggml-cpu-(\w+)\.so", m)))
-        for q, c in (("short", "Name the capital of France, Japan and Peru."), ("long", TX)):
+        for q, c in (("short", "Name the capital of France, Japan and Peru."), ("long", TX))[:int(os.environ.get("QS", 2))]:
             r["at"] = q; j = post("v1/chat/completions", {"messages": [{"role": "user", "content": c}], "max_tokens": 200 if name[0] == "i" else 48, "temperature": 0, "seed": 1, "chat_template_kwargs": {"enable_thinking": False}}); m = j["choices"][0]["message"]; r[q] = ((m.get("reasoning_content") or "") + " || " if name[0] == "i" else "") + (m["content"] or ""); r[q + "_pp"] = round(j.get("timings", {}).get("prompt_per_second", 0))
         r["at"] = "ok"
     except Exception as e: r["err"] = "%s rc %s" % (e, s.poll())
-    s.terminate()
+    r["rc"] = s.poll(); s.terminate()
     try: s.wait(30)
     except sp.TimeoutExpired: s.kill(); s.wait()
     L = open(lf, errors="replace").read(); r["cpu"] = [x[-150:] for x in re.findall(r".*(?:on the CPU|CPU.*buffer size|n_threads = ).*", L)][:60]; os.system("gzip -f " + lf); return r
 for name in names:
     R = {}
-    for arm, k in (("avx2", NC), ("pub", N)):
+    for arm, k in (("pub", N), ("avx2", NC)):
         R[arm] = [start(name, arm, n) for n in range(k)]; json.dump(R, open("out/launch_%s.json" % name, "w"))
         c = collections.Counter(("%s at %s" % (r["err"], r["at"])) if "err" in r else "right through" for r in R[arm]); print("LAUNCH", name, arm, dict(c), "library", sorted({x for r in R[arm] for x in r.get("lib", [])}), "load s", [r.get("load") for r in R[arm]], flush=True)
-        for q in ("short", "long"):
+        for q in ("short", "long")[:int(os.environ.get("QS", 2))]:
             for t, z in collections.Counter(r.get(q) for r in R[arm]).most_common(): print("   ", q, z, "x", repr(t)[:230], flush=True)
         if arm == "avx2" and R[arm]: print("    processor:", [x for x in R[arm][0]["cpu"]][:14], flush=True)
 print("LAUNCHES DONE", flush=True)
