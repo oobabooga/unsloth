@@ -10083,6 +10083,7 @@ export const cs = {
   chatExtras: {
     edits: {
       note: "Z úprav provedených v chatu, ne načteno z disku",
+      scopeNote: "Soubory, které tento chat upravil. Soubory změněné jen příkazy tu nejsou.",
       filesOne: "1 soubor",
       files: "Souborů: {count}",
       added: "Vytvořeno tímto chatem",
@@ -10108,6 +10109,7 @@ export const cs = {
       filter: "Filtrovat soubory",
       noMatch: "Žádný soubor neodpovídá",
       binary: "Binární soubor, není co porovnat",
+      noLines: "Tuto změnu nelze zobrazit řádek po řádku",
       loadFailed: "Tuto změnu se nepodařilo načíst",
       firstFiles: "Zobrazeno prvních {count} souborů",
       onlyRenamed: "Přejmenováno, nic jiného se nezměnilo",

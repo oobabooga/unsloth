@@ -9560,6 +9560,7 @@ export const ja = {
   chatExtras: {
     edits: {
       note: "ディスクから読み込んだものではなく、チャットの編集呼び出しに基づきます",
+      scopeNote: "このチャットが編集したファイルです。コマンドだけで変更されたファイルは表示されません。",
       filesOne: "1 個のファイル",
       files: "{count} 個のファイル",
       added: "このチャットで作成",
@@ -9585,6 +9586,7 @@ export const ja = {
       filter: "ファイルを絞り込む",
       noMatch: "一致するファイルはありません",
       binary: "バイナリファイルのため比較できるテキストがありません",
+      noLines: "この変更は行ごとに表示できません",
       loadFailed: "この変更を読み込めませんでした",
       firstFiles: "最初の {count} 件のファイルを表示中",
       onlyRenamed: "名前の変更のみで、ほかに変更はありません",

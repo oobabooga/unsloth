@@ -9317,6 +9317,7 @@ export const en = {
   chatExtras: {
     edits: {
       note: "From the chat's edit calls, not read from disk",
+      scopeNote: "Files this chat edited. Files changed only by commands are not listed.",
       filesOne: "1 file",
       files: "{count} files",
       added: "Created by this chat",
@@ -9342,6 +9343,7 @@ export const en = {
       filter: "Filter files",
       noMatch: "No files match",
       binary: "Binary file, no text to compare",
+      noLines: "This change can't be shown line by line",
       loadFailed: "Couldn't load this change",
       firstFiles: "Showing the first {count} files",
       onlyRenamed: "Renamed, nothing else changed",
