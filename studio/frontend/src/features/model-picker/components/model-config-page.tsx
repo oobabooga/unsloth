@@ -69,8 +69,10 @@ import { Switch } from "@/components/ui/switch";
 import { usePlatformStore } from "@/config/env";
 import {
   GPU_LAYERS_AUTO,
+  describePlacement,
   fetchGgufStagedMetadata,
   gpuLayersPatch,
+  layersInUse,
   moeCpuOffloadApplies,
   normalizeSpeculativeType,
   readPersistedGpuMemoryMode,
@@ -79,6 +81,7 @@ import {
   useChatRuntimeStore,
 } from "@/features/chat";
 import {
+  type LoadedPlacement,
   distributeByWeight,
   rebalanceSplit,
 } from "@/features/chat/stores/chat-runtime-store";
@@ -182,6 +185,7 @@ import {
   formatExtraArgs,
   parseExtraArgs,
   sanitizeStoredExtraArgs,
+  speculationSetByExtraArgs,
 } from "../model-config/llama-extra-args";
 import {
   attachedLoraAdapters,
@@ -337,7 +341,7 @@ function optionLabel(
   return typeof label === "string" ? label : t(label.key);
 }
 
-function kvCacheAutoLabel(inUse: string | null | undefined): string {
+function autoLabel(inUse: string | null | undefined): string {
   return inUse
     ? translate("modelConfigPage.common.autoWithValue", { value: inUse })
     : translate("modelConfigPage.common.auto");
@@ -355,6 +359,16 @@ const MLX_SPECULATIVE_TYPE_LABELS: Record<
   ngram: "Ngram",
   off: { key: "modelConfigPage.common.off" },
 };
+
+function speculativeModeLabel(
+  t: (key: TranslationKey) => string,
+  mode: string | null | undefined,
+): string | null {
+  if (!mode || mode === "auto") return null;
+  if (mode === "off") return t("modelConfigPage.common.off");
+  if (mode === "eagle3") return "EAGLE-3";
+  return (SPECULATIVE_TYPE_LABELS as Record<string, string>)[mode] ?? null;
+}
 
 const LOAD_MODE_LABELS: Record<
   (typeof LOAD_MODES)[number],
@@ -805,6 +819,8 @@ function GpuMemorySettings({
   gpuDevices,
   gpuLayersInputRef,
   moeLayersInputRef,
+  servedPlacement,
+  servedOnDefault,
 }: {
   config: PerModelConfig;
   update: (patch: Partial<PerModelConfig>) => void;
@@ -814,8 +830,16 @@ function GpuMemorySettings({
   gpuDevices: SystemGpuDevice[];
   gpuLayersInputRef?: Ref<NumericValueInputHandle>;
   moeLayersInputRef?: Ref<NumericValueInputHandle>;
+  servedPlacement: LoadedPlacement | null;
+  /** False when that load was Manual with Auto layers, which Default did not place. */
+  servedOnDefault: boolean;
 }) {
   const t = useT();
+  const servedLayers = servedOnDefault ? layersInUse(servedPlacement) : null;
+  // The count alone hides MoE experts kept in RAM, so the hints carry the full sentence.
+  const placementNote = servedPlacement
+    ? describePlacement(servedPlacement, t).layers
+    : null;
   const mode = config.gpuMemoryMode ?? "auto";
   const isManual = mode === "manual";
   const gpuLayers = config.gpuLayers ?? GPU_LAYERS_AUTO;
@@ -987,12 +1011,13 @@ function GpuMemorySettings({
     <>
       <div className={isDiffusion ? "hidden" : ROW_CLASS}>
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className={LABEL_CLASS}>{t("modelConfigPage.gpuMemory.label")}</span>
+          <span className={LABEL_CLASS_WRAP}>{t("modelConfigPage.gpuMemory.label")}</span>
           <InfoHint>
             <div className="flex flex-col gap-1.5">
               <div>
                 <span className="font-medium">{t("modelConfigPage.common.defaultColon")}</span>{" "}
                 {t("modelConfigPage.gpuMemory.defaultHint")}
+                {!isManual && servedLayers && placementNote ? ` ${placementNote}` : ""}
               </div>
               <div>
                 <span className="font-medium">{t("modelConfigPage.common.manualColon")}</span>{" "}
@@ -1027,7 +1052,13 @@ function GpuMemorySettings({
             <SelectValue />
           </SelectTrigger>
           <SelectContent className="menu-soft-surface ring-0 border-0 rounded-lg">
-            <SelectItem value="auto">{t("modelConfigPage.common.default")}</SelectItem>
+            <SelectItem value="auto">
+              {servedLayers
+                ? t("modelConfigPage.common.defaultWithValue", {
+                    value: `${servedLayers.gpu}/${servedLayers.total}`,
+                  })
+                : t("modelConfigPage.common.default")}
+            </SelectItem>
             <SelectItem value="manual">{t("modelConfigPage.common.manual")}</SelectItem>
           </SelectContent>
         </Select>
@@ -1045,7 +1076,12 @@ function GpuMemorySettings({
             max={gpuLayersMax}
             onChange={(v) => update(gpuLayersPatch(v))}
             format={(v) => (v < 0 ? t("modelConfigPage.common.auto") : undefined)}
-            info={<>{t("modelConfigPage.gpuMemory.gpuLayersHint")}</>}
+            info={
+              <>
+                {t("modelConfigPage.gpuMemory.gpuLayersHint")}
+                {autoLayers && placementNote ? ` ${placementNote}` : ""}
+              </>
+            }
           />
           {showMoeSlider && (
             <AdvancedGpuSlider
@@ -2479,6 +2515,11 @@ function GgufAdvancedSettings({
     slotsByHand: { asked: number; running: number } | null;
     nBatch: number | null;
     nUbatch: number | null;
+    speculativeType: string | null;
+    autoSpeculativeType: string | null;
+    draftTokens: number | null;
+    placement: LoadedPlacement | null;
+    placedByDefault: boolean;
   } | null;
 }) {
   const t = useT();
@@ -2531,7 +2572,7 @@ function GgufAdvancedSettings({
           </SelectTrigger>
           <SelectContent className="menu-soft-surface ring-0 border-0 rounded-lg">
             <SelectItem value={KV_CACHE_DTYPE_AUTO}>
-              {kvCacheAutoLabel(served?.kvCacheDtype)}
+              {autoLabel(served?.kvCacheDtype)}
             </SelectItem>
             <SelectItem value="f16">f16</SelectItem>
             {kvCacheDtypeOptions(llamaBackend, config.kvCacheDtype).map((dtype) => (
@@ -2553,6 +2594,8 @@ function GgufAdvancedSettings({
         gpuDevices={gpuDevices}
         gpuLayersInputRef={gpuLayersInputRef}
         moeLayersInputRef={moeLayersInputRef}
+        servedPlacement={served?.placement ?? null}
+        servedOnDefault={served?.placedByDefault ?? false}
       />
 
       {!isDiffusion && (
@@ -2571,6 +2614,11 @@ function GgufAdvancedSettings({
           <span className={LABEL_CLASS_WRAP}>{t("modelConfigPage.speculative.label")}</span>
           <InfoHint>
             {t("modelConfigPage.speculative.ggufHint")}
+            {(config.speculativeType ?? speculativeFallback) === "auto" &&
+            served?.autoSpeculativeType != null &&
+            served.draftTokens != null
+              ? ` ${t("modelConfigPage.speculative.autoDraftTokens", { count: served.draftTokens })}`
+              : ""}
           </InfoHint>
         </div>
         <Select
@@ -2599,7 +2647,7 @@ function GgufAdvancedSettings({
             {offeredSpeculativeTypes(drafterKinds, speculativeMode).map((type) => (
               <SelectItem key={type} value={type}>
                 {type === "auto"
-                  ? t("modelConfigPage.common.auto")
+                  ? autoLabel(speculativeModeLabel(t, served?.autoSpeculativeType))
                   : type === "off"
                     ? t("modelConfigPage.common.off")
                     : SPECULATIVE_TYPE_LABELS[type]}
@@ -2630,7 +2678,9 @@ function GgufAdvancedSettings({
             max={16}
             step={1}
             value={config.specDraftNMax ?? ""}
-            placeholder={t("modelConfigPage.common.autoPlaceholder")}
+            {...autoFieldProps(
+              served?.speculativeType === config.speculativeType ? served?.draftTokens : null,
+            )}
             onChange={(event) => {
               const raw = event.target.value;
               if (raw === "") {
@@ -3264,6 +3314,14 @@ export function ModelConfigPage({
   const loadedEffectiveNUbatch = useChatRuntimeStore(
     (s) => s.loadedEffectiveNUbatch,
   );
+  const loadedEffectiveSpeculativeType = useChatRuntimeStore(
+    (s) => s.loadedEffectiveSpeculativeType,
+  );
+  const loadedEffectiveSpecDraftNMax = useChatRuntimeStore(
+    (s) => s.loadedEffectiveSpecDraftNMax,
+  );
+  const loadedPlacement = useChatRuntimeStore((s) => s.loadedPlacement);
+  const argsDecide = speculationSetByExtraArgs(loadedConfig?.llamaExtraArgs);
   const loadedSplitRatio = useChatRuntimeStore((s) => s.loadedSplitRatio);
   const residentModelLoading = useChatRuntimeStore((s) => s.modelLoading);
   const residentEstimateSettings = useChatRuntimeStore(
@@ -5063,6 +5121,22 @@ export function ModelConfigPage({
                         nBatch: loadedConfig?.nBatch == null ? loadedEffectiveNBatch : null,
                         nUbatch:
                           loadedConfig?.nUbatch == null ? loadedEffectiveNUbatch : null,
+                        speculativeType: loadedEffectiveSpeculativeType,
+                        autoSpeculativeType:
+                          (loadedConfig?.speculativeType ?? "auto") === "auto" && !argsDecide.mode
+                            ? loadedEffectiveSpeculativeType
+                            : null,
+                        draftTokens:
+                          loadedConfig?.specDraftNMax == null && !argsDecide.draftTokens
+                            ? loadedEffectiveSpecDraftNMax
+                            : null,
+                        placement:
+                          !loadedPlacement?.layersOverridden &&
+                          (loadedConfig?.gpuMemoryMode !== "manual" ||
+                            (loadedConfig?.gpuLayers ?? GPU_LAYERS_AUTO) < 0)
+                            ? loadedPlacement
+                            : null,
+                        placedByDefault: loadedConfig?.gpuMemoryMode !== "manual",
                       }
                     : null
                 }

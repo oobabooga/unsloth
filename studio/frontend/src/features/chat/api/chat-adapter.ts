@@ -3147,6 +3147,8 @@ const VISIBLE_MODEL_RUNTIME_KEYS = [
   "loadedParallelSlots",
   "loadedEffectiveNBatch",
   "loadedEffectiveNUbatch",
+  "loadedEffectiveSpeculativeType",
+  "loadedEffectiveSpecDraftNMax",
   "maxContextLength",
   "nativeContextLength",
   "loadedIsGguf",

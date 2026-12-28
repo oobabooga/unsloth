@@ -138,7 +138,7 @@ export {
   moeCpuOffloadApplies,
   resolveStagedDiffusionClassification,
 } from "./lib/gpu-placement";
-export { describePlacement, offloadCountsFrom, offloadWarning } from "./lib/partial-offload";
+export { describePlacement, layersInUse, offloadCountsFrom, offloadWarning } from "./lib/partial-offload";
 export type { PlacementPool } from "./lib/partial-offload";
 export {
   betweenToolRounds,
