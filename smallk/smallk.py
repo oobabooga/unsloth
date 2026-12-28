@@ -26,6 +26,17 @@ def run(ty, k, m, n, rep):
     if e.any(): i = np.argwhere(e); r.update(columns=sorted(set(map(int, i[:, 0])))[:12], n_columns=len(set(map(int, i[:, 0]))), last_column=int(i[:, 0].max()), rows=sorted(set(map(int, i[:, 1]))), got=[float(o[tuple(q)]) for q in i[:6]], want=[float(w[tuple(q)]) for q in i[:6]], x=x.ravel()[:16].tolist(), y=[float(y[q[0], 0]) for q in i[:6]], input_back_same=bool((bk == y).all()))
     return r
 bad = tot = 0; S = {}
+if os.environ.get("ORDER") == "ops":   # the first products of test-backend-ops -o MUL_MAT in its order, as the first work of the process
+    for k in (1, 2):
+        for m in (1, 3, 16):
+            for n in (1, 7, 3072):
+                r = run("f32", k, m, n, 0); tot += 1; bad += bool(r["wrong"])
+                if r["wrong"]: print("WRONG", json.dumps(r), flush=True)
+    print("SMALLK wrong %d of %d products" % (bad, tot)); sys.exit(0)
+if (os.environ.get("ORDER") or "").startswith("pos"):   # pos3: the product f32 m=3 n=3072 k=1 as the third of the process, small ones before it, then once more
+    q = int(os.environ["ORDER"][3:]); L = [run("f32", 1, 1 + i % 3, 7, 0) for i in range(q - 1)] + [run("f32", 1, 3, 3072, 0), run("f32", 1, 3, 3072, 1)]; w = [r for r in L if r["wrong"]]
+    for r in w: print("WRONG", json.dumps(r), flush=True)
+    print("POS", q, "wrong", [i + 1 for i, r in enumerate(L) if r["wrong"]], "of", len(L)); sys.exit(0)
 for rep in range(REP):
     for ty in ("f32", "f16"):
         for k in range(1, 9):
