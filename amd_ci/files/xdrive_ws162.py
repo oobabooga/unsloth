@@ -21,6 +21,11 @@ class H(BaseHTTPRequestHandler):
         if p.path in ("/click", "/move"):
             xtest.fake_input(d, X.MotionNotify, x=int(q["x"]), y=int(q["y"])); d.sync(); time.sleep(.1)
             if p.path == "/click": xtest.fake_input(d, X.ButtonPress, 1); xtest.fake_input(d, X.ButtonRelease, 1); d.sync()
+        if p.path == "/dark":  # click the middle of the wide dark button, "none" when there is none
+            i = ImageGrab.grab(xdisplay=":77").convert("L").resize((600, 400)); P = i.load(); rows = [(y, [x for x in range(120, 480) if P[x, y] < 48]) for y in range(100, 320)]; rows = [(y, v) for y, v in rows if len(v) > 90]
+            if not rows: r = "none"
+            else:
+                y = rows[len(rows) // 2][0] * 4; v = rows[0][1]; x = (v[0] + v[-1]) * 2; r = f"{x},{y}"; xtest.fake_input(d, X.MotionNotify, x=x, y=y); d.sync(); time.sleep(.3); xtest.fake_input(d, X.ButtonPress, 1); d.sync(); time.sleep(.08); xtest.fake_input(d, X.ButtonRelease, 1); d.sync()
         if p.path == "/type": [key(ord(c)) for c in q["t"]]
         if p.path == "/key": key(XK.string_to_keysym(q["k"]), [q["m"]] if "m" in q else [])
         if p.path == "/wheel":

@@ -14,9 +14,10 @@ S=$!; for i in $(seq 1 900); do grep -q "until this command exits" /out/start.lo
 say "start: $(tail -c 500 /out/start.log | sed 's/sk-[A-Za-z0-9_-]*/sk-***/g')"
 g() { curl -s --max-time 30 "http://127.0.0.1:9444/$1" > /dev/null; }; shot() { g "shot?f=/out/$1.png"; }
 click() { g "click?x=$(($1*2))&y=$(($2*2))"; sleep 1; }
-sleep 40; shot 01-welcome; click 600 489; sleep 15; shot 02-new; click 1160 82; shot 03-toast
+sleep 40; shot 01-welcome; for i in 1 2 3 4 5 6; do r=$(curl -s --max-time 30 http://127.0.0.1:9444/dark); say "continue button: $r"; [ "$r" = none ] && break; sleep 10; done
+shot 02-new; click 1160 82; shot 03-toast
 click 700 416; g "type?t=$PROMPT"; sleep 1; shot 04-typed; g "key?k=Return"
-for i in 1 2 3 4 5 6 7 8 9 10 11 12; do sleep 15; shot "05-chat-$i"; done
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do sleep 15; shot "05-chat-$i"; done
 say "app processes $(pgrep -xc claude-desktop)"; grep -o '"path": "/v1[^"]*"' /out/server.log | sort | uniq -c
 grep -i "vulkan\|rocm\|offload" /out/server.log | head -5 | cut -c1-300
 kill -s INT $S; sleep 8; pkill -x claude-desktop; for i in $(seq 1 20); do [ -n "$(ls .config/Claude-3p/configLibrary 2>/dev/null)" ] || break; sleep 2; done
