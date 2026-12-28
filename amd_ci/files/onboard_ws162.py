@@ -13,9 +13,10 @@ ok = False
 for k in range(1, 16):
     W, t = read(f"onboard-{k}"); print("LIVE page", k, t[:260], flush=True)
     if "help you today" in t or "how can i help" in t: ok = True; break
+    if "engineering" in t and "marketing" in t: click(last(W, "engineering")); time.sleep(3); continue
     if "consultant" in t and "researcher" in t: click(last(W, "other") or last(W, "student")); time.sleep(3); continue
     if "select your role" in t: click(last(W, "role")); time.sleep(3); continue
-    for c in ("skip", "later", "not", "continue", "next", "started", "got", "done", "start", "agree", "accept", "allow", "ok"):
+    for c in ("skip", "later", "continue", "next", "started", "got", "done", "start", "agree", "accept", "allow", "ok"):
         w = last(W, c)
         if w: click(w); break
     else: print("LIVE dark button", g("dark"), flush=True)
