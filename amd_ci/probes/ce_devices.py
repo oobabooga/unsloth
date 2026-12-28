@@ -18,6 +18,34 @@ try:
     import torch, triton
     from unsloth.kernels import utils as u, cross_entropy_loss as ce
     assert Path(ce.__file__).resolve().is_relative_to(args.checkout.resolve())
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+    torch.manual_seed(3407)
+    def cold_start():
+        x=torch.randn(1,128,128256,device="cuda",dtype=torch.bfloat16,requires_grad=True)
+        y=torch.randint(0,128256,(1,128),device="cuda")
+        y[:,::5]=-100
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        start=time.perf_counter()
+        f=torch.compile(ce.fast_cross_entropy_loss)
+        z=f(x,y)
+        z.backward()
+        torch.cuda.synchronize()
+        first=time.perf_counter()-start
+        peak=torch.cuda.max_memory_allocated()
+        gh=hashlib.sha256(x.grad.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+        torch.cuda.synchronize()
+        t=time.perf_counter()
+        for _ in range(100):
+            x.grad=None
+            f(x,y).backward()
+        torch.cuda.synchronize()
+        return dict(first=first,us=(time.perf_counter()-t)*1e4,peak=peak,loss=float(z.detach()),grad_hash=gh,
+            breaks=sum(torch._dynamo.utils.counters["graph_break"].values()),graphs=torch._dynamo.utils.counters["stats"]["unique_graphs"])
+    o["first"]=cold_start()
+    torch._dynamo.reset()
+    gc.collect()
     o.update(hip=torch.version.hip,torch=torch.__version__,triton=triton.__version__,
              arch=torch.cuda.get_device_properties(0).gcnArchName,cap=u.max_num_warps())
     class Spy:

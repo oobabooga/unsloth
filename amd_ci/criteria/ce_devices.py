@@ -10,6 +10,8 @@ def gates(obs):
     out=[(name+" real CE forward/backward",bool(good(o)),str(o.get("error") or o.get("arch"))) for name,o in obs.items() if not name.startswith("_")]
     b,h=obs["base"].get("train",[]),obs["head"].get("train",[])
     out.append(("training executed",len(b)==len(h)==6,"2 vocabs x 3 modes"))
+    a,z=obs["base"]["first"],obs["head"]["first"]
+    out.append(("cold compile",z["grad_hash"]==a["grad_hash"] and abs(z["loss"]-a["loss"])<=2**-20 and z["breaks"]==0 and z["graphs"]==1,str(z)))
     for x,y in zip(b,h):
         if "error" not in x:
             out.append((str((x["n"],x["mode"])),y.get("delta",0)>0 and y["breaks"]<=x["breaks"] and y["graphs"]<=x["graphs"] and y["losses"]==x["losses"] and y["norms"]==x["norms"],str(y)))
