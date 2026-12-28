@@ -1,0 +1,619 @@
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index 3800e5e5e07..02e8a0b7ebb 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -429,6 +429,8 @@ from .video_minimax_h3 import (
+     fit_h3_reference_image,
+     h3_conditioning_mode,
+     h3_denoiser_component,
++    h3_keyframe_canvas,
++    h3_start_shape_enabled,
+     h3_transformer_resident_gb,
+     h3_transformer_task,
+ )
+@@ -22472,6 +22474,14 @@ class VideoBackend:
+ 
+         if (width is None or height is None) and first is not None and i2v_pipeline:
+             width, height = first_frame_canvas(fam, *first.size)
++        elif (
++            width is None
++            and height is None
++            and fam.keyframes_keep_canvas
++            and (first is not None or last is not None)
++            and h3_start_shape_enabled()
++        ):
++            width, height = h3_keyframe_canvas(first if first is not None else last)
+         else:
+             default_w, default_h = (
+                 fam.resolution_presets[0] if fam.resolution_presets else (768, 512)
+@@ -23673,6 +23683,8 @@ class VideoBackend:
+                 "canvas_max_pixels": _keyframe_canvas(fam)[1],
+                 "canvas_from_presets": video_family_uses_i2v_pipeline(fam),
+                 "keyframe_keeps_canvas": bool(getattr(fam, "keyframes_keep_canvas", False)),
++                "keyframe_match_source": not getattr(fam, "keyframes_keep_canvas", False)
++                or h3_start_shape_enabled(),
+                 "default_resolution": _ui_default_resolution(fam),
+                 "flow_shift": _default_flow_shift(fam, getattr(state, "pipe", None)),
+                 "audio_flow_shift": fam.default_audio_flow_shift,
+diff --git a/studio/backend/core/inference/video_minimax_h3.py b/studio/backend/core/inference/video_minimax_h3.py
+index 1fa66b80d9d..415053f0b68 100644
+--- a/studio/backend/core/inference/video_minimax_h3.py
++++ b/studio/backend/core/inference/video_minimax_h3.py
+@@ -848,6 +848,17 @@ def h3_canvas_for_aspect(aspect_width: float, aspect_height: float) -> tuple[int
+     return snap_canvas_within_cap(width, height, H3_CANVAS_MULTIPLE, H3_CANVAS_MAX_PIXELS)
+ 
+ 
++def h3_start_shape_enabled() -> bool:
++    raw = (os.environ.get("UNSLOTH_H3_START_SHAPE") or "").strip().lower()
++    return raw not in ("0", "off", "false", "no")
++
++
++def h3_keyframe_canvas(image: Any) -> tuple[int, int]:
++    """The makers' canvas for a request without a size; past 1:4 or 4:1 the nearest trained shape."""
++    ratio = image.size[0] / image.size[1]
++    return h3_canvas_for_aspect(min(max(ratio, H3_MIN_ASPECT_RATIO), H3_MAX_ASPECT_RATIO), 1.0)
++
++
+ def fit_h3_keyframe(image: Any, width: int, height: int, *, anchor: str) -> Any:
+     from PIL import Image
+ 
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index c117017307e..9917666145a 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -8732,8 +8732,8 @@ class VideoGenerateRequest(BaseModel):
+         None,
+         max_length = 32 * 1024 * 1024,
+         description = "Base64/data-URL image the clip starts from (image-to-video). With width "
+-        "and height omitted it picks the canvas: MiniMax-H3 keeps its default 1344x768 (as the "
+-        "reference workflow does) and stretches the frame on; Wan2.2-TI2V-5B and LTX-2 take the resolution preset nearest its aspect and "
++        "and height omitted it picks the canvas: MiniMax-H3 takes the picture's shape on a 768 px short "
++        "edge and at most 768x1344 pixels; Wan2.2-TI2V-5B and LTX-2 take the resolution preset nearest its aspect and "
+         "centre-crop it on. Omit for text-to-video. Rejected by a family that takes no first "
+         "frame (status supports_first_frame).",
+     )
+@@ -9094,9 +9094,12 @@ class VideoGenerationDefaults(BaseModel):
+     )
+     keyframe_keeps_canvas: bool = Field(
+         False,
+-        description = "True when a keyframe without width/height renders at the family default "
+-        "canvas (stretched / centre-cropped on, as MiniMax-H3's reference workflow does) rather "
+-        "than a canvas matched to its aspect",
++        description = "True when a keyframe keeps the pixel count of the chosen size, so the page sends "
++        "width and height with it (MiniMax-H3); false when a request without a size asks for the "
++        "same canvas",
++    )
++    keyframe_match_source: bool = Field(
++        True, description = "True when a picked keyframe selects Match source on the page"
+     )
+     default_resolution: Optional[list[int]] = Field(
+         None,
+diff --git a/studio/backend/routes/video.py b/studio/backend/routes/video.py
+index 8a8c1ffb8da..c0c06d3dabb 100644
+--- a/studio/backend/routes/video.py
++++ b/studio/backend/routes/video.py
+@@ -3276,8 +3276,8 @@ def _page_queue_display(request: VideoGenerateRequest) -> _PageQueueDisplay:
+     resident = status.get("repo_id") if fam is not None else None
+     model = public_model_id(str(resident or request.model or "video"))
+     width, height = request.width, request.height
+-    if fam is not None and request.first_frame and not (width and height):
+-        # Use the start frame's resolved canvas, so queued size and batch key match the clip's own.
++    if fam is not None and (request.first_frame or request.last_frame) and not (width and height):
++        # Use the picture's resolved canvas, so queued size and batch key match the clip's own.
+         try:
+             canvas = _keyframe_canvas(
+                 fam, h3_task, request.first_frame, request.last_frame, (width, height)
+diff --git a/studio/backend/tests/test_h3_reference_defaults.py b/studio/backend/tests/test_h3_reference_defaults.py
+index 2b574b398d7..f7968b59f07 100644
+--- a/studio/backend/tests/test_h3_reference_defaults.py
++++ b/studio/backend/tests/test_h3_reference_defaults.py
+@@ -203,8 +203,10 @@ def _b64(size, seed = 0):
+ 
+ 
+ @pytest.mark.parametrize("size", [(1200, 900), (900, 1600), (2400, 400), (1344, 768)])
+-def test_keyframes_without_a_size_keep_the_reference_canvas(size):
++def test_keyframes_without_a_size_keep_the_reference_canvas_when_switched_off(size, monkeypatch):
+     from core.inference.video import VideoBackend
++
++    monkeypatch.setenv("UNSLOTH_H3_START_SHAPE", "0")
+     from core.inference.video_minimax_h3 import H3_ANCHOR_FIRST, H3_ANCHOR_LAST, fit_h3_keyframe
+ 
+     h3 = detect_video_family("", override = "minimax-h3")
+@@ -262,7 +264,7 @@ def test_status_reports_the_page_default_only_when_it_is_a_preset(monkeypatch):
+ 
+ @pytest.mark.parametrize(
+     "source, canvas, box",
+-    [((1, 256), (None, None), (0, 127, 1, 129)), ((256, 1), (480, 864), (127, 0, 129, 1))],
++    [((1, 256), (1344, 768), (0, 127, 1, 129)), ((256, 1), (480, 864), (127, 0, 129, 1))],
+ )
+ def test_h3_last_frame_keeps_the_central_pair_for_a_subpixel_crop(monkeypatch, source, canvas, box):
+     from core.inference.video import VideoBackend
+diff --git a/studio/backend/tests/test_video_backend.py b/studio/backend/tests/test_video_backend.py
+index 033b82e91c5..2aa85eb780f 100644
+--- a/studio/backend/tests/test_video_backend.py
++++ b/studio/backend/tests/test_video_backend.py
+@@ -7548,6 +7548,25 @@ def _data_url(width, height):
+     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+ 
+ 
++@pytest.mark.parametrize(
++    "frames, canvas",
++    [
++        (((1200, 1600), None), (768, 1024)),
++        (((1200, 1600), (1920, 1080)), (768, 1024)),
++        ((None, (1200, 1600)), (768, 1024)),
++    ],
++)
++def test_h3_native_clip_without_a_size_takes_the_pictures_shape(monkeypatch, frames, canvas):
++    calls: list = []
++    backend = _h3_native_backend(monkeypatch, calls)
++    first, last = (_data_url(*size) if size else None for size in frames)
++    backend.generate(prompt = "a statue in the rain", first_frame = first, last_frame = last)
++    params = calls[0]["params"]
++    assert (params.width, params.height) == canvas
++    assert calls[0]["init_size"] == (canvas if first else None)
++    assert calls[0]["end_size"] == (canvas if last else None)
++
++
+ def test_h3_native_generate_stages_both_keyframes_on_the_canvas(monkeypatch):
+     pytest.importorskip("PIL.Image")
+     calls: list = []
+@@ -7638,15 +7657,15 @@ def test_h3_native_generate_names_each_keyframe_combination(monkeypatch):
+     assert calls[-1]["params"].init_img is None
+ 
+ 
+-def test_h3_omitted_size_keeps_the_reference_canvas(monkeypatch):
++def test_h3_omitted_size_keeps_the_reference_canvas_when_switched_off(monkeypatch):
+     pytest.importorskip("PIL.Image")
++    monkeypatch.setenv("UNSLOTH_H3_START_SHAPE", "0")
+     calls: list = []
+     backend = _h3_native_backend(monkeypatch, calls)
+ 
+     backend.generate(prompt = "p", first_frame = _data_url(1920, 1080))
+     assert (calls[-1]["params"].width, calls[-1]["params"].height) == (1344, 768)
+ 
+-    # The reference keyframe node keeps 1344x768 whatever the keyframe's aspect.
+     backend.generate(prompt = "p", last_frame = _data_url(1080, 1920))
+     assert (calls[-1]["params"].width, calls[-1]["params"].height) == (1344, 768)
+     assert calls[-1]["end_size"] == (1344, 768)
+diff --git a/studio/backend/tests/test_video_h3_portrait_canvas.py b/studio/backend/tests/test_video_h3_portrait_canvas.py
+index 69beeb3ed94..2f41710e0c1 100644
+--- a/studio/backend/tests/test_video_h3_portrait_canvas.py
++++ b/studio/backend/tests/test_video_h3_portrait_canvas.py
+@@ -67,6 +67,90 @@ def test_t2v_keeps_the_requested_canvas(size):
+     assert (width, height) == size
+ 
+ 
++def _coded_picture(
++    width: int,
++    height: int,
++    *,
++    turned: bool = False,
++) -> str:
++    """Red grows with x and green with y, so what is left of the picture can be read off the frame."""
++    import numpy as np
++    from PIL import Image
++
++    x = np.linspace(0, 255, width)[None].repeat(height, 0)
++    y = np.linspace(0, 255, height)[:, None].repeat(width, 1)
++    img = Image.fromarray(np.stack([x, y, x * 0], -1).round().astype(np.uint8))
++    buf = io.BytesIO()
++    if turned:
++        exif = Image.Exif()
++        exif[0x0112] = 6
++        img = img.transpose(Image.Transpose.ROTATE_90)
++        img.save(buf, "JPEG", quality = 98, subsampling = 0, exif = exif)
++    else:
++        img.save(buf, "PNG")
++    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
++
++
++def _stretch(frame, source: tuple[int, int]) -> float:
++    import numpy as np
++
++    pixels = np.asarray(frame).astype(np.float64)
++    height, width = pixels.shape[:2]
++    rows, cols = slice(height // 4, -height // 4), slice(width // 4, -width // 4)
++    kx = np.polyfit(np.arange(width)[cols], pixels[rows, cols, 0].mean(0), 1)[0] / 255
++    ky = np.polyfit(np.arange(height)[rows], pixels[rows, cols, 1].mean(1), 1)[0] / 255
++    factor = (1 / (kx * source[0])) / (1 / (ky * source[1]))
++    return max(factor, 1 / factor)
++
++
++@pytest.mark.parametrize("turned", [False, True])
++@pytest.mark.parametrize(
++    "source, canvas",
++    [
++        ((1600, 1200), (1024, 768)),
++        ((1200, 1600), (768, 1024)),
++        ((1200, 1200), (768, 768)),
++        ((1080, 1920), (768, 1344)),
++        ((1920, 1080), (1344, 768)),
++    ],
++)
++def test_a_start_frame_without_a_size_keeps_its_shape(source, canvas, turned):
++    picture = _coded_picture(*source, turned = turned)
++    first, last, width, height, _ = VideoBackend._resolve_keyframes(
++        H3, "fl2va", picture, picture, None, None
++    )
++    assert (width, height) == canvas
++    # The start frame is stretched on, the end frame is centre-cropped: both now show the whole picture.
++    assert _stretch(first, source) < 1.03 and _stretch(last, source) < 1.03
++
++
++def test_a_picture_past_four_to_one_takes_the_widest_trained_canvas():
++    first, _, width, height, _ = VideoBackend._resolve_keyframes(
++        H3, "fl2va", _coded_picture(2400, 400), None, None, None
++    )
++    assert (width, height) == first.size and width / height == pytest.approx(4, rel = 0.03)
++
++
++def test_the_page_is_told_to_match_a_picked_keyframe(monkeypatch):
++    from core.inference import video as video_module
++
++    backend = VideoBackend()
++    backend._state = video_module._VideoLoadState(
++        pipe = None,
++        family = H3,
++        repo_id = H3.base_repo,
++        base_repo = H3.base_repo,
++        device = "cpu",
++        dtype = "float32",
++        kind = "pipeline",
++        h3_task = "fl2va",
++    )
++    defaults = backend.status()["defaults"]
++    assert defaults["keyframe_keeps_canvas"] and defaults["keyframe_match_source"]
++    monkeypatch.setenv("UNSLOTH_H3_START_SHAPE", "0")
++    assert not backend.status()["defaults"]["keyframe_match_source"]
++
++
+ def test_omitted_size_keeps_the_reference_default_canvas():
+     first, _, width, height, _ = VideoBackend._resolve_keyframes(
+         H3, None, _picture(1920, 1080), None, None, None
+diff --git a/studio/backend/tests/test_video_queue_unified.py b/studio/backend/tests/test_video_queue_unified.py
+index b74410ef14a..a9cbd7c2261 100644
+--- a/studio/backend/tests/test_video_queue_unified.py
++++ b/studio/backend/tests/test_video_queue_unified.py
+@@ -257,6 +257,33 @@ def test_the_page_route_never_jumps_a_waiting_video(client, backend, prompts):
+     assert [row["prompt"] for row in prompts] == ["running", "waiting", "page"]
+ 
+ 
++@pytest.mark.parametrize("picture", ["first_frame", "last_frame"])
++def test_a_queued_h3_clip_shows_the_pictures_canvas(client, backend, monkeypatch, picture):
++    import base64
++    import io
++    import types
++
++    from PIL import Image
++
++    from core.inference.video_families import detect_video_family
++
++    _busy(client, backend)
++    backend._state = types.SimpleNamespace(
++        family = detect_video_family("", override = "minimax-h3"),
++        h3_task = "fl2va",
++        engine = "diffusers",
++        repo_id = "MiniMaxAI/MiniMax-H3",
++    )
++    monkeypatch.setattr(video_routes, "_refuse_page_request_for", lambda *a, **k: None)
++    buf = io.BytesIO()
++    Image.new("RGB", (900, 1200)).save(buf, format = "PNG")
++    frame = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
++    tall = client.post(PAGE, json = {"prompt": "tall", picture: frame})
++    assert tall.status_code == 200, tall.json()
++    entry = next(e for e in video_routes._ordered_queue() if e.id == tall.json()["video_id"])
++    assert entry.size == "768x1024" and entry.clip_key[1:3] == (768, 1024)
++
++
+ def test_a_queued_ltx25_page_clip_with_a_start_frame_takes_the_frames_canvas(
+     client, backend, monkeypatch
+ ):
+diff --git a/studio/frontend/src/features/video/api.ts b/studio/frontend/src/features/video/api.ts
+index 8cf0601fb52..f0fa3743a30 100644
+--- a/studio/frontend/src/features/video/api.ts
++++ b/studio/frontend/src/features/video/api.ts
+@@ -45,6 +45,7 @@ export interface VideoGenerationDefaults {
+   canvas_max_pixels?: number | null;
+   canvas_from_presets?: boolean;
+   keyframe_keeps_canvas?: boolean;
++  keyframe_match_source?: boolean;
+   default_resolution?: [number, number] | null;
+   flow_shift?: number | null;
+   audio_flow_shift?: number | null;
+diff --git a/studio/frontend/src/features/video/keyframe-canvas.ts b/studio/frontend/src/features/video/keyframe-canvas.ts
+index d9cd5e9cf6f..564c736f596 100644
+--- a/studio/frontend/src/features/video/keyframe-canvas.ts
++++ b/studio/frontend/src/features/video/keyframe-canvas.ts
+@@ -50,6 +50,47 @@ export function matchedCanvas(
+   return snapCanvasWithinCap(width, height, multiple, maxPixels);
+ }
+ 
++/** How much wider (or narrower) a picture gets when it is stretched onto a size; 1 = its own shape. */
++export function stretchFactor(
++  aspect: readonly [number, number],
++  size: readonly [number, number],
++): number {
++  const factor = size[0] / size[1] / (aspect[0] / aspect[1]);
++  return Math.max(factor, 1 / factor);
++}
++
++const KEPT_SHAPE = 1.03;
++
++/** The picture's shape at the pixel count of the chosen size, so the clip takes as long as before. */
++export function matchedCanvasAtSize(
++  aspectWidth: number,
++  aspectHeight: number,
++  defaults: VideoGenerationDefaults | null | undefined,
++  chosen: readonly [number, number],
++): [number, number] | null {
++  const full = matchedCanvas(aspectWidth, aspectHeight, defaults);
++  const pixels = chosen[0] * chosen[1];
++  const multiple = defaults?.resolution_multiple;
++  if (!full || !multiple || !defaults?.keyframe_keeps_canvas || full[0] * full[1] <= pixels) return full;
++  const aspect = [aspectWidth, aspectHeight] as const;
++  if (stretchFactor(aspect, chosen) <= KEPT_SHAPE) return [chosen[0], chosen[1]];
++  const width = Math.sqrt((pixels * aspectWidth) / aspectHeight);
++  const steps = (value: number) => [Math.floor(value / multiple), Math.ceil(value / multiple)].map((n) => n * multiple);
++  const min = defaults.custom_size_min_pixels ?? 0;
++  const max = defaults.custom_size_max_pixels ?? full[0] * full[1];
++  let best = full;
++  let bestStretch = Number.POSITIVE_INFINITY;
++  for (const w of steps(width)) {
++    for (const h of steps(pixels / width)) {
++      const stretch = stretchFactor(aspect, [w, h]);
++      if (w * h < min || w * h > max || stretch >= bestStretch) continue;
++      best = [w, h];
++      bestStretch = stretch;
++    }
++  }
++  return best;
++}
++
+ /** Mirrors the backend's snap_canvas_within_cap. */
+ export function snapCanvasWithinCap(
+   width: number,
+@@ -109,9 +150,12 @@ export function familyFirstRenderResolution(
+ }
+ 
+ export function keyframeSelectsMatchSource(
+-  defaults: Pick<VideoGenerationDefaults, "keyframe_keeps_canvas"> | null | undefined,
++  defaults:
++    | Pick<VideoGenerationDefaults, "keyframe_keeps_canvas" | "keyframe_match_source">
++    | null
++    | undefined,
+ ): boolean {
+-  return defaults?.keyframe_keeps_canvas !== true;
++  return defaults?.keyframe_match_source ?? defaults?.keyframe_keeps_canvas !== true;
+ }
+ 
+ export function requestCanvas(
+diff --git a/studio/frontend/src/features/video/video-page.tsx b/studio/frontend/src/features/video/video-page.tsx
+index c0c5b49e8a2..069af9e790e 100644
+--- a/studio/frontend/src/features/video/video-page.tsx
++++ b/studio/frontend/src/features/video/video-page.tsx
+@@ -312,8 +312,9 @@ import {
+   familyFirstRenderResolution,
+   keyframeSelectsMatchSource,
+   keyframeSupport,
+-  matchedCanvas,
++  matchedCanvasAtSize,
+   requestCanvas,
++  stretchFactor,
+ } from "./keyframe-canvas";
+ import { hasReferenceCapacity } from "./reference-budget";
+ import {
+@@ -1882,17 +1883,19 @@ function VideoGenerator({
+   const matchedResolution = useMemo(
+     () =>
+       keyframeAspect
+-        ? matchedCanvas(keyframeAspect[0], keyframeAspect[1], status?.defaults)
++        ? matchedCanvasAtSize(keyframeAspect[0], keyframeAspect[1], status?.defaults, videoSize)
+         : null,
+-    [keyframeAspect, status?.defaults],
++    [keyframeAspect, status?.defaults, videoSize],
+   );
+ 
+   const sourceSized = matchSource && canvasSource != null && matchedResolution != null;
++  const keepsCanvas = status?.defaults?.keyframe_keeps_canvas === true;
+   const shownSize = sourceSized ? matchedResolution : videoSize;
+   const livePreviewBox = { maxWidth: shownSize[0], maxHeight: shownSize[1] };
+ 
+   const videoPresetParams = useMemo<VideoGenerationPresetParams>(() => {
+-    const resolution = sourceSized ? matchedResolution : videoSize;
++    // MiniMax-H3: the picture's shape goes with the picture, the chosen size stays for the next clip.
++    const resolution = sourceSized && !keepsCanvas ? matchedResolution : videoSize;
+     return {
+       negativePrompt,
+       width: resolution[0],
+@@ -1904,7 +1907,7 @@ function VideoGenerator({
+       audioFlowShift,
+       fps: pendingPresetFps ? pendingPresetFps.fps : status?.defaults != null && fpsOptions ? fps : null,
+     };
+-  }, [audioFlowShift, durationIntentSeconds, flowShift, fps, fpsOptions, guidance, pendingPresetFps, status?.defaults, matchedResolution, negativePrompt, sourceSized, videoSize, steps]);
++  }, [audioFlowShift, durationIntentSeconds, flowShift, fps, fpsOptions, guidance, pendingPresetFps, status?.defaults, keepsCanvas, matchedResolution, negativePrompt, sourceSized, videoSize, steps]);
+   const defaultSteps = status?.defaults?.steps;
+   const defaultGuidance = status?.defaults?.guidance;
+   const distilledNote = guidanceNote(defaultGuidance, guidance);
+@@ -1977,7 +1980,7 @@ function VideoGenerator({
+       const matched = videoSizeAspect(size[0], size[1], sizeLimits, ASPECT_RATIOS);
+       setAspect(matched.key);
+       setPortrait(matched.portrait);
+-      setMatchSource(false);
++      setMatchSource((on) => on && keepsCanvas);
+       setDurationIntentSeconds(params.durationSeconds);
+       setNegativePrompt(params.negativePrompt);
+       if (params.negativePrompt) setNegativeOpen(true);
+@@ -1988,7 +1991,7 @@ function VideoGenerator({
+       setAudioFlowShift(params.audioFlowShift);
+       return { ...params, fps: rate };
+     },
+-    [numFrames, presetDurationOptions, presetFps, setPickedFps, sizeLimits, statusKnown],
++    [keepsCanvas, numFrames, presetDurationOptions, presetFps, setPickedFps, sizeLimits, statusKnown],
+   );
+   const normalizeVideoPresetParams = useCallback(
+     (params: VideoGenerationPresetParams) => {
+@@ -2054,18 +2057,23 @@ function VideoGenerator({
+   );
+ 
+   const autoMatchSource = keyframeSelectsMatchSource(status?.defaults);
++  const startStretch =
++    keepsCanvas && firstFrame && keyframeAspect && !sourceSized ? stretchFactor(keyframeAspect, videoSize) : 1;
+   // Memoised so handleGenerate never sends a stale matchedResolution.
+   const generateCanvas = useMemo(
+-    () => requestCanvas(sourceSized, matchedResolution, videoSize, !autoMatchSource),
+-    [autoMatchSource, matchedResolution, sourceSized, videoSize],
++    () => requestCanvas(sourceSized, matchedResolution, videoSize, keepsCanvas),
++    [keepsCanvas, matchedResolution, sourceSized, videoSize],
+   );
+   const hadKeyframeRef = useRef(false);
++  const restoredSizeRef = useRef(false);
+   useEffect(() => {
+     const has = canvasSource != null;
+     if (has === hadKeyframeRef.current) return;
+     if (has && !matchedResolution) return;
+     hadKeyframeRef.current = has;
+-    setMatchSource(has && autoMatchSource);
++    // A restored clip's own size stays when its picture is added again.
++    setMatchSource(has && autoMatchSource && !restoredSizeRef.current);
++    if (has) restoredSizeRef.current = false;
+   }, [autoMatchSource, canvasSource, matchedResolution]);
+ 
+   const prevFamilyRef = useRef<string | null>(null);
+@@ -2836,6 +2844,7 @@ function VideoGenerator({
+       setCropPictureIndex(null);
+       setRestoreGeneration((n) => n + 1);
+       const conditioned = CONDITIONING_INPUTS[video.conditioning ?? ""];
++      restoredSizeRef.current = Boolean(conditioned);
+       toast.success(
+         conditioned
+           ? `Settings restored. Add ${conditioned} again to reproduce this clip.`
+@@ -4238,6 +4247,7 @@ function VideoGenerator({
+   const applySize = (width: number, height: number, keepAspect = false) => {
+     const size = fitVideoSize(width, height, sizeLimits);
+     resolutionChosen.current = true;
++    restoredSizeRef.current = false;
+     setResolutionIntent(size);
+     setMatchSource(false);
+     if (keepAspect) return;
+@@ -4903,7 +4913,7 @@ function VideoGenerator({
+                 {supportsLastFrame ? "Start and end frame" : "Start frame"}
+                 <InfoHint>
+                   {supportsLastFrame
+-                    ? "Optional. A start frame animates that picture; an end frame makes the clip land on one; both make it travel between them. Text-to-video is what you get with neither. The start frame is stretched onto the canvas and the end frame is centre-cropped, which is how the model was conditioned."
++                    ? "Optional. A start frame animates that picture; an end frame makes the clip land on one; both make it travel between them. Text-to-video is what you get with neither. A picture selects Match source: the clip takes its shape at about the pixel count of the chosen size. On another size the start frame is stretched and the end frame is centre-cropped."
+                     : "Optional. The clip starts on this picture and animates it (image-to-video); without one it is text-to-video. Match source picks the resolution preset closest to the picture's shape, and the picture is centre-cropped onto it."}
+                 </InfoHint>
+               </span>
+@@ -4939,6 +4949,12 @@ function VideoGenerator({
+                   </div>
+                 )}
+               </div>
++              {startStretch > 1.1 && (
++                <p className="text-ui-11 leading-snug text-muted-foreground" data-testid="video-start-stretch">
++                  The start frame will be stretched {startStretch.toFixed(1)}x to fill {videoSize[0]} ×{" "}
++                  {videoSize[1]}.{matchedResolution ? " Pick Match source under Aspect ratio to keep its shape." : ""}
++                </p>
++              )}
+               {canvasKeyframe && !matchedResolution && canvasRefusesAspect && autoMatchSource && (
+                 <p className="text-ui-11 leading-snug text-destructive">
+                   This picture is too far from square for MiniMax-H3, which was trained between
+diff --git a/studio/frontend/tests/video-generate-canvas-freshness.test.ts b/studio/frontend/tests/video-generate-canvas-freshness.test.ts
+index 6e529b6fa4e..e90757f0b82 100644
+--- a/studio/frontend/tests/video-generate-canvas-freshness.test.ts
++++ b/studio/frontend/tests/video-generate-canvas-freshness.test.ts
+@@ -75,7 +75,7 @@ test("Generate sends the size the page shows, never one captured before the star
+   if (inputs.length === 1 && !spread[1].startsWith("requestCanvas")) {
+     const memo = hook(page, inputs[0], "useMemo");
+     const memoInputs = new Set(memo.body.slice(memo.body.indexOf("requestCanvas(")).match(IDENT) ?? []);
+-    for (const name of ["sourceSized", "matchedResolution", "videoSize", "autoMatchSource"]) {
++    for (const name of ["sourceSized", "matchedResolution", "videoSize", "keepsCanvas"]) {
+       assert.ok(memoInputs.has(name), `${inputs[0]} no longer reads ${name}`);
+       assert.ok(memo.deps.includes(name), `${inputs[0]} reads ${name} but does not list it`);
+     }
+diff --git a/studio/frontend/tests/video-keyframe-canvas.test.ts b/studio/frontend/tests/video-keyframe-canvas.test.ts
+index 06880ba826f..8577e74b404 100644
+--- a/studio/frontend/tests/video-keyframe-canvas.test.ts
++++ b/studio/frontend/tests/video-keyframe-canvas.test.ts
+@@ -11,8 +11,10 @@ import {
+   keyframeSelectsMatchSource,
+   keyframeSupport,
+   matchedCanvas,
++  matchedCanvasAtSize,
+   nearestPresetCanvas,
+   requestCanvas,
++  stretchFactor,
+ } from "../src/features/video/keyframe-canvas.ts";
+ 
+ const h3: VideoGenerationDefaults = {
+@@ -139,6 +141,49 @@ test("snapping never leaves the pixel cap, and matches the backend at its edges"
+   }
+ });
+ 
++const h3Page: VideoGenerationDefaults = {
++  ...h3,
++  keyframe_keeps_canvas: true,
++  keyframe_match_source: true,
++  custom_size_min_pixels: 864 * 480,
++  custom_size_max_pixels: 1024 * 1024,
++};
++
++test("MiniMax-H3 takes the picture's shape at the pixel count of the chosen size", () => {
++  const at480 = (w: number, h: number) => matchedCanvasAtSize(w, h, h3Page, [864, 480]);
++  assert.deepEqual(at480(3024, 4032), [576, 768]); // phone, 3:4
++  assert.deepEqual(at480(4032, 3024), [768, 576]);
++  assert.deepEqual(at480(1080, 1920), [480, 864]);
++  assert.deepEqual(at480(1000, 1000), [672, 672]);
++  assert.deepEqual(at480(1920, 1080), [864, 480]);
++  // The makers' canvas where the chosen size has room for it.
++  assert.deepEqual(matchedCanvasAtSize(3024, 4032, h3Page, [1344, 768]), [768, 1024]);
++  // Other families keep their rule.
++  assert.deepEqual(matchedCanvasAtSize(1920, 1080, { ...h3, canvas_max_pixels: 1280 * 704 }, [864, 480]), matchedCanvas(1920, 1080, { ...h3, canvas_max_pixels: 1280 * 704 }));
++  assert.equal(matchedCanvasAtSize(400, 2000, h3Page, [864, 480]), null);
++});
++
++test("every shape and preset gives a size the backend takes, close to the shape and the pixel count", () => {
++  for (const chosen of [[864, 480], [480, 864], [960, 544], [1024, 768], [1344, 768], [1024, 1024]] as [number, number][]) {
++    for (let i = 250; i <= 4000; i += 3) {
++      const size = matchedCanvasAtSize(i, 1000, h3Page, chosen);
++      assert.ok(size);
++      const [w, h] = size;
++      const area = w * h;
++      assert.ok(w % 32 === 0 && h % 32 === 0 && area >= 864 * 480 && area <= 1024 * 1024, `${i} ${size}`);
++      assert.ok(stretchFactor([i, 1000], size) < 1.09, `${i} ${size}`);
++      assert.ok(area <= chosen[0] * chosen[1] * 1.12, `${i} ${size}`);
++      // Adding the picture again to a restored clip changes nothing.
++      if (stretchFactor([i, 1000], size) <= 1.03) assert.deepEqual(matchedCanvasAtSize(i, 1000, h3Page, size), size);
++    }
++  }
++});
++
++test("a picked picture selects Match source where the backend asks for it", () => {
++  assert.equal(keyframeSelectsMatchSource(h3Page), true);
++  assert.equal(keyframeSelectsMatchSource({ ...h3Page, keyframe_match_source: false }), false);
++});
++
+ test("a family whose keyframes keep the canvas does not switch to Match source on its own", () => {
+   assert.equal(keyframeSelectsMatchSource({ ...h3, keyframe_keeps_canvas: true }), false);
+   assert.equal(keyframeSelectsMatchSource({ ...h3, keyframe_keeps_canvas: false }), true);
+diff --git a/studio/frontend/tests/video-start-frame-upload.test.ts b/studio/frontend/tests/video-start-frame-upload.test.ts
+index f4c10c7f16b..6076e6f2191 100644
+--- a/studio/frontend/tests/video-start-frame-upload.test.ts
++++ b/studio/frontend/tests/video-start-frame-upload.test.ts
+@@ -98,7 +98,14 @@ test("the 1:4 to 4:1 warning shows only where a keyframe would pick the canvas",
+ 
+ test("a keyframe selects Match source only where it does not keep the canvas", () => {
+   assert.match(page, /const autoMatchSource = keyframeSelectsMatchSource\(status\?\.defaults\);/);
+-  assert.match(page, /setMatchSource\(has && autoMatchSource\);/);
+-  assert.match(page, /\(\) => requestCanvas\(sourceSized, matchedResolution, videoSize, !autoMatchSource\),/);
++  assert.match(page, /setMatchSource\(has && autoMatchSource && !restoredSizeRef\.current\);/);
++  assert.match(page, /restoredSizeRef\.current = Boolean\(conditioned\);/);
++  assert.match(page, /\(\) => requestCanvas\(sourceSized, matchedResolution, videoSize, keepsCanvas\),/);
+   assert.match(page, /\.\.\.generateCanvas,/);
+ });
++
++test("a picture's own shape is not kept as the size of the next clip without a picture", () => {
++  assert.match(page, /const resolution = sourceSized && !keepsCanvas \? matchedResolution : videoSize;/);
++  // A preset picked beside a picture gives the pixel count, not a stretched picture.
++  assert.match(page, /setMatchSource\(\(on\) => on && keepsCanvas\);/);
++});
