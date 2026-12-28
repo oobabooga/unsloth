@@ -1,4 +1,4 @@
-import argparse, contextlib, json, sys, traceback, os, time, statistics
+import argparse, contextlib, json, sys, traceback, os, time, statistics, hashlib, gc
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -108,8 +108,18 @@ try:
                 loss=step()
                 torch.cuda.synchronize()
                 row.update(cold=time.perf_counter()-t,loss=float(loss),norm=float(x.grad.float().norm()))
+                row["grad_hash"]=hashlib.sha256(x.grad.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+                oracle=x.detach().double().requires_grad_()
+                ref=torch.nn.functional.cross_entropy(oracle.reshape(-1,n),y.flatten())
+                ref.backward()
+                row["fp64"]=float(ref.detach())
+                row["rel_grad"]=float((x.grad.double()-oracle.grad).norm()/oracle.grad.norm())
+                del oracle,ref
                 for _ in range(15):step()
                 torch.cuda.synchronize()
+                gc.collect()
+                x.grad=None
+                row["alloc"]=torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
                 samples=[]
                 for _ in range(11):
@@ -119,6 +129,7 @@ try:
                     torch.cuda.synchronize()
                     samples.append(round((time.perf_counter()-t)*25000,2))
                 row.update(us=statistics.median(samples),samples=samples,peak=torch.cuda.max_memory_allocated())
+                row["increment"]=row["peak"]-row["alloc"]
                 if mode=="dynamic_fullgraph":
                     for length in (63,129,128):
                         x=torch.randn(1,length,n,device="cuda",dtype=torch.bfloat16,requires_grad=True)
@@ -130,6 +141,7 @@ try:
                         ref.backward()
                         torch.testing.assert_close(z,ref.detach(),rtol=1e-5,atol=1e-5)
                         torch.testing.assert_close(g,x.grad,rtol=2e-2,atol=2e-3)
+                        del g,ref,z
             except Exception:
                 row["error"]=traceback.format_exc()[-1600:]
             row["breaks"]=sum(torch._dynamo.utils.counters["graph_break"].values())

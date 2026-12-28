@@ -15,12 +15,13 @@ def gates(obs):
             out.append((str((x["n"],x["mode"])),y.get("delta",0)>0 and y["breaks"]<=x["breaks"] and y["graphs"]<=x["graphs"] and y["losses"]==x["losses"] and y["norms"]==x["norms"],str(y)))
     for a,z in zip(obs["base"].get("timings",[]),obs["head"].get("timings",[])):
         if "error" not in a:
-            out.append((str((a["v"],a["mode"])),z.get("loss")==a["loss"] and z.get("norm")==a["norm"] and z["graphs"]<=a["graphs"],str(z)))
+            tol=0 if a["mode"]=="eager" else 2**-20
+            out.append((str((a["v"],a["mode"])),abs(z.get("loss",0)-a["loss"])<=tol and z.get("grad_hash")==a["grad_hash"] and z["graphs"]<=a["graphs"] and z["increment"]<=a["increment"]*1.03,str(z)))
     return out
 def table(obs):
     return "\n".join(f"{name}: real runs {len(o.get('real',[]))}; simulated [device, chunk, implicit, CDNA, restored] {o.get('mixed')}" for name,o in obs.items() if not name.startswith("_"))
 def base_shows_defect(o):
     return any(i==1 and w==32 for i,w,*_ in o["mixed"])
 def head_is_fixed(o):
-    return (good(o) and len(o["timings"])==6 and all("error" not in z and z["breaks"]==0 and z["graphs"]==int(z["mode"]!="eager") and z["norm"]>0 for z in o["timings"])
+    return (good(o) and len(o["timings"])==6 and all("error" not in z and z["breaks"]==0 and z["graphs"]==int(z["mode"]!="eager") and z["norm"]>0 and abs(z["loss"]-z["fp64"])<3e-6 and z["rel_grad"]<0.01 for z in o["timings"])
         and o["mixed"]==[[i,(32,16)[i],(32,16)[i],bool(i),0] for i in (0,1,1,0)])
