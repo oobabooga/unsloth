@@ -28,3 +28,16 @@ if ok:
         time.sleep(15); W, t = read(f"chat-{i:02d}"); print("LIVE chat", i, t[-160:], flush=True)
         if i > 3 and t == old: break
         old = t
+# --- the Code tab: a small job with files and a command
+if ok:
+    g("click?x=524&y=44"); time.sleep(8); W, t = read("code-0"); print("LIVE code tab:", t[:300], flush=True)
+    w = last(W, "describe") or last(W, "something") or last(W, "build")
+    print("LIVE input", w, flush=True)
+    if w: click(w); time.sleep(1)
+    g("type?t=" + urllib.parse.quote("Write primes.py that prints the first ten primes, run it and show me the output")); time.sleep(1); g("shot?f=/out/code-typed.png"); g("key?k=Return"); old = ""
+    for i in range(1, 21):
+        time.sleep(15); W, t = read(f"code-{i:02d}"); print("LIVE code", i, t[-330:], flush=True)
+        w = last(W, "allow") or last(W, "trust") or last(W, "accept")
+        if w: click(w)
+        elif i > 5 and t == old: break
+        old = t

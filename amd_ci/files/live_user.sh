@@ -15,6 +15,7 @@ say "start: $(tail -c 500 /out/start.log | sed 's/sk-[A-Za-z0-9_-]*/sk-***/g')"
 g() { curl -s --max-time 30 "http://127.0.0.1:9444/$1" > /dev/null; }; shot() { g "shot?f=/out/$1.png"; }
 click() { g "click?x=$(($1*2))&y=$(($2*2))"; sleep 1; }
 sleep 40; python3 -I /files/onboard_ws162.py "$PROMPT" 2>&1
+find / -name primes.py -not -path "/proc/*" 2>/dev/null | while read f; do say "file $f"; head -c 600 "$f"; done
 say "app processes $(pgrep -xc claude-desktop)"; grep -o '"path": "/v1[^"]*"' /out/server.log | sort | uniq -c
 grep -i "vulkan\|rocm\|offload" /out/server.log | head -5 | cut -c1-300
 cat .config/Claude-3p/configLibrary/_meta.json 2>/dev/null; kill -s INT $S; sleep 8; pkill -x claude-desktop; for i in $(seq 1 45); do [ -n "$(ls .config/Claude-3p/configLibrary 2>/dev/null)" ] || break; sleep 2; done
