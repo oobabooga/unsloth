@@ -37,7 +37,8 @@ if ok:
     g("type?t=" + urllib.parse.quote("Write primes.py that prints the first ten primes, run it and show me the output")); time.sleep(1); g("shot?f=/out/code-typed.png"); g("key?k=Return"); old = ""
     for i in range(1, 21):
         time.sleep(15); W, t = read(f"code-{i:02d}"); print("LIVE code", i, t[-330:], flush=True)
-        w = last(W, "allow") or last(W, "trust") or last(W, "accept")
+        w = last(W, "allow") or last(W, "trust") or last(W, "accept") or (last(W, "yes") if "proceed" in t else None)
+        if w: g(f"shot?f=/out/ask-{i:02d}.png")
         if w: click(w)
         elif i > 5 and t == old: break
         old = t

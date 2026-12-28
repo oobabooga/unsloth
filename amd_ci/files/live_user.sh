@@ -5,6 +5,9 @@ cd "$HOME"; say() { echo "LIVE $(date +%T) $*"; }
 Xvfb :77 -screen 0 2400x1600x24 -nolisten tcp -extension GLX > /out/xvfb.log 2>&1 &
 sleep 2; python3 -I /files/xdrive_ws162.py > /out/xdrive.log 2>&1 &
 curl -fsSL https://unsloth.ai/install.sh | sh > /out/install.log 2>&1; say "install rc $? $(unsloth --version 2>&1 | tail -1)"
+P=$HOME/.unsloth/studio/unsloth_studio/bin/python; S=$(dirname "$($P -I -c 'import unsloth_cli; print(unsloth_cli.__path__[0])')")
+git clone -q --depth 1 https://github.com/unslothai/unsloth "$HOME/src" && git -C "$HOME/src" apply /files/fix_ws162.patch; say "fix applied rc $?"
+for d in unsloth unsloth_cli studio/backend; do cp -r "$HOME/src/$d/." "$S/$d/"; done; grep -c autoModeEnabled "$S/studio/backend/utils/claude_desktop.py"
 nohup unsloth studio -H 127.0.0.1 -p 8888 > /out/server.log 2>&1 &
 for i in $(seq 1 120); do curl -sf http://127.0.0.1:8888/api/health > /dev/null && break; sleep 1; done; say "server up after ${i}s"
 mkdir -p .claude .codex; echo '{"model": "opus"}' > .claude/settings.json; echo 'model = "gpt-5.6"' > .codex/config.toml
