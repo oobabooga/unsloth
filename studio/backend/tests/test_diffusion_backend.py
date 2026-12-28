@@ -9138,7 +9138,7 @@ _H3_ENCODER_REPOS = {
 }
 
 
-def _h3_image_download_plan(monkeypatch, tmp_path, encoder_repos, te_request):
+def _h3_image_download_plan(monkeypatch, tmp_path, encoder_repos, te_request, **kwargs):
     index = tmp_path / "model_index.json"
     index.write_text(
         json.dumps(
@@ -9169,8 +9169,85 @@ def _h3_image_download_plan(monkeypatch, tmp_path, encoder_repos, te_request):
         raising = False,
     )
     return DiffusionBackend().download_plan(
-        "MiniMaxAI/MiniMax-H3-Image", model_kind = "pipeline", text_encoder_quant = te_request
+        "MiniMaxAI/MiniMax-H3-Image", model_kind = "pipeline", text_encoder_quant = te_request, **kwargs
     )
+
+
+def test_h3_preview_does_not_activate_the_selected_card(monkeypatch, tmp_path):
+    import torch
+    from core.inference import diffusion_device as dd, diffusion_minimax_h3_image as h3
+    from utils.hardware import hardware
+
+    seen = []
+    entered = []
+
+    @contextlib.contextmanager
+    def activate(index):
+        entered.append(index)
+        yield
+
+    def properties(device):
+        index = device if isinstance(device, int) else torch.device(device).index
+        seen.append(index)
+        return types.SimpleNamespace(total_memory = 16 << 30, integrated = False)
+
+    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    monkeypatch.setattr(torch.cuda, "device", activate)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (8, 6))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: pytest.fail("live VRAM probe"))
+    monkeypatch.setattr(hardware, "_context_free_cuda_memory_info", lambda i, total: None)
+    monkeypatch.setenv(h3.HOST_BUDGET_ENV, "128")
+    monkeypatch.delenv(h3.VRAM_BUDGET_ENV, raising = False)
+    monkeypatch.setattr(
+        DiffusionBackend,
+        "_target_for_ordinal",
+        lambda self, fam, ordinal: dd._cuda_or_rocm_target(torch, is_rocm = False, ordinal = ordinal),
+    )
+    plan = _h3_image_download_plan(monkeypatch, tmp_path, _H3_ENCODER_REPOS, None, gpu_ordinal = 1)
+    assert plan["plan_failed"] is False
+    assert any(entry["repo_id"] == "unsloth/MiniMax-H3-FP8" for entry in plan["entries"])
+    assert set(seen) == {1}
+    assert entered == []
+    with dd.diffusion_device_scope(1):
+        assert entered == [1]
+
+
+def test_h3_preview_refuses_fp8_for_the_selected_card(monkeypatch):
+    import torch
+    from core.inference import diffusion_device as dd
+
+    def capability(device = None):
+        return (8, 6) if device is not None and torch.device(device).index == 1 else (8, 9)
+
+    monkeypatch.setattr(torch.version, "hip", None, raising = False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(
+        "core.inference.diffusion_precision.torchao_quantize_importable", lambda: True
+    )
+    monkeypatch.setattr(
+        DiffusionBackend,
+        "_target_for_ordinal",
+        lambda self, fam, ordinal: types.SimpleNamespace(
+            device = "cuda",
+            backend = "cuda",
+            dtype = torch.bfloat16,
+            ordinal = ordinal,
+            torch_device = f"cuda:{ordinal}",
+        ),
+    )
+    request = dict(
+        model_kind = "pipeline",
+        transformer_quant = "fp8",
+        repo_id = "MiniMaxAI/MiniMax-H3-Image",
+    )
+    fam = detect_family("MiniMaxAI/MiniMax-H3-Image")
+    with dd.image_plan_scope():
+        DiffusionBackend().assert_precision_available(fam, gpu_ordinal = 0, **request)
+        with pytest.raises(RuntimeError, match = "this card is 8.6"):
+            DiffusionBackend().assert_precision_available(fam, gpu_ordinal = 1, **request)
 
 
 @pytest.mark.parametrize("no_mirror", [False, True])
