@@ -126,6 +126,8 @@ from .diffusion_device import (
     DiffusionDeviceTarget,
     apply_diffusion_device_ordinal,
     diffusion_device_scope,
+    image_plan_scope,
+    cuda_image_plan,
     diffusion_device_target_from_torch_device,
     install_frame_pad_fix,
     install_vae_sync,
@@ -794,6 +796,7 @@ from .diffusion_transformer_quant import (
     select_transformer_quant_scheme,
     start_probe_table_prewarm,
     stored_denoiser_precision,
+    target_card,
     transformer_is_quantised,
 )
 from .diffusion_native_quant import (
@@ -7004,6 +7007,26 @@ def _note_small_host_hosted_int8(pipe: Any, reason: str, *, picked: bool) -> Non
     mark(pipe, info)
 
 
+def _plan_device(target: Any) -> str:
+    if (
+        cuda_image_plan()
+        and target.device == "cuda"
+        and getattr(target, "ordinal", None) is not None
+    ):
+        return target.torch_device
+    return target.device
+
+
+def _plan_reserved_mib(target: Any) -> int:
+    import torch
+
+    ordinal = getattr(target, "ordinal", None) if cuda_image_plan() else None
+    reserved = (
+        torch.cuda.memory_reserved() if ordinal is None else torch.cuda.memory_reserved(ordinal)
+    )
+    return int(reserved) >> 20
+
+
 class DiffusionBackend:
     def __init__(self) -> None:
         # _lock serialises pipeline mutations; the status/progress readers stay lock-free.
@@ -7615,7 +7638,7 @@ class DiffusionBackend:
                 # Own loader, no torch.compile: the torchao gates below do not apply.
                 from .diffusion_minimax_h3_image import explicit_scheme_refusal
                 reason = explicit_scheme_refusal(
-                    pinned, target.device, repo_id = base_repo, has_lora = has_lora
+                    pinned, _plan_device(target), repo_id = base_repo, has_lora = has_lora
                 )
             elif getattr(fam, "denoiser_attr", "transformer") != "transformer":
                 reason = (
@@ -10448,7 +10471,7 @@ class DiffusionBackend:
                 target = self._target_for_ordinal(fam, gpu_ordinal)
                 scheme = planned_dit_scheme(
                     transformer_quant,
-                    target.device,
+                    _plan_device(target),
                     text_encoder_quant,
                     reclaimable_host_gb = self._outgoing_host_mib() * 2**20 / 1e9,
                 )
@@ -10695,7 +10718,7 @@ class DiffusionBackend:
                         return None
                     uncompiled_auto = True
                 # Start the probe child early to overlap the diffusers import; join it before free VRAM is read.
-                probe = start_probe_table_prewarm(str(getattr(target, "device", "cuda")))
+                probe = start_probe_table_prewarm(target_card(target))
                 try:
                     if (
                         auto
@@ -11610,6 +11633,7 @@ class DiffusionBackend:
 
     @replans_on_apu_pool
     @vram_budget_scope("image", load = True)
+    @image_plan_scope()
     def download_plan(
         self,
         repo_id: str,
@@ -19019,7 +19043,7 @@ class DiffusionBackend:
                 target = self._target_for_ordinal(fam, gpu_ordinal)
                 fits, why = planned_te_bf16_auto(
                     transformer_quant,
-                    target.device,
+                    _plan_device(target),
                     text_encoder_quant,
                     reclaimable_host_gb = self._outgoing_host_mib() * 2**20 / 1e9,
                 )
@@ -19063,9 +19087,7 @@ class DiffusionBackend:
                 target = self._target_for_ordinal(fam, gpu_ordinal)
                 memory = snapshot_device_memory(target)
                 if getattr(target, "device", None) == "cuda" and memory.free_mib is not None:
-                    import torch
-
-                    free = int(memory.free_mib) + int(torch.cuda.memory_reserved()) // (1024 * 1024)
+                    free = int(memory.free_mib) + _plan_reserved_mib(target)
                     if memory.total_mib is not None:
                         free = min(free, int(memory.total_mib))
                     memory = DeviceMemory(
@@ -19129,9 +19151,7 @@ class DiffusionBackend:
         try:
             memory = snapshot_device_memory(target)
             if getattr(target, "device", None) == "cuda" and memory.free_mib is not None:
-                import torch
-
-                free = int(memory.free_mib) + int(torch.cuda.memory_reserved()) // (1024 * 1024)
+                free = int(memory.free_mib) + _plan_reserved_mib(target)
                 if memory.total_mib is not None:
                     free = min(free, int(memory.total_mib))
                 memory = DeviceMemory(
