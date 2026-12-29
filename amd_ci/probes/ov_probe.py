@@ -10,12 +10,26 @@ R = W / a.state; R.mkdir(exist_ok=True); tree = str(Path(a.checkout).resolve())
 obs = {"state": a.state, "cells": {}, "errors": {}}
 OV = {"old": ["trl==0.24.0", "transformers==4.57.6", "tokenizers==0.22.2", "huggingface-hub==0.36.2"],
       "new": ["trl==1.20.0", "transformers==5.27.1", "tokenizers==0.23.1", "huggingface-hub>=2.4,<3", "httpx2", "kernels==0.19.1", "tomlkit"]}
+def install(d, pk):
+    import shutil
+    base = getattr(sys, "_base_executable", None) or sys.executable
+    uvs = [shutil.which("uv"), *(str(q / "bin/uv") for q in Path(sys.executable).parents[1:4]), str(Path.home() / ".local/bin/uv")]
+    tries = [[u, "pip", "install", "--python", sys.executable] for u in uvs if u and Path(u).is_file()]
+    tries += [[x, "-m", "pip", "install", "--break-system-packages"] for x in (sys.executable, os.path.realpath(sys.executable), base)]
+    pv = W / "pipvenv"
+    if not pv.is_dir(): subprocess.run([base, "-m", "venv", str(pv)], capture_output=True)
+    if (pv / "bin/python").exists(): tries.append([str(pv / "bin/python"), "-m", "pip", "install"])
+    log = ""
+    for t in tries:
+        r = subprocess.run([*t, "--no-deps", "--target", str(d), *pk], capture_output=True, text=True)
+        if r.returncode == 0: print("overlay", d.name, "by", t[0], flush=True); return ""
+        log += f"{t[:3]}: {r.stderr[-300:]}\n"
+    return log
 for k, pk in OV.items():
     d = W / k
     if not (d / "trl").is_dir():
-        r = subprocess.run(["uv", "pip", "install", "--python", sys.executable, "--no-deps", "--target", str(d), *pk], capture_output=True, text=True)
-        if r.returncode: r = subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(d), *pk], capture_output=True, text=True)
-        if r.returncode: obs["errors"]["overlay_" + k] = r.stderr[-800:]
+        e = install(d, pk)
+        if e: print("OVERLAY FAILED", e, flush=True); raise SystemExit(5)
 SM = "model=HuggingFaceTB/SmolLM2-135M-Instruct"; cells = []
 for kind, b in (("grpo", "0.0"), ("grpo", "0.04"), ("rloo", "0.0")):
     for m in (512, 160): cells.append((f"step_{kind}{b}_{m}", "old", "step.py", [tree, kind, str(m), b, str(R / f"{kind}{b}_{m}.pt"), SM, "prompt=127", "comp=64"]))
