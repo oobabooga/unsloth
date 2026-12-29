@@ -56,6 +56,7 @@ class CB(TrainerCallback):
         full = lambda x: x.full_tensor() if hasattr(x, "full_tensor") else x
         cap["grads"] = {n:full(p.grad.detach()).float().cpu().clone() for n,p in model.named_parameters() if p.grad is not None}
 tr = T(model=model, processing_class=tok, reward_funcs=[rew], args=Cc(**cfg), train_dataset=ds, callbacks=[CB()])
+if kw.get("noamp"): tr._autocast_dtype, tr._autocast_enabled = None, False
 tr.train()
 gn = float(sum((v.double()**2).sum() for v in cap["grads"].values())**0.5)
 res = dict(micro=len(cap["micro"]), ga=tr.args.gradient_accumulation_steps, tree=tree, kind=kind, msl=msl, beta=beta, shape=[tuple(cap["inputs"]["prompt_ids"].shape), tuple(cap["inputs"]["completion_ids"].shape)], grad_norm=gn,

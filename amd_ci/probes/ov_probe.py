@@ -33,12 +33,9 @@ for k, pk in OV.items():
 SM = "model=HuggingFaceTB/SmolLM2-135M-Instruct"; cells = []
 for kind, b in (("grpo", "0.0"), ("grpo", "0.04"), ("rloo", "0.0")):
     for m in (512, 160): cells.append((f"step_{kind}{b}_{m}", "old", "step.py", [tree, kind, str(m), b, str(R / f"{kind}{b}_{m}.pt"), SM, "prompt=127", "comp=64", "noamp=1"]))
-    for m in (512, 160): cells.append((f"stepamp_{kind}{b}_{m}", "old", "step.py", [tree, kind, str(m), b, str(R / f"amp_{kind}{b}_{m}.pt"), SM, "prompt=127", "comp=64"]))
 if a.state != "merge":
-    for k in "online_dpo xpo nash_md gkd ppo grpo rloo dpo kto orpo cpo bco sft".split(): cells.append((f"old_{k}", "old", "sib.py", [tree, k, str(R / f"o_{k}.json")]))
-    for k in "online_dpo gkd gold distillation sdft sdpo gmpo grpo rloo".split(): cells.append((f"new_{k}", "new", "sib.py", [tree, k, str(R / f"n_{k}.json")]))
-if a.state == "head":
-    for g in ("True", "False"): cells.append((f"gc_{g}", "old", "sib.py", [tree, "grpo", str(R / f"gc{g}.json"), f"gc={g}"]))
+    for o in ("old", "new"): cells.append((f"{o}_reward", o, "sib.py", [tree, "reward", str(R / f"{o}_rw.json")]))
+    for k in ("dpo", "xpo", "kto", "bco"): cells.append((f"old_{k}", "old", "sib.py", [tree, k, str(R / f"aa_{k}.json"), "aa=1"]))
 def run(c, **more):
     tag, ov, script, args = c; t = time.time(); d = R / ("cwd_" + tag); d.mkdir(exist_ok=True)
     env = dict(os.environ); rest = env.get("PYTHONPATH", "")
@@ -54,8 +51,6 @@ with cf.ThreadPoolExecutor(3) as ex: list(ex.map(run, cells))
 pts = [str(R / f"{k}_{m}.pt") for k in ("grpo0.0", "grpo0.04", "rloo0.0") for m in (512, 160)]
 run(("stock_cpu", "old", "stock.py", ["stock", *pts]), OV_CPU="1")
 run(("stock_gpu", "old", "stock.py", ["stock", *pts]))
-run(("stockamp_cpu", "old", "stock.py", ["stock", *[x.replace("/grpo", "/amp_grpo").replace("/rloo", "/amp_rloo") for x in pts]]), OV_CPU="1")
-if a.state != "merge": run(("old_reward", "old", "sib.py", [tree, "reward", str(R / "o_rw.json"), "v=1"]), HIP_LAUNCH_BLOCKING="1")
 import torch
 obs["device"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
 Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(obs, indent=1))

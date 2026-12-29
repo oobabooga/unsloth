@@ -117,7 +117,7 @@ def run(msl):
     if not cap.get("g"): raise RuntimeError("no gradient captured")
     # SFT on the same model afterwards still cuts.
     after = None
-    if not CPU:
+    if not CPU and kind != "reward":  # its head would index past the cut row
         bb = next(x for x in m.modules() if hasattr(x, "embed_tokens") and hasattr(x, "layers"))
         seen = []
         h = bb.layers[0].register_forward_pre_hook(lambda mod, a, k: seen.append((a[0] if a else k["hidden_states"]).shape[1]), with_kwargs=True)
