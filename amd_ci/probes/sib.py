@@ -11,7 +11,8 @@ import torch, trl, transformers
 from datasets import Dataset
 from transformers import set_seed, TrainerCallback
 NAME = kw.get("model", "trl-internal-testing/tiny-LlamaForCausalLM-3.2")
-P, C = int(kw.get("prompt", 60)), int(kw.get("comp", 40))
+CHAT = kind in ("gkd", "gold", "sdft", "sdpo")
+P, C = int(kw.get("prompt", 16 if CHAT else 60)), int(kw.get("comp", 40))
 SMALL = int(kw.get("small", 80))
 CPU = not torch.cuda.is_available()
 words = "alpha beta gamma delta epsilon zeta eta theta iota kappa".split()
@@ -59,8 +60,9 @@ def judge_kw(sig):
     if "judge" not in sig: return dict(reward_funcs=[reward])
     from trl import BasePairwiseJudge
     class J(BasePairwiseJudge):
-        def judge(self, prompts, completions, shuffle_order=True):
-            r = lambda c: sum(map(ord, c)) % 17
+        def judge(self, prompts, completions, shuffle_order=True, return_scores=False):
+            r = lambda c: sum(map(ord, c if isinstance(c, str) else c[0]["content"])) % 17
+            if return_scores: return [0.9 if r(a) >= r(b) else 0.2 for a, b in completions]
             return [0 if r(a) >= r(b) else 1 for a, b in completions]
     return dict(judge=J())
 def run(msl):
@@ -137,7 +139,7 @@ for i, msl in enumerate([512, 512, SMALL] + ([512] if kw.get("aa") else [])):
             r["rel"] = float(sum(((g[k] - ref[k]) ** 2).sum() for k in ref) ** 0.5 / max(sum((v ** 2).sum() for v in ref.values()) ** 0.5, 1e-30))
         else: grads["ref"] = g
     except BaseException as e:
-        r = dict(error=f"{type(e).__name__}: {str(e)[:260]}", where=[f"{f.name}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__)][-6:])
+        r = dict(error=f"{type(e).__name__}: {str(e)[:260]}", where=[f"{f.name}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__)][-16:])
         if kw.get("v"): traceback.print_exc()
     res[f"{msl}" if f"{msl}" not in res else f"{msl}b"] = r
     print("CASE", kind, msl, json.dumps(r), f"{time.time()-t:.0f}s", flush=True)

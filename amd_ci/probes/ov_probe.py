@@ -34,19 +34,19 @@ SM = "model=HuggingFaceTB/SmolLM2-135M-Instruct"; cells = []
 for kind, b in (("grpo", "0.0"), ("grpo", "0.04"), ("rloo", "0.0")):
     for m in (512, 160): cells.append((f"step_{kind}{b}_{m}", "old", "step.py", [tree, kind, str(m), b, str(R / f"{kind}{b}_{m}.pt"), SM, "prompt=127", "comp=64"]))
 if a.state != "merge":
-    for k in "online_dpo xpo nash_md gkd ppo grpo rloo dpo kto orpo cpo bco reward sft".split(): cells.append((f"old_{k}", "old", "sib.py", [tree, k, str(R / f"o_{k}.json")]))
+    for k in "online_dpo xpo nash_md gkd ppo grpo rloo dpo kto orpo cpo bco sft".split(): cells.append((f"old_{k}", "old", "sib.py", [tree, k, str(R / f"o_{k}.json")]))
     for k in "online_dpo gkd gold distillation sdft sdpo gmpo grpo rloo".split(): cells.append((f"new_{k}", "new", "sib.py", [tree, k, str(R / f"n_{k}.json")]))
     for o in ("old", "new"): cells.append((f"rope_{o}", o, "misc.py", [tree, "rope", str(W / f"rp_{o}")]))
 if a.state == "head":
     for o in ("old", "new"):
         cells.append((f"compile_{o}", o, "misc.py", [tree, "compile"]))
-        cells.append((f"cut_{o}", o, "misc.py", [tree, "cut", "V=trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration", "M=trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration", "M=peft-internal-testing/tiny-random-gemma4-E2B", "M=hf-internal-testing/tiny-muse-glimmer", "L=hf-internal-testing/tiny-random-GptOssForCausalLM", "M=trl-internal-testing/tiny-Gemma3ForConditionalGeneration", "V=hf-internal-testing/tiny-random-LlavaForConditionalGeneration", "M=trl-internal-testing/tiny-LlamaForCausalLM-3.2"]))
+        cells.append((f"cut_{o}", o, "misc.py", [tree, "cut", "V=onnx-internal-testing/tiny-random-Qwen3_5ForConditionalGeneration", "M=onnx-internal-testing/tiny-random-Qwen3_5ForConditionalGeneration", "M=peft-internal-testing/tiny-random-gemma4-E2B", "M=trl-internal-testing/tiny-MuseGlimmerForConditionalGeneration", "L=hf-internal-testing/tiny-random-GptOssForCausalLM", "M=trl-internal-testing/tiny-Gemma3ForConditionalGeneration", "V=hf-internal-testing/tiny-random-LlavaForConditionalGeneration", "M=trl-internal-testing/tiny-LlamaForCausalLM-3.2"]))
     for g in ("True", "False"): cells.append((f"gc_{g}", "old", "sib.py", [tree, "grpo", str(R / f"gc{g}.json"), f"gc={g}"]))
-def run(c):
+def run(c, **more):
     tag, ov, script, args = c; t = time.time(); d = R / ("cwd_" + tag); d.mkdir(exist_ok=True)
     env = dict(os.environ); rest = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{W / ov}:{rest}" if args[0] == "stock" else f"{tree}:{W / ov}:{rest}"
-    env.update(OMP_NUM_THREADS="4", PYTHONUNBUFFERED="1", UNSLOTH_COMPILE_LOCATION=str(d / "cc"))
+    env.update(OMP_NUM_THREADS="4", PYTHONUNBUFFERED="1", UNSLOTH_COMPILE_LOCATION=str(d / "cc"), **more)
     try: r = subprocess.run([sys.executable, str(H / script), *args], env=env, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600); txt, rc = r.stdout, r.returncode
     except subprocess.TimeoutExpired as e: txt, rc = str(e.stdout)[-3000:], "timeout"
     lines = re.findall(r"(?:CASE|RESULT) .*", txt)
@@ -56,7 +56,11 @@ def run(c):
 for o in ("old", "new"):
     if not (W / f"rp_{o}").is_dir(): run((f"ropestock_{o}", o, "misc.py", ["stock", "rope", str(W / f"rp_{o}")]))
 with cf.ThreadPoolExecutor(3) as ex: list(ex.map(run, cells))
-run(("stock", "old", "stock.py", ["stock"] + [str(R / f"{k}_{m}.pt") for k in ("grpo0.0", "grpo0.04", "rloo0.0") for m in (512, 160)]))
+pts = [str(R / f"{k}_{m}.pt") for k in ("grpo0.0", "grpo0.04", "rloo0.0") for m in (512, 160)]
+run(("stock_cpu", "old", "stock.py", ["stock", *pts]), OV_CPU="1")
+run(("stock_gpu", "old", "stock.py", ["stock", *pts]))
+run(("stock_gpu_eager", "old", "stock.py", ["stock", *pts]), OV_ATTN="eager")
+if a.state != "merge": run(("old_reward", "old", "sib.py", [tree, "reward", str(R / "o_rw.json"), "v=1"]), HIP_LAUNCH_BLOCKING="1")
 import torch
 obs["device"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
 Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(obs, indent=1))

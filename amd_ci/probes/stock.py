@@ -6,7 +6,9 @@ from peft import LoraConfig, get_peft_model
 from datasets import Dataset
 from trl import GRPOConfig, GRPOTrainer, RLOOConfig, RLOOTrainer
 assert "unsloth" not in sys.modules
-dev = "cuda" if torch.cuda.is_available() else "cpu"
+import os
+dev = "cuda" if torch.cuda.is_available() and not os.environ.get("OV_CPU") else "cpu"
+attn = os.environ.get("OV_ATTN", "sdpa")
 for path in sys.argv[2:]:
     try: d = torch.load(path, weights_only=False)
     except FileNotFoundError: print("RESULT", json.dumps(dict(path=path, missing=True))); continue
@@ -14,7 +16,7 @@ for path in sys.argv[2:]:
     set_seed(3407)
     tok = AutoTokenizer.from_pretrained(d["name"])
     if tok.pad_token is None: tok.pad_token = tok.eos_token
-    m = AutoModelForCausalLM.from_pretrained(d["name"], torch_dtype=torch.float32, attn_implementation="sdpa")
+    m = AutoModelForCausalLM.from_pretrained(d["name"], torch_dtype=torch.float32, attn_implementation=attn)
     m = get_peft_model(m, LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj","v_proj","o_proj","up_proj"], bias="none"))
     miss = [n for n, p in m.named_parameters() if "lora_" in n and n not in d["lora"]]; assert not miss, miss[:3]
     with torch.no_grad():
@@ -38,4 +40,4 @@ for path in sys.argv[2:]:
     u = {n: v.double() for n, v in d["cap"]["grads"].items()}
     rn = float(sum((v**2).sum() for v in g.values())**0.5)
     rel = float(sum(((u[n]-g[n])**2).sum() for n in g)**0.5) / rn
-    print("RESULT", json.dumps(dict(path=path.split("/")[-1], stock_norm=rn, unsloth_norm=r["grad_norm"], rel=rel, keys=len(set(u)&set(g)), trl=trl.__version__)), flush=True)
+    print("RESULT", json.dumps(dict(path=path.split("/")[-1], dev=dev, attn=attn, stock_norm=rn, unsloth_norm=r["grad_norm"], rel=rel, keys=len(set(u)&set(g)), trl=trl.__version__)), flush=True)

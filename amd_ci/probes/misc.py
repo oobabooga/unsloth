@@ -46,12 +46,11 @@ if what == "rope":
             r = {}
             for msl in (512, MSL):
                 m, t = FastLanguageModel.from_pretrained(d, max_seq_length=msl, load_in_4bit=False, dtype=torch.float32)
-                m.train(); m.model.embed_tokens.weight.requires_grad_(False)
-                m.gradient_checkpointing_enable() if False else None
+                m.train(); m.requires_grad_(False); m.model.layers[0].self_attn.o_proj.weight.requires_grad_(True)
                 os.environ["UNSLOTH_RETURN_LOGITS"] = "1"
                 ref, g = torch.load(d + "/ref.pt")
                 with scope(m):
-                    out = m(input_ids=ids, attention_mask=mask, use_cache=False).logits
+                    out = m(input_ids=ids, attention_mask=mask, use_cache=False).logits[..., :ref.shape[-1]]
                 if out.shape != ref.shape: r[msl] = f"shape {tuple(out.shape)}"; continue
                 out.float().pow(2).mean().backward()
                 gg = m.model.layers[0].self_attn.o_proj.weight.grad.cpu()
