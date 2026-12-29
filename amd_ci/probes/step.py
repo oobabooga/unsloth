@@ -2,6 +2,7 @@
 import sys, os, json, re, warnings
 tree, kind, msl, beta, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4]), sys.argv[5]
 kw = dict(a.split("=",1) for a in sys.argv[6:])
+if kw.get("noamp"): os.environ["UNSLOTH_MIXED_PRECISION"] = "bfloat16"  # both amp flags off: pure float32
 if tree != "stock":
     sys.path.insert(0, tree)
     import unsloth
@@ -46,7 +47,8 @@ class T(Tt):
             for i, n in enumerate(eval(kw["cutrows"])):
                 inputs["completion_mask"][i, n:] = 0; inputs["completion_ids"][i, n:] = tok.pad_token_id
                 if n < inputs["completion_ids"].shape[1]: inputs["completion_ids"][i, n - 1] = tok.eos_token_id
-        cap.setdefault("inputs", {kk:(v.detach().cpu().clone() if torch.is_tensor(v) else v) for kk,v in inputs.items()})
+        got = {kk:(v.detach().cpu().clone() if torch.is_tensor(v) else v) for kk,v in inputs.items()}
+        cap.setdefault("inputs", got); cap.setdefault("micro", []).append(got)
         return super().compute_loss(model, inputs, *a, **k)
 from transformers import TrainerCallback
 class CB(TrainerCallback):
@@ -56,7 +58,7 @@ class CB(TrainerCallback):
 tr = T(model=model, processing_class=tok, reward_funcs=[rew], args=Cc(**cfg), train_dataset=ds, callbacks=[CB()])
 tr.train()
 gn = float(sum((v.double()**2).sum() for v in cap["grads"].values())**0.5)
-res = dict(tree=tree, kind=kind, msl=msl, beta=beta, shape=[tuple(cap["inputs"]["prompt_ids"].shape), tuple(cap["inputs"]["completion_ids"].shape)], grad_norm=gn,
+res = dict(micro=len(cap["micro"]), ga=tr.args.gradient_accumulation_steps, tree=tree, kind=kind, msl=msl, beta=beta, shape=[tuple(cap["inputs"]["prompt_ids"].shape), tuple(cap["inputs"]["completion_ids"].shape)], grad_norm=gn,
   loss=[h.get("loss") for h in tr.state.log_history if "loss" in h], flag=[n for n,m in model.named_modules() if getattr(m,"_unsloth_allow_packed_overlength",False)][:2],
   mask=cap["inputs"]["completion_mask"].sum(1).tolist(), pmask=cap["inputs"]["prompt_mask"].sum(1).tolist(), adv=cap["inputs"]["advantages"].flatten().tolist(), pad=tok.pad_token_id, eos=tok.eos_token_id, amp=[str(getattr(tr, "_autocast_dtype", None)), getattr(tr, "_autocast_enabled", None), os.environ.get("ACCELERATE_MIXED_PRECISION")], dtypes=sorted({str(p.dtype) for p in model.parameters()}), trl=trl.__version__, tf=transformers.__version__)
 rank = int(os.environ.get("RANK", 0)); res.update(rank=rank, world=int(os.environ.get("WORLD_SIZE", 1)), wrapped=type(tr.model_wrapped).__name__, layer=type(next(x for x in model.modules() if hasattr(x,"embed_tokens") and hasattr(x,"layers")).layers[0]).__name__)

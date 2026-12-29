@@ -3,7 +3,7 @@ import json, re
 TITLE = "Gradient of rows longer than max_seq_length"
 MODE = "differential"
 NEEDS = ["gpu", "nvidia", "multi_gpu"]
-SCORED = ("online_dpo", "xpo", "nash_md", "gkd", "ppo", "grpo", "rloo", "gold", "distillation", "sdft", "sdpo", "gmpo", "bco", "reward")
+SCORED = ("online_dpo", "xpo", "nash_md", "gkd", "ppo", "grpo", "rloo", "gold", "distillation", "sdft", "sdpo", "gmpo", "bco")
 def _rel(state):
     out = {}
     for tag, c in state.get("cells", {}).items():

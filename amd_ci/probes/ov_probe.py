@@ -30,11 +30,15 @@ for k, pk in OV.items():
     if not (d / "trl").is_dir():
         e = install(d, pk)
         if e: print("OVERLAY FAILED", e, flush=True); raise SystemExit(5)
-SM = "model=HuggingFaceTB/SmolLM2-135M-Instruct"; TL = "model=trl-internal-testing/tiny-LlamaForCausalLM-3.2"; VAR = {}
-for kind in ("grpo", "rloo"):
-    for name, env, extra in (("default", {}, ["hand=1"]), ("fp32", dict(UNSLOTH_FORCE_FLOAT32="1"), []), ("nogc", {}, ["gc=False"]), ("nocompile", dict(UNSLOTH_COMPILE_DISABLE="1"), []),
-                             ("nopack", dict(UNSLOTH_GRPO_SEQ_PACKING="0", UNSLOTH_RLOO_SEQ_PACKING="0"), []), ("tiny", {}, ["TINY"])):
-        VAR[f"{kind}_{name}"] = (env, [tree, kind, "512", "0.0", str(R / f"{kind}_{name}.pt"), TL if extra == ["TINY"] else SM, "prompt=127", "comp=64", *[x for x in extra if x != "TINY"]])
+SM = "model=HuggingFaceTB/SmolLM2-135M-Instruct"; cells = []
+for kind, b in (("grpo", "0.0"), ("grpo", "0.04"), ("rloo", "0.0")):
+    for m in (512, 160): cells.append((f"step_{kind}{b}_{m}", "old", "step.py", [tree, kind, str(m), b, str(R / f"{kind}{b}_{m}.pt"), SM, "prompt=127", "comp=64", "noamp=1"]))
+    for m in (512, 160): cells.append((f"stepamp_{kind}{b}_{m}", "old", "step.py", [tree, kind, str(m), b, str(R / f"amp_{kind}{b}_{m}.pt"), SM, "prompt=127", "comp=64"]))
+if a.state != "merge":
+    for k in "online_dpo xpo nash_md gkd ppo grpo rloo dpo kto orpo cpo bco sft".split(): cells.append((f"old_{k}", "old", "sib.py", [tree, k, str(R / f"o_{k}.json")]))
+    for k in "online_dpo gkd gold distillation sdft sdpo gmpo grpo rloo".split(): cells.append((f"new_{k}", "new", "sib.py", [tree, k, str(R / f"n_{k}.json")]))
+if a.state == "head":
+    for g in ("True", "False"): cells.append((f"gc_{g}", "old", "sib.py", [tree, "grpo", str(R / f"gc{g}.json"), f"gc={g}"]))
 def run(c, **more):
     tag, ov, script, args = c; t = time.time(); d = R / ("cwd_" + tag); d.mkdir(exist_ok=True)
     env = dict(os.environ); rest = env.get("PYTHONPATH", "")
@@ -44,11 +48,14 @@ def run(c, **more):
     except subprocess.TimeoutExpired as e: txt, rc = str(e.stdout)[-3000:], "timeout"
     lines = re.findall(r"(?:CASE|RESULT) .*", txt)
     obs["cells"][tag] = dict(rc=rc, secs=round(time.time() - t), lines=lines, warned="We shall truncate it ourselves" in txt, notice="They are scored whole" in txt)
-    if not lines or rc: obs["errors"][tag] = txt[-1500:]
-    print(a.state, tag, rc, *[l[:1500] for l in lines], sep="\n   ", flush=True)
-if a.state == "base":
-    for t, (env, args) in VAR.items(): run(("step_" + t, "old", "step.py", args), **env)
-    run(("stock_cpu", "old", "stock.py", ["stock", *[str(R / f"{t}.pt") for t in VAR]]), OV_CPU="1")
+    if not lines or rc: obs["errors"][tag] = txt[-1500:] if "reward" not in tag else "\n".join(l for l in txt.splitlines() if "frame #" not in l)[-5000:]
+    print(a.state, tag, rc, *[l[:700] for l in lines], sep="\n   ", flush=True)
+with cf.ThreadPoolExecutor(3) as ex: list(ex.map(run, cells))
+pts = [str(R / f"{k}_{m}.pt") for k in ("grpo0.0", "grpo0.04", "rloo0.0") for m in (512, 160)]
+run(("stock_cpu", "old", "stock.py", ["stock", *pts]), OV_CPU="1")
+run(("stock_gpu", "old", "stock.py", ["stock", *pts]))
+run(("stockamp_cpu", "old", "stock.py", ["stock", *[x.replace("/grpo", "/amp_grpo").replace("/rloo", "/amp_rloo") for x in pts]]), OV_CPU="1")
+if a.state != "merge": run(("old_reward", "old", "sib.py", [tree, "reward", str(R / "o_rw.json"), "v=1"]), HIP_LAUNCH_BLOCKING="1")
 import torch
 obs["device"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
 Path(a.out).parent.mkdir(parents=True, exist_ok=True); Path(a.out).write_text(json.dumps(obs, indent=1))

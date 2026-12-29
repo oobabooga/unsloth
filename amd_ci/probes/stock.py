@@ -37,19 +37,26 @@ for path in sys.argv[2:]:
     model = t.model.train().to(dev)
     ids = torch.cat([inp["prompt_ids"], inp["completion_ids"]], 1); mask = torch.cat([inp["prompt_mask"], inp["completion_mask"]], 1); keep = inp["completion_ids"].shape[1]
     score = lambda: t._get_per_token_logps_and_entropies(model, ids, mask, keep)[0]
-    for k in ("ref_per_token_logps", "old_per_token_logps", "sampling_per_token_logps", "max_left_pad"): inp.pop(k, None)
-    with torch.no_grad():
-        if r["kind"] == "rloo": inp["old_logps"] = (score() * inp["completion_mask"]).sum(1)
-        if r["beta"] and r["kind"] == "grpo":
-            with model.disable_adapter(): inp["ref_per_token_logps"] = score()
-    if r["kind"] == "grpo" and hasattr(t, "_compute_loss"):
-        inp.setdefault("num_items_in_batch", inp["completion_mask"].sum())
-    loss = t.compute_loss(model, inp); loss.backward()
+    micro = d["cap"].get("micro") or [d["cap"]["inputs"]]
+    t.args.gradient_accumulation_steps = t.current_gradient_accumulation_steps = len(micro); t._prepare_inputs = lambda x: x
+    if not hasattr(t, "_step"): t._step = 0
+    first = (ids, mask, inp)
+    for one in micro:
+        inp = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in one.items()}
+        ids = torch.cat([inp["prompt_ids"], inp["completion_ids"]], 1); mask = torch.cat([inp["prompt_mask"], inp["completion_mask"]], 1); keep = inp["completion_ids"].shape[1]
+        for k in ("ref_per_token_logps", "old_per_token_logps", "sampling_per_token_logps", "max_left_pad"): inp.pop(k, None)
+        with torch.no_grad():
+            if r["kind"] == "rloo": inp["old_logps"] = (score() * inp["completion_mask"]).sum(1)
+            if r["beta"] and r["kind"] == "grpo":
+                with model.disable_adapter(): inp["ref_per_token_logps"] = score()
+        if r["kind"] == "grpo": inp.setdefault("num_items_in_batch", sum(x["completion_mask"].sum() for x in micro).to(dev))
+        t.training_step(model, inp, None)
+    ids, mask, inp = first; keep = inp["completion_ids"].shape[1]
     g = {n: p.grad.double().cpu() for n, p in model.named_parameters() if p.grad is not None}
     u = {n: v.double() for n, v in d["cap"]["grads"].items()}
     rn = float(sum((v**2).sum() for v in g.values())**0.5)
     rel = float(sum(((u[n]-g[n])**2).sum() for n in g)**0.5) / rn
-    print("RESULT", json.dumps(dict(path=path.split("/")[-1], dev=dev, attn=attn, stock_norm=rn, unsloth_norm=r["grad_norm"], rel=rel, keys=len(set(u)&set(g)), trl=trl.__version__, parts=cmpg(u, g))), flush=True)
+    print("RESULT", json.dumps(dict(path=path.split("/")[-1], micro=len(micro), items=[float(x["num_items_in_batch"]) for x in micro if "num_items_in_batch" in x], dev=dev, attn=attn, stock_norm=rn, unsloth_norm=r["grad_norm"], rel=rel, keys=len(set(u)&set(g)), trl=trl.__version__, parts=cmpg(u, g))), flush=True)
     if d.get("hand"):
         model.zero_grad(set_to_none=True); lg = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits
         lp = lg[:, -keep-1:-1].float().log_softmax(-1).gather(-1, inp["completion_ids"][..., None])[..., 0]; cm = inp["completion_mask"]
