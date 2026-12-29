@@ -19,7 +19,13 @@ from core.inference import gpu_arbiter as arb, gpu_residency as gr
 from core.inference.diffusion_memory import calibrated_image_activation
 
 assert Path(gr.__file__).resolve().is_relative_to(root)
-encoder = torch.nn.Linear(1024, 1024, bias=False, dtype=torch.float32).to("cuda")
+walks = []
+class Encoder(torch.nn.Linear):
+    def parameters(self, *args, **kwargs):
+        walks.append(gr._sizing_lock.locked())
+        return super().parameters(*args, **kwargs)
+
+encoder = Encoder(1024, 1024, bias=False, dtype=torch.float32).to("cuda")
 assert encoder.weight.device.type == "cuda"
 engine = SimpleNamespace(_state=SimpleNamespace(pipe=SimpleNamespace(components={"text_encoder": encoder})))
 need = gr.MediaNeed({0: 18}, weights_mib=12, headroom_mib=6, kind="image")
@@ -31,7 +37,7 @@ with patch.object(gr, "_media_engine", return_value=engine):
         torch.cuda.synchronize()
         assert encoder.weight.device.type == device
         results.append(gr._weights_on_card_mib(arb.DIFFUSION, need, 0))
-obs = dict(state=args.state, gpu=torch.cuda.get_device_name(), measured=results)
+obs = dict(state=args.state, gpu=torch.cuda.get_device_name(), measured=results, fenced=walks)
 sdxl = gr.MediaNeed({0: 10745}, weights_mib=6775, headroom_mib=3970, kind="image")
 sdxl.planner = dict(runtime_headroom_mib=8192, calibrated_activation=calibrated_image_activation("sdxl"))
 zimage = gr.MediaNeed({0: 16416}, weights_mib=10200, headroom_mib=6216, kind="image")
