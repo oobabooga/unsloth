@@ -1,0 +1,628 @@
+diff --git a/tests/saving/test_save_method_lora_routing.py b/tests/saving/test_save_method_lora_routing.py
+index 3a6b265f57..fe4af3fc44 100644
+--- a/tests/saving/test_save_method_lora_routing.py
++++ b/tests/saving/test_save_method_lora_routing.py
+@@ -405,6 +405,7 @@ def test_only_the_writing_rank_runs_the_inkling2_writer(monkeypatch, tmp_path, i
+         monkeypatch,
+         model,
+         is_inkling2_config = lambda config: True,
++        base_changed_since_load = lambda model: False,
+         save_inkling2_merged_16bit = writer,
+     )
+     generic_save(
+@@ -430,6 +431,7 @@ def test_only_the_writing_rank_runs_the_inkling2_writer(monkeypatch, tmp_path, i
+         _collect_garbage = lambda before = None: None,
+         clean_gpu_cache = None,
+         is_inkling2_config = lambda config: True,
++        base_changed_since_load = lambda model: False,
+         save_inkling2_merged_16bit = writer,
+     )["unsloth_save_model"]
+     written.clear()
+diff --git a/tests/saving/test_second_lora_after_merge_and_unload.py b/tests/saving/test_second_lora_after_merge_and_unload.py
+new file mode 100644
+index 0000000000..3ca22a1dc6
+--- /dev/null
++++ b/tests/saving/test_second_lora_after_merge_and_unload.py
+@@ -0,0 +1,252 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++
++import pytest
++import torch
++from real_accelerator import has_real_cuda
++
++peft = pytest.importorskip("peft")
++transformers = pytest.importorskip("transformers")
++save = pytest.importorskip("unsloth.save", exc_type = ImportError)
++zoo_saving = pytest.importorskip("unsloth_zoo.saving_utils", exc_type = ImportError)
++
++from unsloth.models.fsdp2_save import weights_read_from_the_checkpoint
++
++IDS = torch.arange(3, 27).reshape(2, 12)
++
++
++@pytest.fixture(autouse = True)
++def _no_card(monkeypatch):
++    if has_real_cuda():
++        return
++    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a, **k: "NoGPU")
++    monkeypatch.setattr(zoo_saving, "_active_merge_device", lambda: "cpu")
++
++
++def _logits(model):
++    with torch.no_grad():
++        device = next(model.parameters()).device
++        return model.eval()(input_ids = IDS.to(device)).logits.float().cpu()
++
++
++def _load(folder, bits = 16):
++    dtype = (
++        torch.float16
++        if has_real_cuda() and not torch.cuda.is_bf16_supported(including_emulation = False)
++        else torch.bfloat16
++    )
++    config = transformers.LlamaConfig(
++        hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2, num_attention_heads = 4,
++        num_key_value_heads = 2, vocab_size = 96, max_position_embeddings = 64, tie_word_embeddings = False,
++        attention_bias = True,
++    )  # fmt: skip
++    torch.manual_seed(0)
++    transformers.LlamaForCausalLM(config).to(dtype).save_pretrained(folder)
++    kwargs = {}
++    if bits != 16:
++        pytest.importorskip("bitsandbytes")
++        kwargs["quantization_config"] = transformers.BitsAndBytesConfig(
++            load_in_4bit = bits == 4,
++            load_in_8bit = bits == 8,
++            bnb_4bit_quant_type = "nf4",
++            bnb_4bit_compute_dtype = dtype,
++        )
++    return transformers.AutoModelForCausalLM.from_pretrained(folder, dtype = dtype, **kwargs)
++
++
++def _lora(
++    model,
++    seed,
++    targets = ("q_proj", "v_proj", "up_proj"),
++    **kwargs,
++):
++    config = peft.LoraConfig(
++        r = 4, lora_alpha = 4, target_modules = list(targets), task_type = "CAUSAL_LM", **kwargs
++    )
++    model = peft.get_peft_model(model, config)
++    torch.manual_seed(seed)
++    with torch.no_grad():
++        for name, param in model.named_parameters():
++            if param.requires_grad:
++                param.add_(torch.randn_like(param) * (0.2 if "lora_" in name else 0.05))
++    return model
++
++
++def _saved(model, folder):
++    save.unsloth_generic_save(model, None, folder, save_method = "merged_16bit")
++    return _logits(transformers.AutoModelForCausalLM.from_pretrained(folder, dtype = torch.float32))
++
++
++def _error(got, want):
++    return ((got - want).norm() / want.norm()).item()
++
++
++@pytest.mark.parametrize("bits", [16, 8, 4])
++@pytest.mark.parametrize(
++    "second",
++    [
++        {},
++        {"use_dora": True},
++        {"modules_to_save": ["lm_head"]},
++        {"trainable_token_indices": [5, 6]},
++    ],
++    ids = lambda kwargs: next(iter(kwargs), "lora"),
++)
++def test_the_first_lora_is_in_the_merged_model(bits, second, tmp_path):
++    if bits == 8 and "use_dora" in second and not has_real_cuda():
++        pytest.skip(reason = "PEFT needs CUDA for 8-bit DoRA")
++    model = _lora(_load(tmp_path / "base", bits), 1).merge_and_unload()
++    first = _logits(model)
++    model = _lora(model, 2, **second)
++    want = _logits(model)
++    assert _error(first, want) > 0.05
++    modules = [type(m) for m in model.modules()]
++    assert _error(_saved(model, str(tmp_path / "out")), want) < 0.03
++    assert not weights_read_from_the_checkpoint(model)
++    assert [type(m) for m in model.modules()] == modules and torch.equal(_logits(model), want)
++
++
++@pytest.mark.parametrize("bits", [16, 4])
++@pytest.mark.parametrize("second", [{}, {"use_dora": True}], ids = ["lora", "dora"])
++def test_a_merged_second_lora_is_added_once_and_the_live_model_stays(
++    bits, second, tmp_path, monkeypatch
++):
++    import weakref
++
++    model = _lora(_lora(_load(tmp_path / "base", bits), 1).merge_and_unload(), 2, **second)
++    model.merge_adapter()
++    want = _logits(model)
++    copies, live = [], []
++    layer = type(model.get_base_model().model.layers[0].self_attn.q_proj)
++    unmerge = layer.unmerge
++
++    def track(self):
++        unmerge(self)
++        copies.append(weakref.ref(self.get_base_layer()))
++        live.append(sum(ref() is not None for ref in copies))
++
++    with monkeypatch.context() as m:
++        m.setattr(layer, "unmerge", track)
++        got = _saved(model, str(tmp_path / "out"))
++    assert len(live) >= 6 and max(live) == 1, live
++    # The 4-bit merge rounds the live weights, the file does not.
++    assert _error(got, want) < (0.03 if bits == 16 else 0.25)
++    assert torch.equal(_logits(model), want)
++    model.unmerge_adapter()
++
++
++@pytest.mark.parametrize(
++    "first, changed",
++    [
++        ({"modules_to_save": ["down_proj"]}, True),
++        ({"bias": "all"}, True),
++        ({"init_lora_weights": "pissa"}, True),
++        ({"merged": True}, True),
++        ({"init_lora_weights": "gaussian"}, False),
++        ({}, False),
++    ],
++    ids = ["modules_to_save", "bias", "pissa", "merged", "gaussian", "lora"],
++)
++def test_unload_counts_only_when_it_changed_the_base(first, changed, tmp_path):
++    first = dict(first)
++    merged = first.pop("merged", False)
++    model = _lora(_load(tmp_path / "base"), 1, **first)
++    if merged:
++        model.merge_adapter()
++    model = _lora(model.unload(), 2)
++    assert _error(_saved(model, str(tmp_path / "out")), _logits(model)) < 0.03
++    assert save.base_changed_since_load(model) == changed
++
++
++def test_failed_save_restores_wrappers_and_cleans_up(tmp_path, monkeypatch):
++    base = _lora(_load(tmp_path / "base"), 1).merge_and_unload()
++    model = _lora(base, 2, modules_to_save = ["lm_head"])
++    modules = list(model.modules())
++    want = _logits(model)
++    model_head = base.lm_head
++
++    def fail(*args, **kwargs):
++        assert base.lm_head is model_head.original_module
++        raise OSError("disk full")
++
++    monkeypatch.setattr(base, "save_pretrained", fail)
++    with pytest.raises(OSError, match = "disk full"):
++        _saved(model, str(tmp_path / "out"))
++    assert list(model.modules()) == modules and torch.equal(_logits(model), want)
++    assert not list(tmp_path.glob(".unsloth_gguf_dense_base_*"))
++
++
++def test_a_lora_after_full_finetuning_keeps_the_finetuning(tmp_path):
++    model = _load(tmp_path / "base")
++    model._unsloth_full_finetuning = True
++    with torch.no_grad():
++        model.model.layers[0].mlp.down_proj.weight.mul_(5)
++    model = _lora(model, 1)
++    assert _error(_saved(model, str(tmp_path / "out")), _logits(model)) < 0.03
++
++
++def test_changed_base_flushes_before_decoding_all_weights(tmp_path, monkeypatch):
++    bnb = pytest.importorskip("bitsandbytes.functional")
++    from unsloth.models import gguf_packed
++
++    model = _lora(_lora(_load(tmp_path / "base", 4), 1).merge_and_unload(), 2)
++    decode, folder, flushed = bnb.dequantize_4bit, tmp_path / "dense", []
++
++    def record_decode(*args, **kwargs):
++        flushed.append(any(folder.glob("*.safetensors")))
++        return decode(*args, **kwargs)
++
++    monkeypatch.setattr(gguf_packed, "_dense_shard_bytes", lambda: 16384)
++    monkeypatch.setattr(bnb, "dequantize_4bit", record_decode)
++    save.write_changed_base(model, str(folder), dtype = torch.float32)
++    assert not flushed[0] and flushed[-1]
++    assert transformers.AutoConfig.from_pretrained(folder).dtype == torch.float32
++
++
++@pytest.mark.parametrize(
++    "method, expected",
++    [("bf16", ["bf16"]), ("mxfp4", ["bf16"]), (["MXFP4", "q8_0"], ["bf16", "q8_0"])],
++)
++def test_gpt_oss_gguf_is_made_from_the_changed_base(tmp_path, monkeypatch, method, expected):
++    config = transformers.GptOssConfig(
++        hidden_size = 64, intermediate_size = 96, num_hidden_layers = 2, num_attention_heads = 4,
++        num_key_value_heads = 2, head_dim = 16, vocab_size = 96, num_local_experts = 3, num_experts_per_tok = 2,
++        layer_types = ["full_attention"] * 2, pad_token_id = 0,
++    )  # fmt: skip
++    torch.manual_seed(0)
++    transformers.GptOssForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path / "base")
++    model = transformers.AutoModelForCausalLM.from_pretrained(
++        tmp_path / "base", dtype = torch.bfloat16
++    )
++    targets = ["q_proj", "v_proj"]
++    model = _lora(_lora(model, 1, targets).merge_and_unload(), 2, targets)
++    with monkeypatch.context() as m:
++        packed = (None, None, True, "mxfp4")
++        m.setattr(zoo_saving, "determine_base_model_source", lambda *args: packed)
++        assert save._gpt_oss_mxfp4_method(model, "mxfp4") == "merged_16bit"
++
++    tokenizers = pytest.importorskip("tokenizers")
++    words = tokenizers.models.WordLevel({f"t{i}": i for i in range(96)}, unk_token = "t0")
++    tokenizer = transformers.PreTrainedTokenizerFast(
++        tokenizer_object = tokenizers.Tokenizer(words), unk_token = "t0", eos_token = "t1"
++    )
++    folder, errors = str(tmp_path / "gguf"), []
++
++    def convert(*args, **kwargs):
++        merged = transformers.AutoModelForCausalLM.from_pretrained(folder, dtype = torch.float32)
++        errors.append(_error(_logits(merged), _logits(model)))
++        assert not kwargs["is_gpt_oss"] and kwargs["quantization_method"] == expected
++        raise KeyboardInterrupt
++
++    monkeypatch.setattr(save, "save_to_gguf", convert)
++    with pytest.raises(KeyboardInterrupt):
++        save.unsloth_save_pretrained_gguf(model, folder, tokenizer, quantization_method = method)
++    assert errors[0] < 0.03
++
++
++def test_inkling2_is_refused_since_its_writer_reads_the_original(monkeypatch):
++    monkeypatch.setattr(save, "is_inkling2_config", lambda config: True)
++    model = torch.nn.Module()
++    assert save._inkling2_writer_saves(model)
++    model._unsloth_peft_merged = True
++    with pytest.raises(RuntimeError, match = "merge_and_unload"):
++        save._inkling2_writer_saves(model)
+diff --git a/unsloth/models/fsdp2_save.py b/unsloth/models/fsdp2_save.py
+index bd8b0daebd..3d5b3bb086 100644
+--- a/unsloth/models/fsdp2_save.py
++++ b/unsloth/models/fsdp2_save.py
+@@ -815,6 +815,7 @@ def weights_read_from_the_checkpoint(model):
+         from peft.tuners.lora import LoraLayer
+         from peft.utils import ModulesToSaveWrapper
+ 
++        from ..save import base_changed_since_load
+         from .gguf_packed import is_gguf_dense_load, is_gguf_packed_model
+         from .inkling2 import is_inkling2_config
+         from ._qat_lora_merged_experts import MERGED_WEIGHT_HOOK
+@@ -828,6 +829,7 @@ def weights_read_from_the_checkpoint(model):
+         or is_gguf_dense_load(model)
+         or is_inkling2_config(getattr(model, "config", None))
+         or getattr(model, "_unsloth_reap_report", None)
++        or base_changed_since_load(model)
+         or any({MERGED_WEIGHT_HOOK, _MERGE_BASE_HOOK} & vars(m).keys() for m in model.modules())
+     ):
+         return frozenset()
+diff --git a/unsloth/models/gguf_packed.py b/unsloth/models/gguf_packed.py
+index 77d99fcfe4..9110b615c9 100644
+--- a/unsloth/models/gguf_packed.py
++++ b/unsloth/models/gguf_packed.py
+@@ -8135,6 +8135,7 @@ def _write_gguf_dense_base(
+     directory,
+     dtype = None,
+     max_shard_bytes = 4 << 30,
++    state_items = None,
+ ):
+     import json
+ 
+@@ -8203,7 +8204,9 @@ def _write_gguf_dense_base(
+         and os.environ.get("UNSLOTH_GGUF_STREAM_TABLES", "1") != "0"
+     ):
+         stream_to = (directory, deferred)
+-    for name, value in _base_state_items(model, dtype, stream_to):
++    if state_items is None:
++        state_items = _base_state_items(model, dtype, stream_to)
++    for name, value in state_items:
+         if tied and name == "lm_head.weight":
+             continue
+         if release_dtypes and value.is_floating_point():
+@@ -8357,9 +8360,12 @@ def gguf_dense_base_for_merge(
+     save_directory,
+     dtype = None,
+ ):
+-    """Yields a merge-base resolver for a temporary dequantized copy, or None when the model is not GGUF-loaded."""
++    """Yields a merge-base resolver for a temporary 16-bit copy, or None when the base's checkpoint holds its weights."""
++    from ..save import base_changed_since_load, write_changed_base
++
+     dense = not is_gguf_packed_model(model)
+-    if dense and not is_gguf_dense_load(model):
++    changed = dense and not is_gguf_dense_load(model)
++    if changed and not base_changed_since_load(model):
+         yield None
+         return
+     import shutil
+@@ -8375,11 +8381,13 @@ def gguf_dense_base_for_merge(
+         in_use = _hold_merge_base(root)
+         os.mkdir(directory)
+         print(
+-            "Unsloth: writing the GGUF-loaded 16-bit base for the merge..."
++            "Unsloth: the base changed since it was loaded, so its current weights are written for the merge..."
++            if changed
++            else "Unsloth: writing the GGUF-loaded 16-bit base for the merge..."
+             if dense
+             else "Unsloth: dequantizing the packed GGUF base to 16-bit for the merge..."
+         )
+-        write_gguf_dense_base(model, directory, dtype = dtype)
++        (write_changed_base if changed else write_gguf_dense_base)(model, directory, dtype = dtype)
+ 
+         def resolver(
+             model_name = None,
+diff --git a/unsloth/models/quantized_base_export.py b/unsloth/models/quantized_base_export.py
+index 8b11f44de9..eb3672a32f 100644
+--- a/unsloth/models/quantized_base_export.py
++++ b/unsloth/models/quantized_base_export.py
+@@ -77,32 +77,70 @@ def has_bnb_weights(model):
+ 
+ 
+ def _dense_bnb_state_dict(model, dtype):
+-    import bitsandbytes.functional as bnb_F
+-
+     print(
+         "Unsloth: this model's weights are in bitsandbytes 4-bit or 8-bit, so they are written as the 16-bit values "
+         "they decode to. To merge a LoRA into the original 16-bit weights instead, call save_pretrained_merged or "
+         "save_pretrained_gguf on the LoRA model, without merge_and_unload()."
+     )
+-    out = model.state_dict()
+-    weights = {name: (param, scale) for name, param, scale in _bnb_weights(model) if name in out}
+-    for key in list(out):
+-        # weight.absmax, weight.quant_state.bitsandbytes__nf4
+-        if key.rpartition(".")[0] in weights or key.rsplit(".", 2)[0] in weights:
+-            del out[key]
+-    for name, (param, scale) in weights.items():
+-        base, _, _ = name.rpartition(".")
++    return dict(_dense_base_items(model, dtype, _bnb_weights(model)))
++
++
++def _dense_base_items(
++    model,
++    dtype,
++    packed,
++    *,
++    merged = None,
++):
++    from ..save import _planned_save_dtypes, _unmerged_copy
++
++    state = model.state_dict()
++    planned = _planned_save_dtypes(model, state, dtype) if merged is not None else {}
++    weights = {name: (param, scale) for name, param, scale in packed if name in state}
++    if weights:
++        import bitsandbytes.functional as bnb_F
++    for name in weights:
++        base = name.rpartition(".")[0]
++        state.pop(f"{base}.SCB", None)
++        state.pop(f"{base}.weight_format", None)
++    previous, layer = None, None
++    for name, value in state.items():
++        prefix, _, leaf = name.rpartition(".")
++        if prefix in weights or prefix.rpartition(".")[0] in weights:
++            continue
++        if merged and prefix != previous:
++            previous, layer = prefix, None
++            if prefix in merged:
++                layer = _unmerged_copy(merged[prefix])
++        if layer is not None:
++            value = getattr(layer, leaf)
++        if name not in weights:
++            yield name, value.to(planned[name]) if name in planned else value
++            continue
++        param, scale = weights[name]
++        if layer is not None:
++            param, scale = value, getattr(value, "SCB", None)
+         if scale is None:
+             dense = bnb_F.dequantize_4bit(param.data, param.quant_state)
+             # A fused expert stack keeps its 3D shape beside the quant state.
+             dense = dense.reshape(getattr(param, "_original_shape", None) or dense.shape)
+         else:
+             dense = param.data.float() * (scale.to(param.device).view(-1, 1) / 127.0)
+-        out.pop(f"{base}.SCB", None)
+-        out.pop(f"{base}.weight_format", None)
+-        out[name] = dense.to(device = "cpu", dtype = dtype)
+-        del dense  # before the next weight is decoded
+-    return out
++        yield name, dense.to(device = "cpu", dtype = dtype)
++        del dense, param
++
++
++def write_streamed_merge_base(model, directory, dtype, merged):
++    packed = list(_bnb_weights(model))
++    if not packed and not merged:
++        return False
++    from .gguf_packed import _dense_shard_bytes, _write_gguf_dense_base
++
++    dtype = dtype or _export_dtype(model)
++    items = _dense_base_items(model, dtype, packed, merged = merged)
++    with saved_as_dense(model):
++        _write_gguf_dense_base(model, directory, dtype, _dense_shard_bytes(), state_items = items)
++    return True
+ 
+ 
+ def _is_torchao(value):
+diff --git a/unsloth/models/reap.py b/unsloth/models/reap.py
+index 53d869bc8a..744e6a27ab 100644
+--- a/unsloth/models/reap.py
++++ b/unsloth/models/reap.py
+@@ -1036,6 +1036,7 @@ def reap_prune(
+         if getattr(model, "_unsloth_modelscope_snapshot", None):
+             model._unsloth_modelscope_snapshot = save_directory
+         model._unsloth_peft_unloaded = False
++        model._unsloth_peft_merged = False
+     model._unsloth_reap_saved = save_directory
+     if report_path is not None:
+         error = None
+diff --git a/unsloth/save.py b/unsloth/save.py
+index 4b8256a2dd..bd4526be7f 100644
+--- a/unsloth/save.py
++++ b/unsloth/save.py
+@@ -48,6 +48,7 @@ import tempfile
+ import gc
+ import time
+ import contextvars
++import copy
+ import functools
+ from transformers.models.llama.modeling_llama import logger
+ 
+@@ -129,7 +130,19 @@ except:
+         from huggingface_hub.utils._token import get_token
+ from pathlib import Path
+ from peft import PeftModelForCausalLM, PeftModel
+-from peft.tuners.tuners_utils import BaseTuner
++from peft.tuners.tuners_utils import BaseTuner, BaseTunerLayer
++from peft.utils.other import AuxiliaryTrainingWrapper
++
++
++def _unload_changes_base(tuner):
++    for config in tuner.peft_config.values():
++        if getattr(config, "modules_to_save", None) or getattr(config, "bias", "none") != "none":
++            return True
++        init = getattr(config, "init_lora_weights", None)
++        # Residual initializers such as PiSSA subtract from the base even without a merge.
++        if isinstance(init, str) and init.lower() not in ("gaussian", "eva", "orthogonal"):
++            return True
++    return any(isinstance(m, BaseTunerLayer) and m.merged for m in tuner.modules())
+ 
+ 
+ def _mark_peft_unloads():
+@@ -143,10 +156,14 @@ def _mark_peft_unloads():
+             self,
+             *args,
+             _original = original,
++            _merges = name == "merge_and_unload",
+             **kwargs,
+         ):
++            merged = _merges or _unload_changes_base(self)
+             model = _original(self, *args, **kwargs)
+             model._unsloth_peft_unloaded = True
++            if merged:
++                model._unsloth_peft_merged = True
+             return model
+ 
+         marking._unsloth_marks_unload = True
+@@ -937,6 +954,66 @@ def _gguf_dense_load_saveable(model):
+             model._weight_conversions = []
+ 
+ 
++def base_changed_since_load(model):
++    """True when the base's weights differ from its checkpoint: a LoRA was merged in, or it was full-finetuned."""
++    base = model.get_base_model() if isinstance(model, PeftModel) else model
++    return getattr(base, "_unsloth_peft_merged", False) or getattr(
++        base, "_unsloth_full_finetuning", False
++    )
++
++
++def _unmerged_copy(layer):
++    # Unmerging in place would round the live weights a second time.
++    layer = copy.deepcopy(layer)
++    while isinstance(layer, BaseTunerLayer):
++        if layer.merged:
++            layer.unmerge()
++        layer = layer.base_layer
++    return layer
++
++
++@contextmanager
++def _without_adapters(model):
++    from .models.quantized_base_export import _method, _quantization_config
++
++    base, swapped, merged = model.get_base_model(), [], {}
++    quant = _quantization_config(base)
++    stream = quant is None or _method(quant) == "bitsandbytes"
++    try:
++        for prefix, parent in base.named_modules():
++            for name, child in parent._modules.items():
++                plain = child
++                while isinstance(plain, (AuxiliaryTrainingWrapper, BaseTunerLayer)):
++                    if isinstance(plain, AuxiliaryTrainingWrapper):
++                        plain = plain.original_module
++                        continue
++                    if plain.merged:
++                        if not stream:
++                            plain = _unmerged_copy(plain).cpu()
++                            break
++                        merged.setdefault(f"{prefix}.{name}" if prefix else name, plain)
++                    plain = plain.base_layer
++                if plain is not child:
++                    parent._modules[name] = plain
++                    swapped.append((parent, name, child))
++        yield base, merged
++    finally:
++        for parent, name, child in swapped:
++            parent._modules[name] = child
++
++
++def write_changed_base(
++    model,
++    directory,
++    dtype = None,
++):
++    from .models.quantized_base_export import write_streamed_merge_base
++    with torch.inference_mode(False), torch.no_grad(), _without_adapters(model) as (base, merged):
++        if write_streamed_merge_base(base, directory, dtype, merged):
++            return
++        unsloth_generic_save(base, None, directory, save_method = "merged_16bit", dtype = dtype)
++
++
+ def _merge_needs_cache_purge(model, *directories):
+     """The directories may sit on different disks; unmeasurable space means purge."""
+     try:
+@@ -1589,6 +1666,8 @@ def _gpt_oss_mxfp4_method(
+         return None
+     if _has_expert_lora(model):
+         why = "it keeps the experts of the base model, and this LoRA changes them"
++    elif base_changed_since_load(model):
++        why = "it reads the original base model, and this one changed since it was loaded"
+     else:
+         name = getattr(model.config, "_name_or_path", None)
+         try:
+@@ -6008,13 +6087,21 @@ def unsloth_save_pretrained_gguf(
+     is_processor = is_vlm and isinstance(tokenizer, ProcessorMixin)
+ 
+     is_gpt_oss = _is_gpt_oss(self)
+-    if is_gpt_oss and _has_expert_lora(self):
+-        # MXFP4 route keeps downloaded packed experts, silently dropping expert LoRA.
++    if is_gpt_oss and (
++        _has_expert_lora(self) or (isinstance(self, PeftModel) and base_changed_since_load(self))
++    ):
+         logger.warning_once(
+-            "Unsloth: GPT-OSS with LoRA on the MoE experts is exported from a 16-bit merge, "
+-            "since the MXFP4 GGUF route would drop the expert adapter."
++            "Unsloth: exporting GPT-OSS from a 16-bit merge because MXFP4 would discard "
++            "changes to the base weights or the expert adapter."
+         )
+         is_gpt_oss = False
++        if isinstance(quantization_method, (str, list, tuple)):
++            quantization_method = list(
++                dict.fromkeys(
++                    "bf16" if q == "mxfp4" else q
++                    for q in _normalize_quantization_methods(quantization_method)
++                )
++            )
+ 
+     # With merge_is_disposable=False the caller keeps the 16-bit merge, which streaming never writes.
+     if not is_gpt_oss and not is_vlm and merge_is_disposable:
+@@ -7007,7 +7094,14 @@ def _inkling2_writer_saves(model):
+         return False
+     from unsloth.models.gguf_packed import is_gguf_packed_model
+ 
+-    return not is_gguf_packed_model(model)
++    if is_gguf_packed_model(model):
++        return False
++    if base_changed_since_load(model):
++        raise RuntimeError(
++            "Unsloth: this Inkling 2 export reads the original checkpoint, but the base changed since it was loaded. "
++            "Nothing was written. Call `model.merge_and_unload()`, then `save_pretrained_merged` on what it returns."
++        )
++    return True
+ 
+ 
+ def _defer_to_main_process(is_main_process, model = None):
+@@ -9648,7 +9742,6 @@ def unsloth_generic_save(
+             )
+         from unsloth.models.gguf_packed import gguf_dense_base_for_merge
+ 
+-        # A packed GGUF base has no 16-bit checkpoint to read: merge onto its dequantized copy.
+         _merge_stack = ExitStack()
+         if not in_place:
+             from unsloth._no_network import cache_with_the_base_of

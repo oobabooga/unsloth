@@ -36,12 +36,23 @@ with tempfile.TemporaryDirectory() as d:
     model = adapt(model).merge_and_unload()
     first = logits(model)
     model = adapt(model)
+    model.merge_adapter()
     expected = logits(model)
+    import weakref
+    refs, alive = [], []
+    cls = type(model.get_base_model().model.layers[0].self_attn.q_proj)
+    orig = cls.unmerge
+    def tracked(self):
+        orig(self)
+        assert self.get_base_layer().weight.is_cuda
+        refs.append(weakref.ref(self.get_base_layer()))
+        alive.append(sum(ref() is not None for ref in refs))
+    cls.unmerge = tracked
     out = str(Path(d)/"merged")
     save.unsloth_generic_save_pretrained_merged(model,out,save_method="merged_16bit")
     got = logits(hf.AutoModelForCausalLM.from_pretrained(out,dtype=torch.float32).cuda())
     obs = dict(gpu=torch.cuda.get_device_name(),hip=torch.version.hip,on_device=expected.is_cuda and got.is_cuda,
-        first=float((original-first).norm()/first.norm()),second=float((first-expected).norm()/expected.norm()),
+        live_copies=alive,first=float((original-first).norm()/first.norm()),second=float((first-expected).norm()/expected.norm()),
         error=float((got-expected).norm()/expected.norm()),unchanged=torch.equal(expected,logits(model)))
 a.out.parent.mkdir(exist_ok=True,parents=True)
 a.out.write_text(json.dumps(obs),encoding="utf-8")
