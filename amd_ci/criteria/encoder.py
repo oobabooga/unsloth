@@ -11,7 +11,7 @@ def base_shows_defect(o):
     return o.get("measured") == [12, 12, 12]
 
 def head_is_fixed(o):
-    return o.get("measured") == [12, 8, 12] and o.get("placements") == [False, True, True]
+    return o.get("measured") == [12, 8, 12] and o.get("placements") == [False, True, True] and o.get("flags") == [True,True]
 
 def table(obs):
-    return "\n".join(f"{name}: {o.get('gpu')}, {o.get('measured')}, {o.get('placements')}" for name, o in obs.items() if not name.startswith("_"))
+    return "\n".join(f"{name}: {o.get('gpu')}, {o.get('measured')}, {o.get('placements')}, attention: {o.get('flags')}" for name, o in obs.items() if not name.startswith("_"))

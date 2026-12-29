@@ -40,5 +40,14 @@ zimage.text_encoder_mib = 5000
 zimage.planner = dict(runtime_headroom_mib=6963, calibrated_activation=calibrated_image_activation("z-image"))
 obs["placements"] = [gr._keeps_transformer_resident(need, 0, free, 24564)
                      for need, free in [(sdxl, 14500), (sdxl, 24000), (zimage, 17800)]]
+if hasattr(gr, "_measured_image_activation"):
+    from core.inference import diffusion_attention as a
+    target = SimpleNamespace(device="cuda", ordinal=1, backend="rocm", vendor="amd", dtype=torch.float16)
+    torch.backends.cuda.enable_flash_sdp(True)
+    torch.backends.cuda.enable_mem_efficient_sdp(True)
+    with patch("core.inference.diffusion_device.resolve_diffusion_device_target", return_value=target), patch("core.inference.diffusion_rocm_discrete._card_discrete",return_value=True), patch.object(a,"_rocm_sdpa_children_stored",return_value=("math",)) as probe:
+        assert gr._measured_image_activation(SimpleNamespace(name="z-image"),1) is None
+        probe.assert_called_once_with("cuda:1",torch.float16)
+        obs["flags"] = [torch.backends.cuda.flash_sdp_enabled(),torch.backends.cuda.mem_efficient_sdp_enabled()]
 args.out.parent.mkdir(exist_ok=True, parents=True)
 args.out.write_text(json.dumps(obs), encoding="utf-8")
