@@ -7,7 +7,11 @@ from unsloth.models import loader_utils as L
 
 assert torch.version.hip and torch.cuda.is_available(), "no ROCm GPU"
 print("tree", unsloth.__file__, torch.__version__, torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0))
-hw.is_sm_at_least_89 = hw.is_MI300 = lambda: True
+import torchao.quantization.quant_api as qa
+import torchao.utils as tu
+print("torchao accepts this card for FP8 rows:", tu.is_sm_at_least_89() or tu.is_MI300())
+for m in (hw, qa):
+    m.is_sm_at_least_89 = m.is_MI300 = lambda: True
 layer = torch.nn.Linear(512, 256, bias = False, dtype = torch.bfloat16)
 quantize_(layer, L._get_torchao_fp8_config("row"))
 layer = layer.cuda()
