@@ -3,6 +3,7 @@
 
 import asyncio
 import hashlib
+import itertools
 import json
 import threading
 from uuid import uuid4
@@ -582,6 +583,142 @@ def test_pinned_models_are_per_account(client):
 )
 def test_pinned_models_rejects_bad_payloads(client, body):
     assert client.put("/settings/pinned-models", json = body).status_code == 422
+
+
+def _edit_pins(
+    client,
+    order,
+    *edits,
+    name = "pinned",
+):
+    """edits are (kind, pin) or (kind, pin, id)."""
+    body = {
+        "list": name,
+        "order": order,
+        "edits": [
+            {"kind": kind, "pin": pin, "id": rest[0] if rest else uuid4().hex}
+            for kind, pin, *rest in edits
+        ],
+    }
+    response = client.patch("/settings/pinned-models", json = body)
+    assert response.status_code == 200, response.text
+    return response.json()[name]
+
+
+@pytest.mark.parametrize(
+    ("order", "edits", "expected"),
+    [
+        # An out-of-date browser adds, removes and moves without touching "remote".
+        (["new", "a", "b"], [("add", "new")], ["new", "remote", "a", "b"]),
+        (["a", "b", "new"], [("add", "new")], ["remote", "a", "b", "new"]),
+        (["b"], [("remove", "a")], ["remote", "b"]),
+        (["b", "a"], [("move", "b")], ["b", "remote", "a"]),
+        # Pins another browser already added or removed.
+        (["b", "a"], [("add", "b")], ["remote", "a", "b"]),
+        (["a", "b"], [("remove", "gone")], ["remote", "a", "b"]),
+        (["gone", "a", "b"], [("move", "gone")], ["remote", "a", "b"]),
+        (["a", "b"], [("add", "x"), ("remove", "x")], ["remote", "a", "b"]),
+    ],
+)
+def test_pinned_models_edit_keeps_other_browsers_pins(client, order, edits, expected):
+    client.put("/settings/pinned-models", json = {"pinned": ["remote", "a", "b"]})
+    assert _edit_pins(client, order, *edits) == expected
+
+
+def test_a_move_from_an_out_of_date_browser_keeps_another_browsers_reorder(client):
+    # Another browser moved c to the front; this one still has a, b, c, d and moves d there.
+    client.put("/settings/pinned-models", json = {"pinned": ["c", "a", "b", "d"]})
+    assert _edit_pins(client, ["d", "a", "b", "c"], ("move", "d")) == ["d", "c", "a", "b"]
+
+
+def test_a_resent_pin_edit_does_not_undo_a_newer_one(client):
+    client.put("/settings/pinned-models", json = {"pinned": ["a", "b"]})
+    # The reply to this one is lost.
+    _edit_pins(client, ["b"], ("remove", "a", "first"))
+    assert _edit_pins(client, ["a", "b"], ("add", "a")) == ["a", "b"]
+    assert _edit_pins(client, ["c", "b"], ("remove", "a", "first"), ("add", "c")) == ["c", "a", "b"]
+
+
+def test_queued_pin_edits_end_in_the_browsers_order():
+    pins = list("abcd")
+    moves = [(a, b) for a in range(4) for b in range(4) if a != b]
+    for queue in itertools.product(moves, repeat = 3):
+        order = [*pins]
+        edits = []
+        for source, target in queue:
+            pin = order.pop(source)
+            order.insert(target, pin)
+            edits.append(settings.PinnedModelEdit(id = "x", kind = "move", pin = pin))
+        assert settings._apply_pin_edits(pins, order, edits) == order, queue
+
+
+def test_applied_pin_edits_are_bounded(client):
+    size = settings.MAX_APPLIED_PIN_EDITS // 2
+    for batch in range(3):
+        _edit_pins(client, [], *(("remove", "x", f"{batch}-{n}") for n in range(size)))
+    applied = run_as(ALICE, studio_db.get_app_setting, settings.APPLIED_PIN_EDITS_SETTING_KEY)
+    assert len(applied) == settings.MAX_APPLIED_PIN_EDITS and applied[-1] == f"2-{size - 1}"
+
+
+def test_pinned_models_edit_seeds_lists_and_accounts_separately(client):
+    edits = [("add", "x"), ("add", "y")]
+    assert _edit_pins(client, ["x", "y"], *edits, name = "embedding") == ["x", "y"]
+    stored = client.get("/settings/pinned-models").json()
+    assert stored == {"pinned": None, "connected": None, "embedding": ["x", "y"]}
+    bob = client.get("/settings/pinned-models", headers = {"x-test-account": "bob"}).json()
+    assert bob["embedding"] is None
+
+
+def test_an_edit_to_a_list_the_server_lost_restores_the_browsers_list(client):
+    assert _edit_pins(client, ["new", "b"], ("remove", "a"), ("add", "new")) == ["new", "b"]
+    # An emptied list is not a lost one.
+    assert _edit_pins(client, [], ("remove", "b"), ("remove", "new")) == []
+    assert _edit_pins(client, ["c", "b"], ("add", "c")) == ["c"]
+
+
+def test_a_full_list_takes_no_more_pins_but_other_edits_still_apply(client):
+    full = [f"org/{n}" for n in range(settings.MAX_PINNED_MODELS)]
+    client.put("/settings/pinned-models", json = {"pinned": full})
+    assert _edit_pins(client, ["new"], ("add", "new")) == full
+    assert _edit_pins(client, ["new"], ("remove", "org/0"), ("add", "new")) == ["new", *full[1:]]
+    order = ["newer", "new", *full[2:]]
+    assert _edit_pins(client, order, ("add", "newer"), ("remove", "org/1")) == order
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"list": "other"},
+        {"extra": 1},
+        {"order": [""]},
+        {"edits": [{"id": "1", "kind": "swap", "pin": "a"}]},
+        {"edits": [{"id": "", "kind": "add", "pin": "a"}]},
+        {"edits": [{"id": "1", "kind": "add", "pin": ""}]},
+    ],
+)
+def test_pinned_models_edit_rejects_bad_payloads(client, change):
+    body = {"list": "pinned", "order": [], "edits": [], **change}
+    assert client.patch("/settings/pinned-models", json = body).status_code == 422
+
+
+def test_concurrent_pinned_models_edits_all_survive(account_databases):
+    names = [f"org/{n}" for n in range(8)]
+    barrier = threading.Barrier(len(names))
+
+    def pin(name):
+        edit = settings.PinnedModelsPatch(
+            target = "pinned", order = [name], edits = [{"id": name, "kind": "add", "pin": name}]
+        )
+        barrier.wait()
+        run_as(ALICE, settings.edit_pinned_models, edit, "alice")
+
+    threads = [threading.Thread(target = pin, args = (name,)) for name in names]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    stored = run_as(ALICE, studio_db.get_app_setting, settings.PINNED_MODELS_SETTING_KEY)
+    assert sorted(stored) == names
 
 
 def test_managed_last_model_key_survives_username_rename(client):
