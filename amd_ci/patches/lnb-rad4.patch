@@ -1,0 +1,419 @@
+diff --git a/tests/test_mlp_inference_down_proj_out.py b/tests/test_mlp_inference_down_proj_out.py
+index 39e15a7b62..a51c42e35c 100644
+--- a/tests/test_mlp_inference_down_proj_out.py
++++ b/tests/test_mlp_inference_down_proj_out.py
+@@ -47,3 +47,5 @@ def test_down_proj_out_matches_its_output(monkeypatch, module, fn, hidden, inter
+         ref = mlp.down_proj(act(mlp.gate_proj(X)) * mlp.up_proj(X))
+     torch.testing.assert_close(y, ref)
+     assert (outs[-1] is not None) == (intermediate >= hidden)
++    # The next layer's kernels take rows without gaps as they are.
++    assert outs[-1] is None or outs[-1].is_contiguous()
+diff --git a/tests/test_nf4_rows_hip.py b/tests/test_nf4_rows_hip.py
+index c2a30972be..acc154923a 100644
+--- a/tests/test_nf4_rows_hip.py
++++ b/tests/test_nf4_rows_hip.py
+@@ -1,8 +1,10 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
++import ctypes
+ import importlib
+ import os
++import subprocess
+ import sys
+ import types
+ 
+@@ -158,3 +160,93 @@ def test_a_failed_compile_leaves_todays_path_with_one_line(monkeypatch, capsys):
+     printed = capsys.readouterr().out
+     assert printed.count("\n") == 1 and "no hiprtc library" in printed
+     assert not H.applies(_input(2, 128), _state(64, 128))
++
++
++def test_a_kept_launch_changes_only_input_and_output(monkeypatch):
++    H = _load()
++    kernels = sys.modules[H.__name__.rpartition(".")[0]]
++    cuda = importlib.import_module(f"{kernels.__name__}.nf4_lora_rows_cuda")
++    monkeypatch.setattr(cuda, "_stream", lambda: 7)
++    monkeypatch.setattr(H.H, "arch", lambda index: "gfx1151")
++    monkeypatch.setattr(H.H, "function", lambda *args: "kernel")
++    seen = []
++
++    def launch(function, *sizes, stream, pointers, extra):
++        kinds = H._ARGUMENTS
++        values = [ctypes.cast(p, ctypes.POINTER(k))[0] for p, k in zip(pointers, kinds)]
++        seen.append((function, sizes, stream, values))
++        return 0
++
++    class Library:
++        @staticmethod
++        def hipModuleLaunchKernel(*args):
++            return launch(*args[:8], stream = args[8], pointers = args[9], extra = args[10])
++
++    monkeypatch.setattr(H.H, "library", lambda kind: Library)
++    tensors = [torch.zeros(4) for _ in range(5)]
++    state = types.SimpleNamespace(shape = (1000, 2048))
++    device = torch.device("cuda", 0)
++    plan, rows, _ = H.base_plan(5, state, device, torch.bfloat16, 11, None, tensors)
++    plan(21, 31, 1000, 2048, rows, None)
++    plan(22, 32, 1000, 2048, rows, None)
++    same = [11, *(t.data_ptr() for t in tensors), None]
++    assert [s[3] for s in seen] == [
++        [21, *same, 31, 5, 1000, 2048, 1],
++        [22, *same, 32, 5, 1000, 2048, 1],
++    ]
++    assert seen[0][:3] == ("kernel", (1, 32, 1, 256, 1, 1, 0), 7) and H.STATS["calls"] == 2
++
++
++@pytest.mark.gpu
++@pytest.mark.skipif(not _radeon(), reason = "needs a Radeon of the RDNA 3 family or newer")
++@pytest.mark.parametrize("switch", ["1", "0"])
++def test_the_next_token_repeats_the_launch(switch):
++    code = """
++import os
++import unsloth, torch
++import bitsandbytes as bnb
++from unsloth.kernels import nf4_rows_hip as H, utils as U
++
++on = os.environ["UNSLOTH_SHIM_ROWS"] == "1"
++count = lambda: U.SHIM_ROWS_STATS["one"]
++for dtype in (torch.bfloat16, torch.float16):
++    for biased in (False, True):
++        layer = lambda: bnb.nn.Linear4bit(1152, 1024, bias = biased, compute_dtype = dtype).to(dtype).cuda()
++        lin, other = layer(), layer()
++        for M in (2, 4, 8, 9, 100, 512):
++            X = torch.randn(M, 1, 1152, dtype = dtype, device = "cuda")
++            buffer = torch.empty(M, 1, 1024, dtype = dtype, device = "cuda")
++            with torch.inference_mode():
++                state = lin.weight.quant_state
++                want = H.nf4_linear(X[:, 0], lin.weight, state, lin.bias).view(M, 1, 1024)
++                lin(X)
++                start = count()
++                got = [lin(X), U.fast_linear_forward(lin, X), U.fast_linear_forward(lin, X, out = buffer)]
++                got.append(bnb.matmul_4bit(X, lin.weight.t(), state, bias = lin.bias))
++                repeated = count() - start
++                assert repeated == (4 if on else 0), (M, repeated)
++                assert got[2].data_ptr() == buffer.data_ptr()
++                assert all(torch.equal(y, want) for y in got), M
++            with torch.no_grad():
++                short = U.shim_one_launch_again(X, lin.weight, state, lin.bias)
++                assert on == (short is not None)
++                assert U.shim_one_launch_again(X, other.weight, state, lin.bias) is None
++                wrong = U.shim_one_launch_again(X[..., ::2], lin.weight, state, lin.bias)
++                assert wrong is None
++            assert U.shim_one_launch_again(X, lin.weight, state, lin.bias) is None  # gradients on
++        with torch.inference_mode():
++            want = H.nf4_linear(X[:, 0], other.weight, other.weight.quant_state, lin.bias)
++        lin.weight = other.weight
++        with torch.no_grad():
++            assert torch.equal(lin(X).view(want.shape), want)
++            assert torch.equal(lin(X).view(want.shape), want)
++assert not H._FAILED
++"""
++    env = dict(
++        os.environ,
++        UNSLOTH_BNB_SHIM = "1",
++        UNSLOTH_SHIM_ROWS = switch,
++        PYTHONPATH = os.pathsep.join(sys.path),
++    )
++    run = subprocess.run([sys.executable, "-c", code], capture_output = True, text = True, env = env)
++    assert run.returncode == 0, run.stderr[-3000:]
+diff --git a/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py b/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py
+index f27d6725a9..92e3806145 100644
+--- a/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py
++++ b/unsloth/bnb_shim/bitsandbytes/autograd/_functions.py
+@@ -398,10 +398,13 @@ def _radeon_rows(A, B, quant_state, bias):
+         B.is_contiguous() or B.t().is_contiguous()
+     ):
+         return None
+-    result = H.nf4_linear(
+-        A.reshape(-1, K), B, quant_state, None if bias is None else bias.to(A.dtype)
+-    )
+-    return None if result is None else result.reshape(*A.shape[:-1], N)
++    X, own_bias = A.reshape(-1, K), None if bias is None else bias.to(A.dtype)
++    result = H.nf4_linear(X, B, quant_state, own_bias)
++    if result is None:
++        return None
++    if own_bias is bias and getattr(U, "_SHIM_AGAIN", False) and not torch.is_grad_enabled():
++        U._shim_remember(X, B, quant_state, bias)
++    return result.reshape(*A.shape[:-1], N)
+ 
+ 
+ def _decode_rows(A, B, quant_state, bias):
+diff --git a/unsloth/kernels/bnb_override.py b/unsloth/kernels/bnb_override.py
+index 3c9c18a2d6..a8387aeeda 100644
+--- a/unsloth/kernels/bnb_override.py
++++ b/unsloth/kernels/bnb_override.py
+@@ -344,7 +344,7 @@ def _nf4_lora_add(self, x):
+ 
+ 
+ def _nf4_forward(self, x: torch.Tensor):
+-    if _U._SHIM_ROWS and not torch.compiler.is_compiling() and x.dtype is self.compute_dtype:
++    if _U._SHIM_AGAIN and not torch.compiler.is_compiling() and x.dtype is self.compute_dtype:
+         parameters = self._parameters
+         weight = parameters.get("weight")
+         out = _U.shim_one_launch_again(
+diff --git a/unsloth/kernels/nf4_rows_hip.py b/unsloth/kernels/nf4_rows_hip.py
+index 198f96b403..cef146ae7e 100644
+--- a/unsloth/kernels/nf4_rows_hip.py
++++ b/unsloth/kernels/nf4_rows_hip.py
+@@ -4,6 +4,7 @@
+ 
+ import ctypes
+ import os
++import threading
+ 
+ import torch
+ 
+@@ -201,6 +202,47 @@ def _config(
+ 
+ _FORCED = None
+ _ARGUMENTS = [ctypes.c_void_p] * 9 + [ctypes.c_int] * 4
++_LAUNCHING = threading.Lock()  # setting X and out, then launching, is more than one step of Python
++
++
++def _address(t):
++    return None if t is None else t.data_ptr()
++
++
++class _Launch:
++    """The kernel for one weight and one number of rows: only X and out change between calls."""
++
++    __slots__ = ("slots", "pointers", "before", "launch")
++
++    def __init__(self, index, bf16, M, N, K, W, absmax, code2, absmax2, offset, levels, bias):
++        """W to bias: addresses."""
++        gfx = 12 if H.arch(index).startswith("gfx12") else 11
++        config = _config(M, N, K, gfx, bf16)
++        defines = {"BF16": bf16, **dict(zip(("WM", "WN", "SPLIT"), config))}
++        function = H.function(
++            _KERNELS, (index, bf16, config), index, "nf4_rows", H.MATRIX_OPS + _BODY, defines
++        )
++        values = (None, W, absmax, code2, absmax2, offset, levels, bias, None)
++        values += (M, N, K, int(code2 is not None))
++        self.slots = [kind(value) for kind, value in zip(_ARGUMENTS, values)]
++        self.pointers = (ctypes.c_void_p * len(values))(
++            *(ctypes.cast(ctypes.byref(slot), ctypes.c_void_p) for slot in self.slots)
++        )
++        rows = (8 if gfx == 11 else 16) * config[0]
++        blocks = -(M // -rows), -(N // -(16 * config[1])), 1
++        self.before = (function, *blocks, 32 * config[2], 1, 1, 0)
++        self.launch = H.library("amdhip64").hipModuleLaunchKernel
++        self.launch.argtypes = [ctypes.c_void_p, *([ctypes.c_uint] * 7), *([ctypes.c_void_p] * 3)]
++
++    def __call__(self, x, out, *same):
++        from .nf4_lora_rows_cuda import _stream
++
++        stream = _stream()
++        with _LAUNCHING:
++            self.slots[0].value, self.slots[8].value = x, out
++            code = self.launch(*self.before, stream, self.pointers, None)
++        H.check(code, "hipModuleLaunchKernel")
++        STATS["calls"] += 1
+ 
+ 
+ def nf4_rows(
+@@ -219,59 +261,24 @@ def nf4_rows(
+     index = X.device.index
+     if not 0 < M <= most_rows(index) or K % 64 or N < 1:
+         return None
+-    gfx = 12 if H.arch(index).startswith("gfx12") else 11
+-    config = _config(M, N, K, gfx, X.dtype is torch.bfloat16)
+     with torch.cuda.device(index):
+-        bf16 = X.dtype is torch.bfloat16
+-        defines = {"BF16": bf16, **dict(zip(("WM", "WN", "SPLIT"), config))}
+-        function = H.function(
+-            _KERNELS, (index, bf16, config), index, "nf4_rows", H.MATRIX_OPS + _BODY, defines
+-        )
++        addresses = map(_address, (W, absmax, code2, absmax2, offset, levels, bias))
++        launch = _Launch(index, X.dtype is torch.bfloat16, M, N, K, *addresses)
+         out = torch.empty((M, N), dtype = X.dtype, device = X.device)
+-        nested = code2 is not None
+-        pointer = lambda t: None if t is None else t.data_ptr()
+-        values = (
+-            pointer(X),
+-            pointer(W),
+-            pointer(absmax),
+-            pointer(code2),
+-            pointer(absmax2),
+-            pointer(offset),
+-            pointer(levels),
+-            pointer(bias),
+-            pointer(out),
+-            M,
+-            N,
+-            K,
+-            int(nested),
+-        )
+-        arguments = [kind(value) for kind, value in zip(_ARGUMENTS, values)]
+-        pointers = (ctypes.c_void_p * len(arguments))(
+-            *(ctypes.cast(ctypes.byref(a), ctypes.c_void_p) for a in arguments)
+-        )
+-        rows = (8 if gfx == 11 else 16) * config[0]
+-        launch = H.library("amdhip64").hipModuleLaunchKernel
+-        launch.argtypes = [ctypes.c_void_p, *([ctypes.c_uint] * 7), *([ctypes.c_void_p] * 3)]
+-        H.check(
+-            launch(
+-                function,
+-                -(M // -rows),
+-                -(N // -(16 * config[1])),
+-                1,
+-                32 * config[2],
+-                1,
+-                1,
+-                0,
+-                torch.cuda.current_stream().cuda_stream,
+-                pointers,
+-                None,
+-            ),
+-            "hipModuleLaunchKernel",
+-        )
+-    STATS["calls"] += 1
++        launch(X.data_ptr(), out.data_ptr())
+     return out
+ 
+ 
++def base_plan(M, quant_state, device, dtype, address, bias_address, tensors):
++    """What utils.shim_one_launch_again keeps after nf4_linear took this weight with M rows."""
++    N, K = (int(n) for n in quant_state.shape)
++    addresses = map(_address, tensors)
++    launch = _Launch(
++        device.index, dtype is torch.bfloat16, M, N, K, address, *addresses, bias_address
++    )
++    return launch, M, None
++
++
+ def applies(X, quant_state):
+     """Whether nf4_linear takes X @ this weight, from sizes and types only."""
+     if (
+@@ -327,12 +334,16 @@ def nf4_linear(
+     except torch.OutOfMemoryError:
+         raise
+     except Exception as error:
+-        _FAILED.append(error)
+-        print(
+-            f"Unsloth: the one pass 4-bit kernel for Radeon is off ({type(error).__name__}: {str(error)[:300]}); "
+-            "4-bit layers decode the whole weight instead, which is slower for small batches."
+-        )
++        _failed(error)
+         return None
+ 
+ 
++def _failed(error):
++    _FAILED.append(error)
++    print(
++        f"Unsloth: the one pass 4-bit kernel for Radeon is off ({type(error).__name__}: {str(error)[:300]}); "
++        "4-bit layers decode the whole weight instead, which is slower for small batches."
++    )
++
++
+ _FAILED = []
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 1cba98c188..4eae31d5e5 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -2264,6 +2264,12 @@ _SHIM_ROWS = (
+     and bool(getattr(bnb, "__unsloth_shim__", False))
+     and os.environ.get("UNSLOTH_SHIM_ROWS", "1") != "0"
+ )
++# Repeats a launch without asking everything again; on Radeon the stand-in's launch is nf4_rows_hip.py.
++_SHIM_AGAIN = _SHIM_ROWS or (
++    _is_rocm_torch(torch)
++    and bool(getattr(bnb, "__unsloth_shim__", False))
++    and os.environ.get("UNSLOTH_SHIM_ROWS", "1") != "0"
++)
+ # The rows GEMV unrolls at most 8 rows per program.
+ _SHIM_ROWS_MAX = max(2, min(8, int(os.environ.get("UNSLOTH_SHIM_ROWS_MAX", "8"))))
+ _SHIM_MMA = _SHIM_ROWS and os.environ.get("UNSLOTH_SHIM_MMA", "1") != "0"
+@@ -2457,10 +2463,19 @@ _PLAIN_METHODS = torch._C.DisableTorchFunctionSubclass
+ _NOTHING = {}
+ 
+ 
++def _one_launch_kernel():
++    if _is_rocm_torch(torch):
++        from . import nf4_rows_hip as kernel
++    else:
++        from . import nf4_lora_rows_cuda as kernel
++    return kernel
++
++
+ def _shim_remember(X, W, quant_state, bias):
+     """The next token has as many rows: keep what shim_one_launch_again needs, in quant_state."""
+-    from .nf4_lora_rows_cuda import _FAILED, _address, _Kept, _tensors, base_plan
++    from .nf4_lora_rows_cuda import _address, _Kept, _tensors
+ 
++    kernel = _one_launch_kernel()
+     tensors = _tensors(quant_state)
+     now = (W.data_ptr(), _address(bias), X.dtype, X.device, *tensors)
+     kept = quant_state.__dict__.get(_AGAIN)
+@@ -2471,9 +2486,9 @@ def _shim_remember(X, W, quant_state, bias):
+         or any(a is not b for a, b in zip(kept["of"][4:9], now[4:]))
+     ):
+         N, K = (int(n) for n in quant_state.shape)
+-        kept = quant_state.__dict__[_AGAIN] = _Kept(of = (*now, N, K, _FAILED, type(W)))
++        kept = quant_state.__dict__[_AGAIN] = _Kept(of = (*now, N, K, kernel._FAILED, type(W)))
+     if X.numel() not in kept:
+-        plan = base_plan(X.shape[0], quant_state, X.device, X.dtype, *now[:2], tensors)
++        plan = kernel.base_plan(X.shape[0], quant_state, X.device, X.dtype, *now[:2], tensors)
+         if plan is not None:
+             kept[X.numel()] = plan
+ 
+@@ -2575,8 +2590,7 @@ def shim_one_launch_again(
+     try:
+         launch(start, out.data_ptr(), N, K, rows, blocks)
+     except Exception as error:
+-        from .nf4_lora_rows_cuda import _failed
+-        _failed(error)
++        _one_launch_kernel()._failed(error)
+         return None
+     SHIM_ROWS_STATS["one"] += 1
+     return out
+@@ -2871,7 +2885,7 @@ def fast_linear_forward(
+         return result
+ 
+     unpack = False
+-    if _SHIM_ROWS and lora_A is None and W_quant is not None and bsz > 1 and not _is_compiling():
++    if _SHIM_AGAIN and lora_A is None and W_quant is not None and bsz > 1 and not _is_compiling():
+         # Only where the one launch is ready: a recording must not build its kernel.
+         unpack = (
+             _UNPACK_SMALL is not None
+diff --git a/unsloth/models/gemma.py b/unsloth/models/gemma.py
+index 411b9eeb7f..81d008d139 100644
+--- a/unsloth/models/gemma.py
++++ b/unsloth/models/gemma.py
+@@ -67,7 +67,7 @@ def fast_geglu_inference(self, X):
+ 
+     # up holds the result only when intermediate_size >= hidden_size (width-pruned MLPs are narrower).
+     down = fast_linear_forward(
+-        self.down_proj, gate, out = up[:, :, :hd] if up.shape[-1] >= hd else None
++        self.down_proj, gate, out = narrow_scratch(up, hd) if up.shape[-1] >= hd else None
+     )
+     return down
+ 
+diff --git a/unsloth/models/llama.py b/unsloth/models/llama.py
+index bc4e9417b7..44c314adae 100644
+--- a/unsloth/models/llama.py
++++ b/unsloth/models/llama.py
+@@ -1224,6 +1224,14 @@ _decode_graphs.register_attention(LlamaAttention_fast_forward_inference)
+ torch_nn_functional_silu = torch.nn.functional.silu
+ 
+ 
++def narrow_scratch(scratch, width):
++    """The start of a used up [rows, 1, K] tensor as [rows, 1, width], its rows without gaps: the next
++    layers read it, and most 4-bit kernels copy an input whose rows lie apart."""
++    if scratch.shape[1] == 1 and scratch.shape[0] > 1 and scratch.is_contiguous():
++        return scratch.as_strided((scratch.shape[0], 1, width), (width, width, 1))
++    return scratch[:, :, :width]
++
++
+ def fast_swiglu_inference(
+     self,
+     X,
+@@ -1246,7 +1254,7 @@ def fast_swiglu_inference(
+ 
+     # up holds the result only when intermediate_size >= hidden_size (width-pruned MLPs are narrower).
+     down = fast_linear_forward(
+-        self.down_proj, gate, out = up[:, :, :hd] if up.shape[-1] >= hd else None
++        self.down_proj, gate, out = narrow_scratch(up, hd) if up.shape[-1] >= hd else None
+     )
+ 
+     if down_multiplier is not None:
