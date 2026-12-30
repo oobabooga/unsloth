@@ -324,12 +324,15 @@ def port_busy(port):
         s.close()
 
 
+STRATA_SW = {}   # its own switch, set only when its default setup does not load
+
+
 def strata_setup(W, O, m, cli, extra=None, tag=""):
     """One `strata launch` of the model with Strata's defaults (fetches its engine, writes its launch json), then stopped.
     Returns the launch json copy path or None."""
     if not cli or m not in STRATA_FAM:
         return None
-    e = strata_env(W)
+    e = strata_env(W); e.update(STRATA_SW)
     fam, q = STRATA_FAM[m]
     data = os.path.join(W, "strata_data")
     D = os.path.join(data, "models", fam); os.makedirs(D, exist_ok=True)
@@ -353,7 +356,7 @@ def strata_setup(W, O, m, cli, extra=None, tag=""):
     except subprocess.TimeoutExpired:
         rc = "timeout"
     ok = False
-    for _ in range(180):
+    for _ in range(96):
         try:
             with urllib.request.urlopen("http://127.0.0.1:8090/health", timeout=5) as h:
                 txt = h.read().decode("utf-8", "replace")
@@ -555,6 +558,10 @@ def main():
             if m in STRATA_FAM:
                 try:
                     sj[m] = strata_setup(W, O, m, scli)
+                    if m == "q4q4" and not sj[m]:   # 12-29: on an RTX 4090 the default setup of 0.2.46 (GGUF read in place) made an engine that stops at start; its switch writes the trunk copy as 0.2.44 did
+                        for f in glob.glob(os.path.join(W, "shome", "**", "*.log"), recursive=True)[:20]: shutil.copy(f, os.path.join(O, "strata_fail_" + os.path.basename(f)))
+                        STRATA_SW["STRATA_QWEN4_DIRECT_GGUF"] = "0"; log("Strata did not load: once more with STRATA_QWEN4_DIRECT_GGUF=0"); shutil.rmtree(os.path.join(W, "strata_data", "packs", "qwen4-35b-a3b-ud-q4_k_xl"), ignore_errors=True)
+                        sj[m] = strata_setup(W, O, m, scli); status["notes"].append("Strata: set up with STRATA_QWEN4_DIRECT_GGUF=0, its default did not load")
                     if m == "q4q4" and sj[m] and "off" not in OURS_DRAFT.get(m, ["off"]):   # 12-30: the same drafter with its own width
                         own_ = "S_df2" if "dflash2" in OURS_DRAFT[m] else "S_best"; sjo[m] = (own_, strata_setup(W, O, m, scli, OURS_DRAFT[m][:2], "_own"))
                 except Exception as e:
