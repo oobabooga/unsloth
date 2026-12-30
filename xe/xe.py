@@ -330,15 +330,19 @@ def port_busy(port):
 
 
 def q8_kld(O, arms, b, e):
-    """KLD against the 16-bit launch, 8,192 tokens at a time: 8 bit as today, with the switches, and as today at 512 (what another rounding does)"""
+    """KLD of 8-bit K/V with and without the prompt switches against 16-bit K/V, 8,192 tokens at a time, micro-batch 2,048 on both sides (row 1293). Two references, 16 bit with and without the switches, so that neither side shares its kernels with the only reference"""
     A = {x["name"]: x for x in arms}; f = os.path.join(O, "..", "kld_text.txt"); ref = os.path.join(O, "..", "kld_ref.bin"); P = json.load(open(os.path.join(HERE, "prompts.json"), encoding="utf-8")); out = {}
-    open(f, "w", encoding="utf-8").write("\n\n".join(r["d16k"] for r in P["rounds"]))
-    q = ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
-    for n, a, x in (("ref16", "U", ["--ubatch-size", "2048", "--save-all-logits", ref]), ("q8", "Uq8", q + ["--ubatch-size", "2048"]), ("q8k", "Uq8k", q + ["--ubatch-size", "2048"]), ("q8_512", "Uq8", q + ["--ubatch-size", "512"]), ("ref16_again", "U", ["--ubatch-size", "2048"])):
-        c = [os.path.join(b, "llama-perplexity" + EXE), "-m", A[a]["files"][0], "-f", f, "-c", "8192", "-b", "8192", "--chunks", "4", "-ngl", "-1", "--fit", "off", "--flash-attn", "on"] + x + ([] if n == "ref16" else ["--kl-divergence", "--kl-divergence-base", ref])
-        r = subprocess.run(c, env=dict(e, **A[a]["env"]), capture_output=True, text=True, errors="replace", timeout=1200); t = r.stdout + r.stderr; open(os.path.join(O, "kld_%s.log" % n), "w", encoding="utf-8").write(t)
-        out[n] = dict(rc=r.returncode, mean=(re.findall(r"Mean\s+KLD:\s*([-\d.]+)", t) or [None])[-1], p99=(re.findall(r"99\.0%\s+KLD:\s*([-\d.]+)", t) or [None])[-1], same=(re.findall(r"Same top(?: p)?:\s*([\d.]+)", t) or [None])[-1]); log("KLD", n, out[n])
-    json.dump(out, open(os.path.join(O, "kld.json"), "w"), indent=1); os.remove(ref)
+    open(f, "w", encoding="utf-8").write("\n\n".join(r["d16k"] for r in P["rounds"])); more = [k for k in A["Uq8k"]["env"] if k not in A["Uq8"]["env"]]
+    on = A["U"]["env"]; off = {k: v for k, v in on.items() if k not in more}; q = ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+    for rn, renv in (("on", on), ("off", off)):
+        for n, env, x in (("save", renv, []), ("f16_on", on, []), ("f16_off", off, []), ("q8", A["Uq8"]["env"], q), ("q8k", A["Uq8k"]["env"], q)):
+            c = [os.path.join(b, "llama-perplexity" + EXE), "-m", A["U"]["files"][0], "-f", f, "-c", "8192", "-b", "8192", "--ubatch-size", "2048", "--chunks", "4", "-ngl", "-1", "--fit", "off", "--flash-attn", "on"] + x + (["--save-all-logits", ref] if n == "save" else ["--kl-divergence", "--kl-divergence-base", ref])
+            r = subprocess.run(c, env=dict(e, **env), capture_output=True, text=True, errors="replace", timeout=1200); t = r.stdout + r.stderr; open(os.path.join(O, "kld_%s_%s.log" % (rn, n)), "w", encoding="utf-8").write(t)
+            out[rn + "/" + n] = dict(rc=r.returncode, mean=(re.findall(r"Mean\s+KLD:\s*([-\d.]+)", t) or [None])[-1], p99=(re.findall(r"99\.0%\s+KLD:\s*([-\d.]+)", t) or [None])[-1], same=(re.findall(r"Same top(?: p)?:\s*([\d.]+)", t) or [None])[-1]); log("KLD against 16 bit, switches", rn, "|", n, out[rn + "/" + n]); json.dump(out, open(os.path.join(O, "kld.json"), "w"), indent=1)
+        os.path.exists(ref) and os.remove(ref)
+    for rn in ("on", "off"):
+        try: d = float(out[rn + "/q8k"]["mean"]) - float(out[rn + "/q8"]["mean"]); log("KLD 8 bit, switches on minus off, reference", rn, "%+.6f" % d, "OK" if d <= .0005 else "WORSE THAN 0.0005")
+        except (TypeError, ValueError): log("KLD reference", rn, "not usable")
 
 
 STRATA_SW = {}   # its own switch, set only when its default setup does not load
