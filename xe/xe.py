@@ -677,7 +677,7 @@ def main():
         if own: g["arms"].append(dict([x for x in probes[g["name"]] if x["name"] == own][0], name="M_own"))
         else: notes["%s/M_own" % g["name"]] = ["NOT RUN: no mainline launch of its own answered the probe"]
     json.dump(pick, open(os.path.join(O, "pick.json"), "w", encoding="utf-8"), indent=1); log("mainline pick", json.dumps(pick)[:1500])
-    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp60k"] if P2 else ["pp8k", "d0"] if a.rounds < 3 else [x for x in ("pp8k", "pp32k", "pp60k", "d0", "d16k", "chat", "many") if x not in os.environ.get("XE_NOSCEN", "").split(",")],
+    plan = {"prompts": os.path.join(HERE, "prompts.json"), "rounds": a.rounds, "groups": groups, "scens": ["pp60k"] if P2 else ["pp8k", "d0"] if a.rounds < 3 else [x for x in ("pp8k", "pp32k", "pp60k", "d0", "d16k", "chat", "many", "pp8kw") if x not in os.environ.get("XE_NOSCEN", "").split(",")],
             "mem": "none" if WIN else "amdgpu", "idle_mib": 10 ** 9}
     pp = os.path.join(O, "plan.json"); json.dump(plan, open(pp, "w", encoding="utf-8"), indent=1)
     status["drops"] = notes; status["ref"] = "U"; status["release_u"] = REL; status["release_m"] = UP; status["strata"] = STRATA_VER

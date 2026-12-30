@@ -24,7 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STORY = ["a lighthouse keeper who finds a map in a bottle", "a chess club in a small mountain town", "an engineer who restores old clocks",
          "a botanist cataloguing plants on a remote island", "two rival bakers preparing for a festival", "a cartographer lost in a desert"]
 DEPTHS = {"d0": 0, "d3k5": 3500, "d16k": 16000, "d64k": 64000}
-PP = {"pp512": 512, "pp8k": 8192, "pp32k": 32768, "pp64k": 65536, "pp60k": 60000}   # fair_r141: pp64k / d64k built in run() from four rounds' d16k text   # fair1218: pp32k is built in run() from two rounds of d16k text (prompt_tokens is what counts)
+PP = {"pp512": 512, "pp8k": 8192, "pp8kw": 8192, "pp32k": 32768, "pp64k": 65536, "pp60k": 60000}   # fair_r141: pp64k / d64k built in run() from four rounds' d16k text   # fair1218: pp32k is built in run() from two rounds of d16k text (prompt_tokens is what counts)
 QUALP = ["What is the capital of Australia? Answer in one sentence.",
          "Compute 17 * 23 and show the arithmetic in two short steps.",
          "Write a Python function is_prime(n) with a docstring.",
@@ -450,6 +450,7 @@ def run(plan_path, out, only=None, rounds=None, scen=None):
     P = json.load(open(plan.get("prompts") or os.path.join(HERE, "prompts.json")))
     for i, Ri in enumerate(P["rounds"]):   # fair1218 pp32k: the NEXT round's d16k text + this round's (~32K Qwen4 tokens), so it shares no prefix with this round's d16k prompt
         Ri.setdefault("pp60k", long_prompt(P, i))
+        Ri.setdefault("pp8kw", P["rounds"][(i + 2) % len(P["rounds"])]["pp8k"])   # 12-29, as the NVIDIA kit: last cell of a start, a text it has not seen
         n_r = len(P["rounds"])
         if "pp64k" not in Ri and all("d16k" in P["rounds"][j] for j in range(n_r)):   # fair_r141: ~65K tokens from the four rounds' d16k text
             Ri["pp64k"] = "\n\n".join(P["rounds"][(i + k) % n_r]["d16k"] for k in (2, 3, 0, 1))   # prefix R[i+2]: no same-round scenario starts with it
