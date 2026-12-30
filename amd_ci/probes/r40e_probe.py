@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""The native engine on Vulkan: step grids for Wan clips against the full model in PyTorch, and text encoder files for FLUX.2 klein pictures. Base state only; plan.json says which cells."""
+import argparse, base64, gc, hashlib, io, json, os, re, shutil, socket, subprocess, sys, time, traceback, urllib.request, zipfile
+from pathlib import Path
+H = Path(__file__).resolve().parent / "r40e"; sys.path.insert(0, str(H)); PLAN = json.loads((H / "plan.json").read_text())
+p = argparse.ArgumentParser(); p.add_argument("--state", required = True); p.add_argument("--checkout"); p.add_argument("--out", required = True); a, _ = p.parse_known_args()
+out = Path(a.out).resolve(); R = {"state": a.state, "cells": [], "sum": []}; T0 = time.time(); mins = lambda: (time.time() - T0) / 60
+def save(): out.parent.mkdir(parents = True, exist_ok = True); out.write_text(json.dumps(R, indent = 1))
+save()
+if a.state != "base": sys.exit(0)
+W = Path(os.environ.get("AMD_CI_WORK") or out.parent).resolve() / "r40e"; W.mkdir(parents = True, exist_ok = True); ART = out.parent / "r40e"; ART.mkdir(exist_ok = True)
+ENV = {k: v for k, v in os.environ.items() if not any(s in k.upper() for s in ("TOKEN", "SECRET", "PASSWORD"))}
+def note(x): R["sum"].append(str(x)); print(f"[{time.time() - T0:5.0f}s]", x, flush = True); save()
+ZIP = ("https://github.com/unslothai/stable-diffusion.cpp/releases/download/master-982-0518b34-u44c0022/sd-master-982-0518b34-u44c0022-bin-Linux-Ubuntu-22.04-x86_64-vulkan.zip", "1478297119542be9d837c91890e3cf96264aad3487edb693b4aaa3d74f89a609")
+Q3 = lambda n, q: (f"unsloth/Qwen3-{n}B-GGUF", f"Qwen3-{n}B-{q}.gguf"); U5 = ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q8_0.gguf"); QS = "QuantStack/Wan2.2-T2V-A14B-GGUF"
+FILES = {"wan5": {"diffusion-model": ("unsloth/Wan2.2-TI2V-5B-GGUF", "Wan2.2-TI2V-5B-Q4_K_M.gguf"), "vae": ("unsloth/Wan2.2-TI2V-5B-GGUF", "VAE/Wan2.2_VAE.safetensors"), "t5xxl": U5},
+ "turbo5": {"diffusion-model": ("hum-ma/Wan2.2-TI2V-5B-Turbo-GGUF", "Wan2_2-TI2V-5B-Turbo-Q4_K_M.gguf"), "vae": ("unsloth/Wan2.2-TI2V-5B-GGUF", "VAE/Wan2.2_VAE.safetensors"), "t5xxl": U5},
+ "fastwan5": {"diffusion-model": ("Green-Sky/FastWan2.2-TI2V-5B-FullAttn-GGUF", "FastWan2.2-TI2V-5B-q6_k.gguf"), "vae": ("unsloth/Wan2.2-TI2V-5B-GGUF", "VAE/Wan2.2_VAE.safetensors"), "t5xxl": U5},
+ "a14b": {"diffusion-model": (QS, "LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf"), "high-noise-diffusion-model": (QS, "HighNoise/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf"), "vae": (QS, "VAE/Wan2.1_VAE.safetensors"), "t5xxl": U5},
+ "klein4": {"diffusion-model": ("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf"), "vae": ("unsloth/FLUX.2-klein-4B", "vae/diffusion_pytorch_model.safetensors")},
+ "klein9": {"diffusion-model": ("unsloth/FLUX.2-klein-9B-GGUF", "flux-2-klein-9b-Q4_K_M.gguf"), "vae": ("unsloth/FLUX.2-klein-9B", "vae/diffusion_pytorch_model.safetensors")}}
+VP = ["A golden retriever runs along a beach at sunset, waves in the background, tracking shot", "A busy night market in the rain, neon signs reflected on wet asphalt, people walk past with umbrellas, slow dolly shot", "An elderly potter shapes a clay bowl on a spinning wheel, close up of the hands, warm workshop light",
+ "A red vintage tram climbs a steep street in the rain, people wait at the stop, static camera", "A chef tosses vegetables in a flaming pan in a restaurant kitchen, close up", "A hot air balloon drifts over green hills at sunrise, slow aerial shot", "Two children build a sandcastle, one of them pours water from a yellow bucket", "A black cat jumps from a wooden table onto a window sill, afternoon light", "A steam locomotive crosses a stone bridge in the mountains, autumn trees, wide shot", "A violinist plays on a dark stage under one spotlight, camera circles slowly", "A hummingbird hovers in front of a purple flower, blurred garden behind it", "Ocean waves break against a lighthouse during a storm, grey sky, handheld camera"]
+IP = ["a red fox standing in fresh snow at sunrise, soft light, sharp fur", "a small bookshop front with a wooden sign that reads \"OPEN LATE\", evening, warm windows", "portrait of an old fisherman with a grey beard and a yellow raincoat, overcast light", "a glass teapot with green tea on a marble table, steam, studio light", "an isometric drawing of a tiny kitchen, pastel colours, clean lines", "three cats on a sofa: one black, one white and one orange, from left to right", "a mountain lake with a red canoe, mist, pine trees, wide view", "a poster with the words \"SUMMER FAIR\" in large blue letters above a ferris wheel", "a watercolour painting of a lighthouse in a storm", "a robot made of old clocks sits on a park bench and feeds pigeons", "a plate with five strawberries and two slices of lemon, seen from above", "a narrow street in an old town after rain, bicycles against a wall, blue hour"]
+NEG = "blurry, low quality, distorted, static"
+import numpy as np
+def server(files, extra = ()):
+    global SRV
+    stop()
+    with socket.socket() as k: k.bind(("127.0.0.1", 0)); port = k.getsockname()[1]
+    log = ART / f"engine_{len(list(ART.glob('engine_*')))}.log"; e = W / "empty"; e.mkdir(exist_ok = True); exe = W / "engine" / "sd-server"
+    q = subprocess.Popen([str(x) for x in [exe, *(x for k, v in files.items() for x in ("--" + k, v)), "--listen-ip", "127.0.0.1", "--listen-port", port, "--lora-model-dir", e, "--embd-dir", e, "-v", "--rng", "cpu", "--diffusion-fa", *extra]], stdout = open(log, "wb"), stderr = subprocess.STDOUT, env = {**ENV, "LD_LIBRARY_PATH": str(exe.parent)})
+    SRV = (q, port, log)
+    for _ in range(600):
+        if q.poll() is not None: raise RuntimeError("engine ended: " + log.read_text("utf-8", "replace")[-800:])
+        try: urllib.request.urlopen(f"http://127.0.0.1:{port}/sdcpp/v1/capabilities", timeout = 5).read(); return
+        except OSError: time.sleep(0.5)
+    raise RuntimeError("engine does not answer")
+SRV = None
+def stop():
+    global SRV
+    if SRV: SRV[0].kill(); SRV[0].wait(60); SRV = None
+def ask(path, body = None, raw = False):
+    b = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{SRV[1]}/sdcpp/v1/{path}", data = None if body is None else json.dumps(body).encode(), headers = {"Content-Type": "application/json"}), timeout = 300).read(); return b if raw else json.loads(b)
+def job(kind, body, limit = 2400):
+    at = len(SRV[2].read_text("utf-8", "replace")); t = time.time(); j = ask(kind, body)["id"]
+    while True:
+        time.sleep(0.3)
+        if SRV[0].poll() is not None: raise RuntimeError(f"engine ended {SRV[0].returncode}: " + SRV[2].read_text("utf-8", "replace")[-500:])
+        k = ask(f"jobs/{j}")
+        if k["status"] in ("completed", "failed", "cancelled"): break
+        if time.time() - t > limit: raise RuntimeError("too slow")
+    if k["status"] != "completed": raise RuntimeError(str(k.get("error"))[:300])
+    return j, k, time.time() - t, SRV[2].read_text("utf-8", "replace")[at:].replace("\r", "\n")
+def frames(b):
+    import av
+    with av.open(io.BytesIO(b)) as c: return np.stack([f.to_ndarray(format = "rgb24") for f in c.decode(video = 0)])
+NET = None
+def lpips_of(x, y):
+    """Mean over frames; uint8 (n, h, w, 3)."""
+    global NET
+    import torch, lpips
+    if NET is None: NET = lpips.LPIPS(net = "alex", verbose = False).cuda()
+    f = lambda v: torch.from_numpy(np.ascontiguousarray(v)).permute(0, 3, 1, 2).float().cuda() / 127.5 - 1
+    with torch.no_grad(): return [round(float(NET(f(x[i:i + 1]), f(y[i:i + 1]))), 4) for i in range(len(x))]
+def sheet(rows, name, size = 416):
+    from PIL import Image, ImageDraw
+    ims = [[Image.fromarray(v).resize((size, round(size * v.shape[0] / v.shape[1]))) for v in r] for _, r in rows]; w, h = ims[0][0].size; S = Image.new("RGB", (w * len(ims[0]), (h + 18) * len(ims)), "white")
+    for y, (label, _) in enumerate(rows):
+        ImageDraw.Draw(S).text((4, y * (h + 18) + 3), label, fill = "black")
+        for x, im in enumerate(ims[y]): S.paste(im, (x * w, y * (h + 18) + 18))
+    S.save(ART / f"{name}.jpg", quality = 88)
+def fetch(files):
+    import hubpin
+    global BASE
+    if BASE is None: BASE = hubpin.start()
+    d = {}; t = time.time()
+    for k, (repo, n) in files.items():
+        q = W / "m" / repo.replace("/", "--") / n
+        if not q.exists(): q.parent.mkdir(parents = True, exist_ok = True); subprocess.run(["curl", "-fsSL", "--retry", "8", "--retry-all-errors", "-o", str(q), f"{BASE}/{repo}/resolve/main/{n}"], check = True, env = ENV)
+        d[k] = q
+    note(f"files: {sum(q.stat().st_size for q in d.values()) >> 20} MiB in {time.time() - t:.0f} s"); return d
+BASE = None
+def wan(g):
+    """arms: name -> sample_params of the engine; the reference is UniPC in PyTorch from the same noise."""
+    import torch, diffusers
+    from diffusers import AutoencoderKLWan, GGUFQuantizationConfig, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
+    moe = g["model"] == "a14b"; fast = g["model"] in ("turbo5", "fastwan5"); repo = "Wan-AI/Wan2.2-T2V-A14B-Diffusers" if moe else "Wan-AI/Wan2.2-TI2V-5B-Diffusers"; shift = 5.0 if moe else 8.0; cfg = g["cfg"]; w, h, n = g["size"]; steps = g["steps"]; M = fetch(FILES[g["model"]]); REF = {}
+    bf = torch.bfloat16; t = time.time(); os.environ.update(HF_ENDPOINT = BASE, HF_HUB_DISABLE_XET = "1", HF_HUB_DISABLE_PROGRESS_BARS = "1", HF_HUB_DISABLE_IMPLICIT_TOKEN = "1", HF_HOME = str(W / "hf"), HF_HUB_CACHE = str(W / "hf/hub"))
+    from huggingface_hub import snapshot_download, constants
+    constants.ENDPOINT = BASE; snap = snapshot_download(repo, endpoint = BASE, token = False, cache_dir = str(W / "hf/hub"), allow_patterns = ["*.json", "tokenizer/*", "text_encoder/*", "vae/*"] + ([] if moe or fast else ["transformer/*"])); note(f"PyTorch files in {time.time() - t:.0f} s")
+    kw = {}
+    if moe:
+        for k, f in (("transformer", "high-noise-diffusion-model"), ("transformer_2", "diffusion-model")): kw[k] = WanTransformer3DModel.from_single_file(str(M[f]), quantization_config = GGUFQuantizationConfig(compute_dtype = bf), config = snap, subfolder = k, torch_dtype = bf)
+    if g["model"] == "fastwan5": kw["transformer"] = WanTransformer3DModel.from_pretrained(snapshot_download("FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers", endpoint = BASE, token = False, cache_dir = str(W / "hf/hub"), allow_patterns = ["transformer/*"]), subfolder = "transformer", torch_dtype = bf)
+    elif fast: kw["transformer"] = WanTransformer3DModel.from_single_file(str(M["diffusion-model"]), quantization_config = GGUFQuantizationConfig(compute_dtype = bf), config = snap, subfolder = "transformer", torch_dtype = bf)
+    pipe = WanPipeline.from_pretrained(snap, vae = AutoencoderKLWan.from_pretrained(snap, subfolder = "vae", torch_dtype = torch.float32), torch_dtype = bf, **kw).to("cuda"); pipe.scheduler = UniPCMultistepScheduler.from_config(pipe.scheduler.config, flow_shift = shift); pipe.set_progress_bar_config(disable = True)
+    note(f"PyTorch {torch.__version__} diffusers {diffusers.__version__} on {torch.cuda.get_device_name(0)}, boundary {pipe.config.get('boundary_ratio')}")
+    import contextlib
+    if g.get("dmd"): import video_dmd
+    def ref(i, seed, steps, tag = "ref", start = None):
+        lat = torch.randn((1, 48 if not moe else 16, (n - 1) // 4 + 1, h // (8 if moe else 16), w // (8 if moe else 16)), generator = torch.Generator("cpu").manual_seed(seed), dtype = torch.float32); t = time.time()
+        marks = []; pipe.vae.to(torch.float32)
+        P_ = pipe; kw_ = {}
+        if start is not None:
+            from PIL import Image
+            from diffusers import WanImageToVideoPipeline
+            P_ = WanImageToVideoPipeline(tokenizer = pipe.tokenizer, text_encoder = pipe.text_encoder, vae = pipe.vae, scheduler = pipe.scheduler, transformer = pipe.transformer, image_processor = None, image_encoder = None, transformer_2 = None, boundary_ratio = None, expand_timesteps = True); P_.set_progress_bar_config(disable = True); kw_ = {"image": Image.fromarray(start)}
+        with (video_dmd.dmd_sampling(P_, tuple(g["dmd"]), seed) if g.get("dmd") else contextlib.nullcontext()): z = P_(**kw_, prompt = VP[i], negative_prompt = NEG, width = w, height = h, num_frames = n, num_inference_steps = steps, guidance_scale = cfg, latents = lat.to("cuda"), output_type = "latent", callback_on_step_end = lambda p_, k_, t_, c_: (torch.cuda.synchronize(), marks.append(round(time.time() - t, 1)), {})[2]).frames
+        print("steps ended at", marks, flush = True); pipe.vae.to(torch.float32); c = pipe.vae.config; shape = (1, c.z_dim, 1, 1, 1); z = z.float(); z = z * torch.tensor(c.latents_std).view(shape).to(z) + torch.tensor(c.latents_mean).view(shape).to(z); t1 = time.time()
+        pipe.vae.to(bf)
+        with torch.no_grad(): v = pipe.vae.decode(z.to(bf), return_dict = False)[0]
+        v = ((v[0].float().permute(1, 2, 3, 0) / 2 + 0.5).clamp(0, 1) * 255).round().byte().cpu().numpy(); print("decode", round(time.time() - t1, 1), "s", flush = True)
+        r = {"name": f"{g['model']}_{tag}_{i}", "s": round(time.time() - t, 1), "first_step_s": marks[0], "steps_s": round(marks[-1] - marks[0], 1), "decode_s": round(time.time() - t1, 1), "sigmas": [round(float(x), 3) for x in pipe.scheduler.sigmas], "std": round(float(v.std()), 1)}; R["cells"].append(r); note(json.dumps(r)); return v
+    for i in g["prompts"]:
+        REF[i] = ref(i, 42 + g.get("seed_step", 0) * i, steps)
+        if g.get("long"): REF[("long", i)] = ref(i, 42 + g.get("seed_step", 0) * i, g["long"], "long")
+    for i in g.get("start", []):
+        try: REF[("start", i)] = ref(i, 42 + g.get("seed_step", 0) * i, steps, "startref", REF[i][0])
+        except Exception as x: note(f"NO start reference {i}: {type(x).__name__}: {str(x)[:300]}")
+    del pipe, kw; gc.collect(); torch.cuda.empty_cache(); server(M, g.get("args", []))
+    runs = [(i, "", None, g["arms"]) for i in g["prompts"]] + [(i, "start_", REF[i][0], g["arms"]) for i in g.get("start", [])] + [(i, tag + "_", None, {k: g["arms"][k] for k in g["also_arms"]}) for tag in g.get("also", {}) for i in g["also_prompts"]]
+    REFS = REF; now = ""
+    for i, pre, first, arms in runs:
+        REF = {**REFS, i: REFS.get(("start", i), REFS[i])} if first is not None else REFS
+        if pre[:-1] in g.get("also", {}) and pre != now: now = pre; server({**M, **fetch({"diffusion-model": tuple(g["also"][pre[:-1]])})}, g.get("args", []))
+        rows = [("PyTorch " + ("DMD" if g.get("dmd") else "UniPC"), REF[i])]
+        for name, sp in arms.items():
+            if name.endswith("_again") and i != g["prompts"][0]: continue
+            if mins() > PLAN["budget"]: note(f"NOT RUN, no time: {name} {i}"); continue
+            r = {"name": f"{g['model']}_{pre}{name}_{i}"}; R["cells"].append(r)
+            try:
+                b = {"prompt": VP[i], "negative_prompt": NEG, "width": w, "height": h, "video_frames": n, "fps": 24, "seed": 42 + g.get("seed_step", 0) * i, "output_format": "avi_raw", "sample_params": {"guidance": {"txt_cfg": cfg}, "sample_steps": steps, "flow_shift": shift, **sp}}
+                if first is not None:
+                    from PIL import Image
+                    q = io.BytesIO(); Image.fromarray(first).save(q, "PNG"); b["init_image"] = base64.b64encode(q.getvalue()).decode()
+                if moe: b["high_noise_sample_params"] = {"sample_steps": -1, "guidance": {"txt_cfg": cfg}, **{k: v for k, v in sp.items() if k in g.get("high_keys", ["sample_method"])}}; b["moe_boundary"] = 0.875
+                j, _, s, log = job("vid_gen", b); v = frames(ask(f"jobs/{j}/media", raw = True)); np.save(W / f"{r['name']}.npy", v); q = lpips_of(v, REF[i]) if v.shape == REF[i].shape else None
+                r.update(s = round(s, 1), frames = len(v), shape = str(v.shape), std = round(float(v.std()), 1), lpips = q and round(float(np.mean(q)), 4), worst = q and max(q), sampling = re.findall(r"sampling[^\n]*completed, taking ([\d.]+)s", log), lines = [l[-200:] for l in log.splitlines() if re.search(r"schedul|sampling using|high noise|sigma|moe", l, re.I)][:14], sharp = round(float(np.abs(np.diff(v[:, :, :, 1].astype(np.int16), axis = 2)).mean()), 2), sharp_ref = round(float(np.abs(np.diff(REF[i][:, :, :, 1].astype(np.int16), axis = 2)).mean()), 2), motion = round(float(np.abs(np.diff(v.astype(np.int16), axis = 0)).mean()), 2), motion_ref = round(float(np.abs(np.diff(REF[i].astype(np.int16), axis = 0)).mean()), 2))
+                if ("long", i) in REF: r["lpips_long"] = round(float(np.mean(lpips_of(v, REF[("long", i)]))), 4); r["ref_to_long"] = round(float(np.mean(lpips_of(REF[i], REF[("long", i)]))), 4)
+                rows.append((f"{name} {json.dumps(sp)} LPIPS {r['lpips']}", v))
+            except Exception as x: r["error"] = f"{type(x).__name__}: {str(x)[:500]}"; (server(M, g.get("args", [])) if SRV and SRV[0].poll() is not None else None)
+            note(json.dumps(r))
+        at = np.linspace(0, len(REF[i]) - 1, 5).round().astype(int); sheet([(k, [v[z] for z in at if z < len(v)] ) for k, v in rows], f"{g['model']}_{pre}prompt{i}")
+def pictures(g):
+    n = {"klein4": 4, "klein9": 8}[g["model"]]; M = fetch(FILES[g["model"]]); PIC = {}; px = g.get("px", 1024); T_ = g.get("texts", IP)
+    for enc in g["encoders"]:
+        f = {**M, **fetch({"llm": Q3(n, enc.split("#")[0])})}; server(f, ["--vae-format", "flux2"])
+        for i in g["prompts"]:
+            if mins() > PLAN["budget"]: note(f"NOT RUN, no time: {enc} {i}"); continue
+            r = {"name": f"{g['model']}_{enc}_{i}"}; R["cells"].append(r)
+            try:
+                from PIL import Image
+                _, k, s, log = job("img_gen", {"prompt": T_[i % len(T_)], "width": px, "height": px, "seed": 42 + i, "batch_count": 1, "output_format": "png", "sample_params": {"guidance": {"txt_cfg": 1.0}, "sample_steps": 4, "sample_method": "euler"}})
+                v = np.asarray(Image.open(io.BytesIO(base64.b64decode(k["result"]["images"][0]["b64_json"]))).convert("RGB")); PIC[(enc, i)] = v; r.update(s = round(s, 1), std = round(float(v.std()), 1), sha = hashlib.sha256(v.tobytes()).hexdigest()[:12], prompt_s = re.findall(r"get_learned_condition completed, taking ([\d.]+)s", log), where = [l[-170:] for l in log.splitlines() if re.search(r"Conditioner|params mem|Vulkan0", l)][:3])
+                z = PIC.get((g["encoders"][0], i))
+                if z is not None and z is not v: r["lpips"] = lpips_of(v[None], z[None])[0]
+            except Exception as x: r["error"] = f"{type(x).__name__}: {str(x)[:400]}"
+            note(json.dumps(r))
+        L = [c["lpips"] for c in R["cells"] if c["name"].startswith(f"{g['model']}_{enc}_") and c.get("lpips") is not None]
+        if L: note(f"SUM {g['model']} {enc} against {g['encoders'][0]}: LPIPS mean {np.mean(L):.4f} median {np.median(L):.4f} worst {max(L):.4f} n={len(L)}")
+    E = [e for e in g["encoders"] if all((e, i) in PIC for i in g["prompts"])]
+    for c in range(0, len(g["prompts"]), 4): sheet([(f"prompts {g['prompts'][c:c + 4]} encoder {e}", [PIC[(e, i)] for i in g["prompts"][c:c + 4]]) for e in E], f"{g['model']}_sheet{c // 4}", 512)
+try:
+    T = str(W / "site"); need = ["av", "lpips"]; rc = subprocess.run([sys.executable, "-m", "pip", "-q", "install", "--no-deps", "--target", T, *need]).returncode or 0
+    if rc: subprocess.run(["uv", "pip", "install", "-q", "--no-deps", "--python", sys.executable, "--target", T, *need], check = True)
+    sys.path.append(T); import av, lpips, torch, PIL  # noqa: F401
+    z = W / "engine.zip"; subprocess.run(["curl", "-fsSL", "--retry", "8", "--retry-all-errors", "-o", str(z), ZIP[0]], check = True); assert hashlib.sha256(z.read_bytes()).hexdigest() == ZIP[1], "wrong sha256"
+    with zipfile.ZipFile(z) as f:
+        for i in f.infolist():
+            if not i.is_dir(): q = W / "engine" / Path(i.filename).name; q.parent.mkdir(exist_ok = True); q.write_bytes(f.read(i)); q.chmod(0o755)
+    R["samplers"] = re.findall(r"--(?:sampling-method|scheduler)[^\n]*\n?[^\n]*", subprocess.run([str(W / "engine/sd-cli"), "--help"], capture_output = True, text = True, env = {**ENV, "LD_LIBRARY_PATH": str(W / "engine")}).stdout)[:4]; note(R["samplers"])
+    for g in PLAN["groups"]:
+        try: (wan if g["model"] in ("wan5", "a14b", "turbo5", "fastwan5") else pictures)(g)
+        except Exception: R["group_error"] = R.get("group_error", "") + traceback.format_exc()[-2500:]; note(R["group_error"])
+        stop()
+    R["done"] = True
+except Exception: R["error"] = traceback.format_exc()[-3000:]; print(R["error"], flush = True)
+stop(); R["min"] = round(mins(), 1); save(); shutil.rmtree(W, ignore_errors = True)
