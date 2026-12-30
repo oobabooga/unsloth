@@ -1,0 +1,108 @@
+name: AMD DevLab LFM2.5-24B-A2B conversational notebook
+
+on:
+  push:
+    branches: [amd-devlab-jq-lfm25-24b]
+
+permissions: {}
+
+env:
+  NB_SHA: d4b030ff
+  MODEL: unsloth/LFM2.5-24B-A2B
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  amd:
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 100
+    steps:
+      - name: Hardware
+        run: |
+          hostname; free -h; df -h "$RUNNER_TEMP" | cat
+          rocminfo 2>/dev/null | grep -E 'Marketing Name:|Name: +gfx' | head -4 || true
+          cat /opt/rocm/.info/version 2>/dev/null || true
+
+      - name: Env (gfx1151 torch, unsloth + zoo main, notebook pins), model download in background
+        run: |
+          W="$RUNNER_TEMP/w"; mkdir -p "$W"/{tmp,hf,pip,logs}
+          cat > "$W/env.sh" <<EOT
+          export TMPDIR="$W/tmp" PIP_CACHE_DIR="$W/pip" HF_HOME="$W/hf" HF_HUB_ENABLE_HF_TRANSFER=1 PYTHONUNBUFFERED=1
+          EOT
+          . "$W/env.sh"
+          python3 -m venv "$W/venv"; . "$W/venv/bin/activate"
+          python -m pip install -q --upgrade pip
+          python -m pip install -q "torch==2.11.0+rocm7.13.0" --index-url https://repo.amd.com/rocm/whl/gfx1151/ --extra-index-url https://pypi.org/simple
+          python -m pip install -q "huggingface_hub>=1.5.0,<2.0" hf_transfer
+          nohup python -c "from huggingface_hub import snapshot_download as s; print(s('$MODEL'))" > "$W/logs/download.log" 2>&1 &
+          echo $! > "$W/download.pid"
+          pip freeze | grep -iE '^torch==' > "$W/constraints.txt"
+          ZOO_SHA=$(git ls-remote https://github.com/unslothai/unsloth-zoo.git refs/heads/main | cut -f1)
+          UNS_SHA=$(git ls-remote https://github.com/unslothai/unsloth.git refs/heads/main | cut -f1)
+          python -m pip install -q -c "$W/constraints.txt" \
+            "unsloth_zoo @ git+https://github.com/unslothai/unsloth-zoo@$ZOO_SHA" \
+            "unsloth @ git+https://github.com/unslothai/unsloth@$UNS_SHA" \
+            "bitsandbytes>=0.50.2" "datasets==4.3.0" sentencepiece protobuf psutil
+          # The notebook's install cell pins.
+          python -m pip install -q -c "$W/constraints.txt" transformers==5.15.0
+          python -m pip install -q --no-deps trl==0.22.2
+          python -m pip install -q "huggingface_hub>=1.5.0,<2.0" "safetensors>=0.8.0" "tokenizers>=0.22.0,<=0.23.0"
+          echo "unsloth main $UNS_SHA"; echo "unsloth_zoo main $ZOO_SHA"
+          pip freeze | grep -iE '^(torch|transformers|trl|peft|accelerate|bitsandbytes|unsloth|unsloth.zoo)[=@ ]' || true
+
+      - name: Wait for model download
+        timeout-minutes: 40
+        run: |
+          W="$RUNNER_TEMP/w"
+          while kill -0 "$(cat $W/download.pid)" 2>/dev/null; do sleep 30; du -sh "$W/hf" | cut -f1; done
+          tail -n 3 "$W/logs/download.log"; grep -q '/snapshots/' "$W/logs/download.log"
+
+      - name: Notebook (Liquid_LFM2.5_(24B_A2B)-Conversational.py, 60 steps)
+        timeout-minutes: 50
+        run: |
+          set +e
+          W="$RUNNER_TEMP/w"; . "$W/env.sh"; . "$W/venv/bin/activate"
+          cd "$W" && git clone -q -b lfm25-24b https://github.com/LeoBorcherding/notebooks.git nb
+          HEAD_SHA=$(git -C nb rev-parse HEAD); echo "notebooks HEAD $HEAD_SHA"
+          case "$HEAD_SHA" in $NB_SHA*) ;; *) echo "HEAD mismatch, expected $NB_SHA"; exit 1;; esac
+          mkdir -p "$W/a" && cd "$W/a"
+          cat > probe.py <<'PY'
+          import torch, resource
+          def peft(model):
+              a = [n for n, _ in model.named_modules() if n.endswith("lora_A")]
+              ex = [n for n in a if "expert" in n]
+              print(f"PROBE lora_A total={len(a)} experts={len(ex)}")
+              print("PROBE samples:", a[:6], ex[:4])
+              ep = [n for n, p in model.named_parameters() if p.requires_grad and "expert" in n]
+              print(f"PROBE trainable expert params tensors={len(ep)} samples={ep[:4]}")
+              t = sum(p.numel() for p in model.parameters() if p.requires_grad); tot = sum(p.numel() for p in model.parameters())
+              print(f"PROBE trainable={t} total={tot} pct={100*t/tot:.4f}")
+          def after(model, trainer):
+              lb = [(n, p.detach().float().norm().item()) for n, p in model.named_parameters() if "lora_B" in n]
+              ex = [x for x in lb if "expert" in x[0]]
+              print(f"PROBE lora_B nonzero={sum(1 for x in lb if x[1] > 0)}/{len(lb)} experts_nonzero={sum(1 for x in ex if x[1] > 0)}/{len(ex)}")
+              print("PROBE losses:", [round(h["loss"], 4) for h in trainer.state.log_history if "loss" in h])
+              print(f"PROBE peak_vram_reserved_GiB={torch.cuda.max_memory_reserved()/2**30:.2f} peak_vram_alloc_GiB={torch.cuda.max_memory_allocated()/2**30:.2f} peak_host_rss_GiB={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/2**20:.2f}")
+          PY
+          python - "$W/nb/python_scripts/Liquid_LFM2.5_(24B_A2B)-Conversational.py" > run_nb.py <<'PY'
+          import sys
+          s = open(sys.argv[1]).read()
+          hooks = [
+              ('# <a name="Data"></a>', 'import probe; probe.peft(model)\n# <a name="Data"></a>'),
+              ('trainer_stats = trainer.train()', 'trainer_stats = trainer.train()\nprobe.after(model, trainer)'),
+          ]
+          for a, b in hooks:
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          print(s)
+          PY
+          python run_nb.py > "$W/logs/nb.log" 2>&1 &
+          pid=$!
+          while kill -0 $pid 2>/dev/null; do
+            sleep 30
+            [ $(( $(date +%s) - $(stat -c %Y "$W/logs/nb.log") )) -gt 1200 ] && { echo "STALL: no output for 20 min, killing"; kill $pid; sleep 5; kill -9 $pid 2>/dev/null; }
+          done
+          wait $pid; rc=$?
+          grep -vE '^\s*[0-9]+%\|' "$W/logs/nb.log" | tail -n 200
+          echo "NB exit=$rc"
+          grep -E "^PROBE|Peak|seconds used|OutOfMemory|Traceback" "$W/logs/nb.log"
+          exit $rc
