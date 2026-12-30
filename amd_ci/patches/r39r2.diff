@@ -1,0 +1,222 @@
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 0fa2be213bd..4ad92baffe9 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -4327,6 +4327,39 @@ def _vulkan_card_free_mib(
+     return (None, None) if spare is None else (min(int(row["free_mib"]), max(0, spare)), None)
+ 
+ 
++def _free_pages_for_load(files: Any, binary: Optional[str], cancel: threading.Event) -> None:
++    """A Radeon that shares the RAM of a Windows PC draws slower from memory Windows takes out of a full file cache."""
++    if sys.platform != "win32":
++        return
++    try:
++        from core.inference import windows_free_pages
++        from core.inference.sd_cpp_multigpu import TEXT_ENCODER_FIELDS, file_mib
++        from core.inference.video_minimax_h3 import vulkan_device_is_amd
++
++        if not windows_free_pages.enabled():
++            return
++        row = _vulkan_card_row(binary)
++        if row is None or not row.get("is_igpu") or not vulkan_device_is_amd(row.get("name")):
++            return
++        if _igpu_reserved_mib():
++            return
++        paths = [
++            getattr(files, field, None)
++            for field in ("diffusion_model", "vae", *TEXT_ENCODER_FIELDS)
++        ]
++        paths = [path for path in paths if path]
++        windows_free_pages.make_room(
++            sum(file_mib(path) for path in paths),
++            paths,
++            logger,
++            cancel.is_set,
++            enough = 0.9,
++            take = False,
++        )
++    except Exception as exc:  # noqa: BLE001 -- slower pictures at worst
++        logger.debug("sd_cpp.free_pages: skipped (%r)", exc)
++
++
+ def _igpu_reserved_holds_model(
+     files: Any,
+     binary: Optional[str],
+@@ -5794,6 +5827,10 @@ class SdCppDiffusionBackend:
+                                 _diffusion_weight_types,
+                             )
+                         )
++                        if device == "vulkan":
++                            _free_pages_for_load(files, server_binary, cancel_event)
++                            if cancel_event.is_set():
++                                raise SdCppCancelled()
+                         server.start(
+                             files,
+                             vae_format = fam.sd_cpp_vae_format,
+diff --git a/studio/backend/core/inference/windows_free_pages.py b/studio/backend/core/inference/windows_free_pages.py
+index f463d73dd4f..1abaa9fbff4 100644
+--- a/studio/backend/core/inference/windows_free_pages.py
++++ b/studio/backend/core/inference/windows_free_pages.py
+@@ -227,7 +227,10 @@ def make_room(
+     keep_repos: Iterable[Any],
+     logger: Any = None,
+     stopped: Callable[[], bool] = lambda: False,
++    enough: float = _CLOSE_ENOUGH,
++    take: bool = True,
+ ) -> Optional[dict]:
++    """``take = False`` only drops cached files of other models: files other programs cached stay."""
+     if sys.platform != "win32" or not enabled() or not need_mib or int(need_mib) <= 0:
+         return None
+     while not _ROOM_LOCK.acquire(timeout = 0.25):
+@@ -239,7 +242,7 @@ def make_room(
+             return None
+         needed = int(int(need_mib) * _LOAD_FACTOR)
+         want = min(needed, min(_memory_status_mib()) - _RESERVE_MIB)
+-        if before >= want * _CLOSE_ENOUGH:
++        if before >= want * enough:
+             return None
+         started = time.perf_counter()
+         free, dropped, taken = before, 0, 0
+@@ -252,7 +255,7 @@ def make_room(
+             free = free if reading is None else reading
+             if free >= want:
+                 break
+-        if free < want and not stopped():
++        if take and free < want and not stopped():
+             want = min(want, min(_memory_status_mib()) - _RESERVE_MIB)
+             if free < want * _CLOSE_ENOUGH:
+                 taken = _take_and_give_back(want, stopped)
+diff --git a/studio/backend/tests/test_windows_free_pages_engine.py b/studio/backend/tests/test_windows_free_pages_engine.py
+new file mode 100644
+index 00000000000..c04e6330223
+--- /dev/null
++++ b/studio/backend/tests/test_windows_free_pages_engine.py
+@@ -0,0 +1,128 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""stable-diffusion.cpp on a Windows PC whose Radeon shares the RAM: really free memory before the server starts."""
++
++from __future__ import annotations
++
++import inspect
++import os
++import threading
++import types
++
++import pytest
++
++from core.inference import sd_cpp_backend as B
++from core.inference import windows_free_pages as W
++
++RADEON = {"name": "AMD Radeon(TM) 8060S Graphics", "is_igpu": True, "free_mib": 60_000}
++
++
++@pytest.fixture
++def pc(monkeypatch, tmp_path):
++    asked = []
++    monkeypatch.setattr(B.sys, "platform", "win32")
++    monkeypatch.delenv(W.FREE_PAGES_ENV, raising = False)
++    monkeypatch.setattr(B, "_vulkan_card_row", lambda _binary: dict(RADEON))
++    monkeypatch.setattr(B, "_igpu_reserved_mib", lambda: 0)
++    monkeypatch.setattr(W, "make_room", lambda *args, **how: asked.append((*args, how)))
++
++    def add(repo, name, mib):
++        path = tmp_path / f"models--{repo.replace('/', '--')}" / "snapshots" / "1" / name
++        path.parent.mkdir(parents = True, exist_ok = True)
++        with open(path, "wb") as f:
++            f.truncate(mib << 20)
++        return str(path)
++
++    files = types.SimpleNamespace(
++        diffusion_model = add("unsloth/FLUX.2-klein-4B-GGUF", "klein.gguf", 25),
++        vae = add("black-forest-labs/FLUX.2-klein-4B", "vae.safetensors", 2),
++        llm = add("unsloth/Qwen3-4B-GGUF", "qwen.gguf", 73),
++    )
++    return types.SimpleNamespace(files = files, asked = asked, add = add, folder = tmp_path)
++
++
++def test_the_load_asks_for_the_size_of_its_files_and_keeps_them_cached(pc):
++    cancel = threading.Event()
++    B._free_pages_for_load(pc.files, "sd-server.exe", cancel)
++    ((need, keep, _logger, stopped, _how),) = pc.asked
++    assert need == 100
++    assert {W._repo_folder(path) for path in keep} == {
++        "models--unsloth--flux.2-klein-4b-gguf",
++        "models--black-forest-labs--flux.2-klein-4b",
++        "models--unsloth--qwen3-4b-gguf",
++    }
++    assert not stopped()
++    cancel.set()
++    assert stopped()
++
++
++def test_only_other_models_leave_the_file_cache(pc, monkeypatch):
++    monkeypatch.undo()
++    monkeypatch.setattr(W.sys, "platform", "win32")
++    monkeypatch.setattr(W, "_MIN_FILE_BYTES", 1)
++    import utils.hf_cache_settings as H
++
++    monkeypatch.setattr(H, "active_hf_hub_cache", lambda: str(pc.folder))
++    pc.add("other/model", "big.gguf", 3)
++    keep = [pc.files.diffusion_model, pc.files.vae, pc.files.llm]
++    assert [os.path.basename(path) for path in W.cached_model_files(keep)] == ["big.gguf"]
++
++
++@pytest.mark.parametrize(
++    "free, dropped",
++    [(12_591, None), (11_000, 1), (0, 2)],
++    ids = ["nearly enough is free", "one file is enough", "both files are not enough"],
++)
++def test_the_engine_only_drops_cached_model_files(pc, monkeypatch, free, dropped):
++    B._free_pages_for_load(pc.files, "sd-server.exe", threading.Event())
++    how = pc.asked[0][-1]
++    monkeypatch.undo()
++    now = [free]
++    monkeypatch.setattr(W.sys, "platform", "win32")
++    monkeypatch.delenv(W.FREE_PAGES_ENV, raising = False)
++    monkeypatch.setattr(W, "free_pages_mib", lambda: now[0])
++    monkeypatch.setattr(W, "_memory_status_mib", lambda: (34_000, 42_000))
++    monkeypatch.setattr(W, "models_in_use", lambda: [])
++    monkeypatch.setattr(W, "cached_model_files", lambda _keep: ["a.gguf", "b.gguf"])
++    monkeypatch.setattr(
++        W, "drop_from_file_cache", lambda _path: now.__setitem__(0, now[0] + 3_000) or True
++    )
++    monkeypatch.setattr(W, "_take_and_give_back", lambda *_a: pytest.fail("took RAM"))
++    done = W.make_room(10_664, (), None, **how)
++    assert (done and done["dropped_files"]) == dropped
++
++
++@pytest.mark.parametrize(
++    "change",
++    [
++        lambda m: m.setattr(B.sys, "platform", "linux"),
++        lambda m: m.setenv(W.FREE_PAGES_ENV, "0"),
++        lambda m: m.setattr(B, "_vulkan_card_row", lambda _b: {**RADEON, "is_igpu": False}),
++        lambda m: m.setattr(
++            B, "_vulkan_card_row", lambda _b: {**RADEON, "name": "Intel(R) Arc(TM) Graphics"}
++        ),
++        lambda m: m.setattr(B, "_vulkan_card_row", lambda _b: None),
++        # Memory set aside for the GPU is never part of the file cache.
++        lambda m: m.setattr(B, "_igpu_reserved_mib", lambda: 96 << 10),
++    ],
++    ids = ["linux", "switched off", "own card", "intel", "unreadable", "reserved memory"],
++)
++def test_other_pcs_do_nothing(pc, monkeypatch, change):
++    change(monkeypatch)
++    B._free_pages_for_load(pc.files, "sd-server.exe", threading.Event())
++    assert not pc.asked
++
++
++def test_an_error_never_stops_the_load(pc, monkeypatch):
++    def broken(*_args, **_how):
++        raise OSError("no counter")
++
++    monkeypatch.setattr(W, "make_room", broken)
++    B._free_pages_for_load(pc.files, "sd-server.exe", threading.Event())
++
++
++def test_the_room_is_made_before_the_server_starts():
++    source = inspect.getsource(B.SdCppDiffusionBackend)
++    call = source.index("_free_pages_for_load(")
++    assert call < source.index("server.start(", call) < call + 700
