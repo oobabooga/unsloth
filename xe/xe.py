@@ -329,6 +329,18 @@ def port_busy(port):
         s.close()
 
 
+def q8_kld(O, arms, b, e):
+    """KLD against the 16-bit launch, 8,192 tokens at a time: 8 bit as today, with the switches, and as today at 512 (what another rounding does)"""
+    A = {x["name"]: x for x in arms}; f = os.path.join(O, "..", "kld_text.txt"); ref = os.path.join(O, "..", "kld_ref.bin"); P = json.load(open(os.path.join(HERE, "prompts.json"), encoding="utf-8")); out = {}
+    open(f, "w", encoding="utf-8").write("\n\n".join(r["d16k"] for r in P["rounds"]))
+    q = ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+    for n, a, x in (("ref16", "U", ["--ubatch-size", "2048", "--save-all-logits", ref]), ("q8", "Uq8", q + ["--ubatch-size", "2048"]), ("q8k", "Uq8k", q + ["--ubatch-size", "2048"]), ("q8_512", "Uq8", q + ["--ubatch-size", "512"]), ("ref16_again", "U", ["--ubatch-size", "2048"])):
+        c = [os.path.join(b, "llama-perplexity" + EXE), "-m", A[a]["files"][0], "-f", f, "-c", "8192", "-b", "8192", "--chunks", "4", "-ngl", "-1", "--fit", "off", "--flash-attn", "on"] + x + ([] if n == "ref16" else ["--kl-divergence", "--kl-divergence-base", ref])
+        r = subprocess.run(c, env=dict(e, **A[a]["env"]), capture_output=True, text=True, errors="replace", timeout=1200); t = r.stdout + r.stderr; open(os.path.join(O, "kld_%s.log" % n), "w", encoding="utf-8").write(t)
+        out[n] = dict(rc=r.returncode, mean=(re.findall(r"Mean\s+KLD:\s*([-\d.]+)", t) or [None])[-1], p99=(re.findall(r"99\.0%\s+KLD:\s*([-\d.]+)", t) or [None])[-1], same=(re.findall(r"Same top(?: p)?:\s*([\d.]+)", t) or [None])[-1]); log("KLD", n, out[n])
+    json.dump(out, open(os.path.join(O, "kld.json"), "w"), indent=1); os.remove(ref)
+
+
 STRATA_SW = {}   # its own switch, set only when its default setup does not load
 
 
@@ -643,6 +655,9 @@ def main():
             log("next launch: argv only ours", [x for x in ua_ if x not in nx_["argv"]], "only next", [x for x in nx_["argv"] if x not in ua_], "| env only ours", {k: v for k, v in ue_.items() if ne_.get(k) != v}, "only next", {k: v for k, v in ne_.items() if ue_.get(k) != v})
         else: status["notes"].append("Unext: NOT RUN, no launch from Studio for " + PKGN)
         if m == "q4q4" and "--cache-type-k" not in ua_: q8_ = S.get("stvkq8" if ub_ == "uvk" else "stq8"); mk("Uq8", ub_, q8_["argv"], {k: v for k, v in q8_["env"].items() if k.startswith(keep)}) if q8_ else mk("Uq8", ub_, list(ua_) + ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"], ue_)   # beside Strata's own 8-bit launch
+        if os.environ.get("XE_Q8PAIR"):   # row 1290 part B: Studio's 8-bit launch as it is, and with the prompt switches its 16-bit launch has
+            q_ = next(x for x in arms if x["name"] == "Uq8"); more = {k: v for k, v in senv.items() if k.startswith("GGML_HIP_") and k not in q_["env"]}; log("switches only the 16-bit launch has:", more); assert more
+            arms = [next(x for x in arms if x["name"] == "U"), q_, dict(q_, name="Uq8k", env=dict(q_["env"], **more)), dict(q_, name="Uq8_aa")]; bins.pop("m", None); bins.pop("mv", None)
         if m == "ink":   # Strata cannot load our drafter there: both without one (12-25)
             n_, j_ = [], 0
             while j_ < len(st):
@@ -697,6 +712,9 @@ def main():
     e = dict(os.environ); e.pop("QB_NDEC", None)
     rc = subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", pp, os.path.join(O, "bench")], env=e)
     log("h8bench rc", rc)
+    if os.environ.get("XE_Q8PAIR"):
+        try: q8_kld(O, groups[0]["arms"], bins["u"], e)
+        except Exception as ex: log("KLD NOT RUN:", repr(ex)[:400])
     if P2 or os.environ.get("XE_NOARG"):
         for g in groups:
             b = next((x for x in g["arms"] if x["name"] == "M_own"), None)
