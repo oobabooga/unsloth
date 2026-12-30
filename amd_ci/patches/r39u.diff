@@ -1,0 +1,1382 @@
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index ba58a14a320..c74b00f5f5d 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -3162,11 +3162,15 @@ def sd_cpp_text_encoder_cached_alternatives(repo: str, filename: str, kind: str)
+     match = _SD_CPP_LLM_GGUF_QUANT_RE.search(filename)
+     if match is None:
+         return ()
++    order = _SD_CPP_TEXT_ENCODER_CACHED_ORDER
++    if sd_cpp_text_encoder_quant() is not None:
++        # BF16 does not fit a small Windows PC; without PyTorch it loaded there from the disk, so it stays the last.
++        from .diffusion_memory import vulkan_radeon_chip_dedicated_mib
++        order = order[1:] + (order[:1] if vulkan_radeon_chip_dedicated_mib() is not None else ())
+     return tuple(
+         _SD_CPP_LLM_GGUF_QUANT_RE.sub(f"-{tag}.gguf", filename)
+-        for tag in _SD_CPP_TEXT_ENCODER_CACHED_ORDER
+-        # A small Windows PC picked Q4_K_M because BF16 does not fit there.
+-        if tag != match.group(1) and not (tag == "BF16" and sd_cpp_text_encoder_quant() is not None)
++        for tag in order
++        if tag != match.group(1)
+     )
+ 
+ 
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index d33c695eff9..56a08856103 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -1658,28 +1658,72 @@ def free_apu_dedicated_mib(ordinal: Optional[int] = None) -> int:
+ 
+ 
+ def small_windows_radeon_pc() -> bool:
+-    if sys.platform != "win32" or "torch" not in sys.modules:
++    if sys.platform != "win32":
+         return False
+     from core.inference.host_pinning import rocm_is_integrated
+ 
+     total, _free = _system_memory_mib()
+-    if total is None or total > _SMALL_WINDOWS_PC_MIB or not rocm_is_integrated():
++    if total is None or total > _SMALL_WINDOWS_PC_MIB:
+         return False
+-    return total + apu_dedicated_mib() <= _SMALL_WINDOWS_PC_MIB
++    if "torch" in sys.modules and rocm_is_integrated():
++        own = apu_dedicated_mib()
++    else:
++        own = vulkan_radeon_chip_dedicated_mib()
++    return own is not None and total + own <= _SMALL_WINDOWS_PC_MIB
++
++
++def vulkan_radeon_chip_dedicated_mib() -> Optional[int]:
++    """Windows without a PyTorch for the GPU: the memory set aside for a Radeon in the processor that is the PC's
++    only GPU, which the picture engine then drives through Vulkan. Else None."""
++    from core.inference.torch_free import torch_absent
++    try:
++        # A PyTorch that is still to be imported may drive the GPU itself.
++        if "torch" not in sys.modules and not torch_absent():
++            return None
++        from core.inference.diffusion_device import resolve_diffusion_device_target
++        from core.inference.diffusion_engine_router import image_install_accelerator
++        from core.inference.llama_cpp import _hip_listed_row_is_integrated
++        from utils.hardware.hardware import (
++            _AMD_PCI_VENDOR_ID,
++            _INTEL_PCI_VENDOR_ID,
++            _windows_amd_adapter_records_by_luid,
++        )
++
++        radeons, intel = (
++            _windows_amd_adapter_records_by_luid(vendor, distinguish_failure = True)
++            for vendor in (_AMD_PCI_VENDOR_ID, _INTEL_PCI_VENDOR_ID)
++        )
++        if radeons is None or intel is None or len(radeons) != 1 or intel:
++            return None
++        (chip,) = radeons.values()
++        if _hip_listed_row_is_integrated(chip["name"], chip.get("gfx")) is not True:
++            return None
++        if resolve_diffusion_device_target().backend != "cpu":
++            return None
++        if image_install_accelerator("cpu") != "vulkan":
++            return None
++        return int(chip.get("dedicated_memory_bytes") or 0) >> 20
++    except Exception:  # noqa: BLE001 -- an unread PC keeps the plan of a larger one
++        return None
+ 
+ 
+ def shared_gpu_room_mib(
+     resident_mib: int,
+     encoder_mib: int,
+     ordinal: Optional[int] = None,
++    free: Optional[int] = None,
+ ) -> Optional[int]:
+-    free = _cuda_memory_reading("rocm", ordinal = ordinal)[0]
++    """``free`` is Vulkan's reading, for a GPU that PyTorch does not drive."""
++    vulkan = free is not None
++    if not vulkan:
++        free = _cuda_memory_reading("rocm", ordinal = ordinal)[0]
+     ram = _available_system_memory_mib()
+     if free is None or ram is None:
+         return None
+     ram += apu_dedicated_mib() - SHARED_GPU_KEEP_FREE_MIB
+     if sys.platform == "win32":
+-        free = min(free, (windows_apu_share_mib(ordinal, whole = True) or (free, 0))[0])
++        if not vulkan:
++            free = min(free, (windows_apu_share_mib(ordinal, whole = True) or (free, 0))[0])
+         ram -= encoder_mib
+     return max(0, min(int(free), int(ram)) - resident_mib)
+ 
+diff --git a/studio/backend/core/inference/flux3_prompt_upsampler.py b/studio/backend/core/inference/flux3_prompt_upsampler.py
+index 06e134ae21d..9230a490cfe 100644
+--- a/studio/backend/core/inference/flux3_prompt_upsampler.py
++++ b/studio/backend/core/inference/flux3_prompt_upsampler.py
+@@ -24,6 +24,7 @@ from pathlib import Path
+ from typing import Any, Iterator, Optional
+ 
+ from loggers import get_logger
++from core.inference import torch_free
+ from core.inference.usage_cap import LOCAL, ModelCall, TokenLimitReached
+ from utils import gpu_stop
+ from utils.windows_power import full_speed_without_window
+@@ -267,6 +268,8 @@ _REQUEST_TIMEOUT_SECONDS = 600.0
+ _NUM_LAYERS = 32
+ # KV cache (8 full-attention layers at 16k), recurrent state and compute buffers on top of the weights.
+ _GPU_OVERHEAD_MIB = 2560
++# Without PyTorch: the default file took 270 MiB above its size (RTX 3060 through CUDA, Radeon 8060S through Vulkan).
++_MEASURED_OVERHEAD_MIB = 512
+ # Qwen3.5-9B f16 KV bytes/token: 8 full-attention layers x 4 KV heads x 256 dims x (K + V) x 2 bytes.
+ _KV_BYTES_PER_TOKEN = 8 * 4 * 256 * 2 * 2
+ 
+@@ -277,13 +280,16 @@ def _context_kwargs(context_tokens: Optional[int]) -> dict:
+ 
+ def _overhead_mib(context_tokens: Optional[int] = None) -> float:
+     extra = max(0, int(context_tokens or _CONTEXT_TOKENS) - _CONTEXT_TOKENS)
+-    return _GPU_OVERHEAD_MIB + extra * _KV_BYTES_PER_TOKEN / (1024 * 1024)
++    base = _MEASURED_OVERHEAD_MIB if torch_free.torch_absent() else _GPU_OVERHEAD_MIB
++    return base + extra * _KV_BYTES_PER_TOKEN / (1024 * 1024)
+ 
+ 
+ _MIN_GPU_LAYERS = 4
++_MOST_GPU_LAYERS = 24
+ # Unload after a call unless this much accelerator memory stays free, before the DiT denoises.
+ _TIGHT_FREE_MIB = 6144
+ _TIGHT_FREE_FRACTION = 0.20
++_ROOMY_SECONDS = 5.0
+ _CACHE_ENTRIES = 128
+ 
+ # By default a generate skips the upsampler when the whole GGUF does not fit, since CPU layers are too slow.
+@@ -294,6 +300,12 @@ _GENERATE_NEEDS_FULL_OFFLOAD: contextvars.ContextVar[bool] = contextvars.Context
+ )
+ 
+ 
++def _caption_too_slow(layers: Optional[int]) -> bool:
++    if not _GENERATE_NEEDS_FULL_OFFLOAD.get() or _partial_offload_allowed():
++        return False
++    return not (torch_free.torch_absent() and (layers or 0) >= _MOST_GPU_LAYERS)
++
++
+ def _partial_offload_allowed() -> bool:
+     return (os.environ.get(ENV_ALLOW_PARTIAL_OFFLOAD) or "").strip().lower() in (
+         "1",
+@@ -1004,9 +1016,11 @@ def _vulkan_pin_possible(binary: str, torch) -> bool:
+ 
+ def _prefetch_vulkan_rows(binary: str, cancel: Optional[threading.Event] = None) -> None:
+     """Probe before the render slot, cancellably: its 15 s timeout must not block an unload."""
++    torch = None
+     try:
+-        import torch
+-        if not _vulkan_pin_possible(binary, torch):
++        if not torch_free.torch_absent():
++            import torch
++        if not (_vulkan_pin_possible(binary, torch) if torch else _vulkan_build(binary)):
+             return
+     except Exception:  # noqa: BLE001
+         return
+@@ -1017,7 +1031,7 @@ def _prefetch_vulkan_rows(binary: str, cancel: Optional[threading.Event] = None)
+                 binary, retry_empty = True, throttle_retry = True
+             )
+             # One row on one torch card launches unpinned, so it needs no card lookup.
+-            if rows and (len(rows) > 1 or torch.cuda.device_count() > 1):
++            if torch and rows and (len(rows) > 1 or torch.cuda.device_count() > 1):
+                 ordinal = _resident_cuda_ordinal()
+                 if ordinal is not None and ordinal >= 0:
+                     _vulkan_card_name(ordinal, torch)
+@@ -1049,6 +1063,8 @@ def _wait_for_vulkan_probe(timeout: float = 20.0) -> None:
+ 
+ def _vulkan_rows_came_back_empty(binary: str) -> bool:
+     try:
++        if torch_free.torch_absent():
++            return _vulkan_build(binary) and not _vulkan_rows(binary)
+         import torch
+         return (
+             torch.cuda.device_count() > 1
+@@ -1162,11 +1178,95 @@ def _vulkan_device_args(
+         return None
+ 
+ 
++def _vulkan_build(binary: str) -> bool:
++    from core.inference.llama_cpp import LlamaCppBackend
++    return bool(LlamaCppBackend._is_vulkan_backend(binary))
++
++
++def _cards_without_torch() -> Optional[list[tuple[int, Optional[int]]]]:
++    """(free, total) MiB of the cards llama-server spreads over; [] on the processor, None when unreadable."""
++    from core.inference.llama_cpp import LlamaCppBackend, _windows_amd_others_bytes
++    from core.inference.sd_cpp_args import metal_without_torch
++
++    if metal_without_torch():
++        from types import SimpleNamespace
++
++        from core.inference.diffusion_memory import snapshot_device_memory
++
++        snap = snapshot_device_memory(SimpleNamespace(device = "mps", backend = "mps"))
++        return None if snap.free_mib is None else [(snap.free_mib, snap.total_mib)]
++    binary = find_llama_server_binary()
++    if LlamaCppBackend._build_cannot_use_gpu(binary):
++        return []
++    rows = LlamaCppBackend._get_gpu_memory(binary, for_llama_server = True)
++    if not rows:
++        from utils.hardware.hardware import get_physical_gpu_inventory
++        found = get_physical_gpu_inventory()
++        return None if found.get("devices") or found.get("unknown") else []
++    # Vulkan on Windows leaves out what other processes hold on a Radeon.
++    # llama-server leaves a chip that shares the RAM (total 0) alone beside a real card.
++    cards = [(int(free), int(total)) for _index, free, total in rows if total > 0]
++    if not cards:
++        held = _windows_amd_others_bytes() or 0
++        free = max(0, int(rows[0][1]) - (held >> 20))
++        return [(int(LlamaCppBackend._igpu_backed_usable_mib(free)), None)]
++    if len(cards) == 1:
++        free, total = cards[0]
++        held = _windows_amd_others_bytes(total << 20) or 0
++        cards = [(max(0, min(free, total - (held >> 20))), total)]
++    return cards
++
++
++def _memory_without_torch() -> tuple[Optional[int], Optional[int], str]:
++    from core.inference.sd_cpp_args import metal_without_torch
++
++    cards = _cards_without_torch()
++    if cards is None:
++        return None, None, "unknown"
++    if not cards:
++        return None, None, "cpu"
++    total = sum(card[1] or 0 for card in cards)
++    return sum(card[0] for card in cards), total or None, "mps" if metal_without_torch() else "cuda"
++
++
++# RTX 5090, FLUX.2 klein 4B through sd.cpp: 12000 MiB above the weights at 2048x2048.
++_LARGE_PICTURE_MIB = 12000
++
++
++def _picture_need_mib(pixels: Optional[int] = None) -> Optional[int]:
++    # sd.cpp keeps the weights in RAM or on disk until a picture is drawn.
++    if not torch_free.torch_absent():
++        return None
++    try:
++        from core.inference.diffusion_engine_router import get_active_diffusion_engine
++        from core.inference.gpu_arbiter import DIFFUSION
++        from core.inference.gpu_residency import FIT_MARGIN_MIB, _weights_place
++        from core.inference.sd_cpp_multigpu import TEXT_ENCODER_FIELDS, file_mib
++
++        state = get_active_diffusion_engine()._state
++        model, vae = file_mib(state.files.diffusion_model), file_mib(state.files.vae)
++        if not model:
++            return None
++        flags = tuple(getattr(state, "offload_flags", None) or ())
++        encoder = sum(file_mib(getattr(state.files, name, None)) for name in TEXT_ENCODER_FIELDS)
++        if "--clip-on-cpu" in flags or any("te=cpu" in str(flag) for flag in flags):
++            encoder = 0
++        place = _weights_place(DIFFUSION)
++        # From RAM the parts take turns on the card.
++        waiting = {"card": 0, "ram": max(model, encoder)}.get(place, model + encoder + vae)
++        beyond = min(1.0, max(0.0, (pixels or 0) / 1024**2 - 1) / 3)
++        return waiting + int(beyond * _LARGE_PICTURE_MIB) + FIT_MARGIN_MIB
++    except Exception:  # noqa: BLE001
++        return None
++
++
+ def _accelerator_memory_mib(
+     ordinal: Optional[int] = None,
+ ) -> tuple[Optional[int], Optional[int], str]:
+     """free and total are in MiB; free is None when unknown."""
+     try:
++        if torch_free.torch_absent():
++            return _memory_without_torch()
+         import torch
+         from types import SimpleNamespace
+ 
+@@ -1212,9 +1312,15 @@ def plan_gpu_layers(
+     return layers if layers >= _MIN_GPU_LAYERS else 0
+ 
+ 
+-def vram_is_tight(free_mib: Optional[int], total_mib: Optional[int]) -> bool:
++def vram_is_tight(
++    free_mib: Optional[int],
++    total_mib: Optional[int],
++    need_mib: Optional[int] = None,
++) -> bool:
+     if free_mib is None:
+         return False
++    if need_mib is not None:
++        return free_mib < need_mib
+     floor = _TIGHT_FREE_MIB
+     if total_mib:
+         floor = max(floor, int(total_mib * _TIGHT_FREE_FRACTION))
+@@ -1251,6 +1357,8 @@ class PromptUpsamplerSidecar:
+         # None = the 16k default.
+         self._context_tokens: Optional[int] = None
+         self._warming = False
++        # (server generation, pixels, time) of the last reading that left room for a picture.
++        self._roomy: Optional[tuple[int, int, float]] = None
+ 
+     @property
+     def loaded(self) -> bool:
+@@ -1389,7 +1497,10 @@ class PromptUpsamplerSidecar:
+ 
+         if _training_active() or _gpu_unowned():
+             return None
+-        if _accelerator_memory_mib(_resident_cuda_ordinal())[2] == "cpu":
++        if (
++            not torch_free.torch_absent()
++            and _accelerator_memory_mib(_resident_cuda_ordinal())[2] == "cpu"
++        ):
+             return None
+         try:
+             from core.inference.diffusion_engine_router import get_active_diffusion_engine
+@@ -1447,7 +1558,7 @@ class PromptUpsamplerSidecar:
+             overhead_mib = _overhead_mib(context_tokens),
+         )
+         split = not cpu_only and device == "cuda" and free_mib is not None and layers != 99
+-        if split and _GENERATE_NEEDS_FULL_OFFLOAD.get() and not _partial_offload_allowed():
++        if split and _caption_too_slow(layers):
+             raise UpsamplerUnavailableError(
+                 f"{Path(model).name} does not fit in the {free_mib} MiB the image model leaves free on the GPU "
+                 f"(-ngl {layers} of {_NUM_LAYERS}); a partly CPU caption takes minutes, so this render skips it. "
+@@ -1593,8 +1704,7 @@ class PromptUpsamplerSidecar:
+                 if (
+                     self.loaded
+                     and self._split_on_accelerator
+-                    and _GENERATE_NEEDS_FULL_OFFLOAD.get()
+-                    and not _partial_offload_allowed()
++                    and _caption_too_slow(self._gpu_layers)
+                 ):
+                     raise UpsamplerUnavailableError(
+                         f"the running server holds only -ngl {self._gpu_layers} of {_NUM_LAYERS} layers on the GPU; "
+@@ -1639,12 +1749,24 @@ class PromptUpsamplerSidecar:
+     def cancel_warm_start(self) -> bool:
+         return self._warming and self.cancel_pending_load()
+ 
+-    def release_if_tight(self) -> bool:
++    def release_if_tight(self, pixels: Optional[int] = None) -> bool:
+         if not self.holds_vram():
+             return False
+-        free_mib, total_mib, _device = _accelerator_memory_mib(self._gpu_ordinal)
+-        if not vram_is_tight(free_mib, total_mib):
+-            return False
++        if torch_free.torch_absent():
++            try:
++                cards = _cards_without_torch()
++            except Exception:  # noqa: BLE001
++                cards = None
++            need_mib = _picture_need_mib(pixels)
++            # Any card may draw the picture; an unreadable one counts as full.
++            free_mib, total_mib = min(cards or [(None, None)], key = lambda card: card[0] or 0)
++            if cards is not None and not any(vram_is_tight(*card, need_mib) for card in cards):
++                self._roomy = (self._generation, pixels or 0, time.monotonic())
++                return False
++        else:
++            free_mib, total_mib, _device = _accelerator_memory_mib(self._gpu_ordinal)
++            if not vram_is_tight(free_mib, total_mib):
++                return False
+         logger.info(
+             "flux3.prompt_upsampler: unloading after the call (free %s of %s MiB)",
+             free_mib,
+@@ -1653,6 +1775,27 @@ class PromptUpsamplerSidecar:
+         self.unload(wait = False)
+         return True
+ 
++    def make_room_for_render(self, pixels: int, cancel: threading.Event) -> None:
++        """Call with the render slot held: then no caption can start a new server."""
++        roomy = self._roomy
++        if (
++            roomy is not None
++            and roomy[0] == self._generation
++            and roomy[1] >= pixels
++            and time.monotonic() - roomy[2] < _ROOMY_SECONDS
++        ):
++            return
++        # release_if_tight leaves a server alone while it writes a caption.
++        if not self.release_if_tight(pixels):
++            return
++        while self.holds_vram() and not cancel.is_set():
++            if self._request_lock.acquire(timeout = 0.2):
++                try:
++                    self.release_if_tight(pixels)
++                finally:
++                    self._request_lock.release()
++                return
++
+     @property
+     def stop_epoch(self) -> int:
+         """Bumped by every blocking unload; a warm start from an older epoch never starts."""
+@@ -1783,7 +1926,9 @@ class PromptUpsamplerSidecar:
+                     context_tokens = self._context_tokens,
+                 )
+             # The same floor release_if_tight applies after a call.
+-            if vram_is_tight(int(free_mib + reclaim_mib - need_mib), total_mib):
++            if vram_is_tight(
++                int(free_mib + reclaim_mib - need_mib), total_mib, _picture_need_mib()
++            ):
+                 return "tight"
+             with self._lock:
+                 if self._load_cancel.is_set() or self._stopping or epoch != self._stop_epoch:
+@@ -1832,12 +1977,23 @@ def _footprint_mib(
+ 
+ def _cuda_device_count() -> int:
+     try:
++        if torch_free.torch_absent():
++            return len(_cards_without_torch() or ())
+         import torch
+         return torch.cuda.device_count() if torch.cuda.is_available() else 0
+     except Exception:  # noqa: BLE001
+         return 0
+ 
+ 
++def make_room_for_render(pixels: int, cancel: threading.Event) -> None:
++    if _sidecar is None or not torch_free.torch_absent():
++        return
++    try:
++        _sidecar.make_room_for_render(pixels, cancel)
++    except Exception as exc:  # noqa: BLE001 -- never fails the picture
++        logger.warning("flux3.prompt_upsampler: could not make room for the picture (%s)", exc)
++
++
+ def cancel_warm_start() -> bool:
+     """Never creates the sidecar or blocks."""
+     sidecar = _sidecar
+@@ -2198,6 +2354,7 @@ def enhance_for_generation(
+     enhance_prompt: Optional[bool],
+     reference_images: Optional[list] = None,
+     cancel_event: Optional[threading.Event] = None,
++    pixels: Optional[int] = None,
+ ) -> EnhanceOutcome:
+     """Raises only on cancel; a failed prompt stays as typed with a status."""
+     if not supports_family(family_name):
+@@ -2281,7 +2438,7 @@ def enhance_for_generation(
+     finally:
+         _GENERATE_NEEDS_FULL_OFFLOAD.reset(full_offload)
+         with suppress(Exception):
+-            sidecar.release_if_tight()
++            sidecar.release_if_tight(pixels)
+     if outcome.statuses and not outcome.captions:
+         outcome.status = next(iter(outcome.statuses.values()))
+     return outcome
+diff --git a/studio/backend/core/inference/h3_image_prompt_enhancer.py b/studio/backend/core/inference/h3_image_prompt_enhancer.py
+index 4ac5809f5ce..65cb38e33a7 100644
+--- a/studio/backend/core/inference/h3_image_prompt_enhancer.py
++++ b/studio/backend/core/inference/h3_image_prompt_enhancer.py
+@@ -196,29 +196,58 @@ def reference_size(
+     return (w, h), cover, (target_w, target_h)
+ 
+ 
+-def prepare_reference(image: Any) -> bytes:
+-    """Matches the template: EXIF-upright RGB, alpha dropped, area-resized to 4 MP, cropped to a multiple of 32."""
++def _area_resize(pixels: Any, height: int, width: int) -> Any:
++    """torch's "area" resize of an (H, W, C) array, for installs without PyTorch."""
+     import numpy as np
++
++    for axis, size in ((0, height), (1, width)):
++        length = pixels.shape[axis]
++        if length == size:
++            continue
++        first = np.arange(size) * length // size
++        end = -(-np.arange(1, size + 1) * length // size)
++        spread = [size if axis == a else 1 for a in range(3)]
++        total = 0
++        for step in range(int((end - first).max())):
++            inside = (first + step < end).reshape(spread)
++            total = (
++                total + np.take(pixels, np.minimum(first + step, length - 1), axis = axis) * inside
++            )
++        pixels = (total / (end - first).reshape(spread)).astype(np.float32)
++    return pixels
++
++
++def _torch_area_resize(pixels: Any, height: int, width: int) -> Any:
+     import torch
+     import torch.nn.functional as F
++
++    batch = torch.from_numpy(pixels).permute(2, 0, 1)[None]
++    return F.interpolate(batch, size = (height, width), mode = "area")[0].permute(1, 2, 0).numpy()
++
++
++def prepare_reference(image: Any) -> bytes:
++    """Matches the template: EXIF-upright RGB, alpha dropped, area-resized to 4 MP, cropped to a multiple of 32."""
++    import numpy as np
+     from PIL import Image, ImageOps
+ 
+     from .image_color import condition_srgb
++    from .torch_free import torch_absent
+ 
++    resize = _area_resize if torch_absent() else _torch_area_resize
+     orient = ImageOps.exif_transpose
+     if isinstance(image, str):
+         image = pup.decode_reference(image)
+         if h3_upload_orientation_enabled():
+             orient = exif_upright
+     image = condition_srgb(orient(image).convert("RGB"), in_place = True)
+-    pixels = torch.from_numpy(np.asarray(image, dtype = np.float32) / 255.0).permute(2, 0, 1)[None]
++    pixels = np.asarray(image, dtype = np.float32) / 255.0
+     (w, h), (cover_w, cover_h), (target_w, target_h) = reference_size(image.width, image.height)
+-    pixels = F.interpolate(pixels, size = (h, w), mode = "area")
++    pixels = resize(pixels, h, w)
+     if (cover_w, cover_h) != (w, h) or (target_w, target_h) != (w, h):
+-        pixels = F.interpolate(pixels, size = (cover_h, cover_w), mode = "area")
++        pixels = resize(pixels, cover_h, cover_w)
+         x0, y0 = (cover_w - target_w) // 2, (cover_h - target_h) // 2
+-        pixels = pixels[:, :, y0 : y0 + target_h, x0 : x0 + target_w]
+-    array = (pixels[0].permute(1, 2, 0).clamp(0, 1) * 255.0).numpy().astype(np.uint8)
++        pixels = pixels[y0 : y0 + target_h, x0 : x0 + target_w]
++    array = (pixels.clip(0, 1) * 255.0).astype(np.uint8)
+     buffer = io.BytesIO()
+     Image.fromarray(array).save(buffer, format = "PNG", compress_level = 1)
+     return buffer.getvalue()
+diff --git a/studio/backend/core/inference/mlx_diffusion_backend.py b/studio/backend/core/inference/mlx_diffusion_backend.py
+index 5eeba56c02a..da49a45e403 100644
+--- a/studio/backend/core/inference/mlx_diffusion_backend.py
++++ b/studio/backend/core/inference/mlx_diffusion_backend.py
+@@ -2093,6 +2093,9 @@ class MlxDiffusionBackend:
+                 self._active_generate_account = current_account_id()
+                 self._gen = _MlxGen(total_steps = steps * batch)
+             try:
++                from core.inference.flux3_prompt_upsampler import make_room_for_render
++
++                make_room_for_render(w * h, cancel)
+                 runtime = self._rt()
+                 self._apply_loras(runtime, state, specs, cancel)
+                 cfg = float(guidance or 0.0) if runtime.supports_guidance(state.model) else None
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 75fdf9d9bde..da9f44f7c36 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -3891,7 +3891,11 @@ def _shared_gpu_flags(
+ 
+ 
+ def _shared_gpu_vae_tile(
+-    files: Any, binary: Optional[str], family: Optional[str], ordinal: Optional[int]
++    files: Any,
++    binary: Optional[str],
++    family: Optional[str],
++    ordinal: Optional[int],
++    free_mib: Optional[int] = None,
+ ) -> tuple[str, ...]:
+     try:
+         from core.inference.diffusion_memory import shared_gpu_room_mib
+@@ -3899,7 +3903,9 @@ def _shared_gpu_vae_tile(
+ 
+         encoders = sum(file_mib(getattr(files, f, None)) for f in TEXT_ENCODER_FIELDS)
+         vae = file_mib(getattr(files, "vae", None))
+-        room = shared_gpu_room_mib(file_mib(files.diffusion_model) + vae, encoders, ordinal)
++        room = shared_gpu_room_mib(
++            file_mib(files.diffusion_model) + vae, encoders, ordinal, free_mib
++        )
+         if room is None or not sd_cpp_args_mod.sd_cpp_vae_tile_size_in_pixels(binary):
+             return ()
+         tile = sd_cpp_args_mod.gpu_vae_tile_size(
+@@ -3911,6 +3917,53 @@ def _shared_gpu_vae_tile(
+     return ("--vae-tiling", "--vae-tile-size", str(tile or sd_cpp_args_mod.VAE_SMALL_TILE))
+ 
+ 
++def _vulkan_chip_flags(
++    offload: tuple[str, ...],
++    files: Any,
++    binary: Optional[str],
++    device: Optional[str],
++    cancel_event: threading.Event,
++    family: Optional[str],
++) -> tuple[str, ...]:
++    """``_shared_gpu_flags`` for a Radeon in the processor that only the Vulkan engine drives. The offload keeps a
++    copy of the weights in RAM beside the GPU's, which is the same memory here. Empty keeps the offload."""
++    from core.inference.diffusion_memory import _user_budget_reserve_mib, small_windows_radeon_pc
++    from core.inference.sd_cpp_multigpu import file_mib
++    from core.inference.video_minimax_h3 import vulkan_device_is_amd
++
++    if (
++        device != "vulkan"
++        or offload[:2] != ("--offload-to-cpu", "--clip-on-cpu")
++        or not sd_cpp_args_mod.sd_cpp_supports_flag(binary, "--params-backend")
++    ):
++        return ()
++    if sys.platform == "win32":
++        spare = _settled_host_spare_mib(files, cancel_event) if small_windows_radeon_pc() else None
++        if spare is None or spare < 0:
++            return ()  # Other PCs are not measured; weights that do not fit are mapped, as before.
++        flags = _SHARED_GPU_FLAGS
++    else:
++        flags = _SHARED_GPU_FLAGS + ("--mmap",)
++        if not sd_cpp_args_mod.gpu_offload_maps_weights(binary, flags):
++            return ()
++        spare = _settled_host_spare_mib(files, cancel_event, _SHARED_GPU_COMPUTE_MIB)
++        if spare is None or spare >= _SHARED_GPU_COMPUTE_MIB:
++            return ()
++    row = _vulkan_card_row(binary)
++    if row is None or not row.get("is_igpu") or not vulkan_device_is_amd(row.get("name")):
++        return ()
++    free = int(row["free_mib"])
++    on_chip = file_mib(files.diffusion_model) + file_mib(getattr(files, "vae", None))
++    if on_chip > free or _user_budget_reserve_mib(free) > 0:
++        return ()
++    logger.info(
++        "sd_cpp.placement: the GPU shares the RAM and %s MiB stay free beside all weights; no second copy of them",
++        spare,
++    )
++    tile = _shared_gpu_vae_tile(files, binary, family, None, free)
++    return flags + (sd_cpp_args_mod.LEGACY_DIFFUSION_FA,) + tile
++
++
+ def _with_mmap_when_ram_short(
+     offload: Any,
+     files: Any,
+@@ -3919,6 +3972,7 @@ def _with_mmap_when_ram_short(
+     cancel_event: threading.Event,
+     family: Optional[str] = None,
+     ordinal: Optional[int] = None,
++    automatic: bool = False,
+ ) -> tuple[str, ...]:
+     """Call once the old model is gone, so the RAM reading sees the memory it freed."""
+     flags = tuple(offload or ())
+@@ -3926,6 +3980,10 @@ def _with_mmap_when_ram_short(
+         return _shared_gpu_flags(files, binary, device, cancel_event, family, ordinal)
+     if device == "cpu" or "--offload-to-cpu" not in flags or "--mmap" in flags:
+         return flags
++    if automatic:
++        shared = _vulkan_chip_flags(flags, files, binary, device, cancel_event, family)
++        if shared:
++            return shared
+     if not sd_cpp_args_mod.gpu_offload_maps_weights(binary, flags):
+         return flags
+     spare = _settled_host_spare_mib(files, cancel_event)
+@@ -5152,6 +5210,10 @@ class SdCppDiffusionBackend:
+             if sd_cpp_args_mod.forces_cpu_backend(device):
+                 device = "cpu"
+             torch_device = device
++            automatic_memory = not cpu_offload and (memory_mode or "").strip().lower() in (
++                "",
++                "auto",
++            )
+             selected_ordinal = gpu_ordinal
+ 
+             def _running() -> tuple[Optional[str], Optional[str]]:
+@@ -5180,12 +5242,7 @@ class SdCppDiffusionBackend:
+                     return placed, ()
+                 read = functools.lru_cache(maxsize = None)(_vulkan_card_row)
+                 # Through CUDA the copies cost too little time to hold the card's memory for them.
+-                automatic = (
+-                    unmeasured
+-                    and klass == "vulkan"
+-                    and not cpu_offload
+-                    and (memory_mode or "").strip().lower() in ("", "auto")
+-                )
++                automatic = unmeasured and klass == "vulkan" and automatic_memory
+                 if automatic and _igpu_reserved_holds_model(files, binary, read):
+                     return placed, _IGPU_RESIDENT_FLAGS
+                 if unmeasured and klass == "cuda" and gpu_ordinal is None:
+@@ -5404,6 +5461,7 @@ class SdCppDiffusionBackend:
+                         cancel_event,
+                         fam.name,
+                         _ordinal(),
++                        automatic_memory,
+                     )
+                     try:
+                         server_offload = _offload_with_device_pin_impl(
+@@ -5494,6 +5552,7 @@ class SdCppDiffusionBackend:
+                         cancel_event,
+                         fam.name,
+                         _ordinal(),
++                        automatic_memory,
+                     )
+                 committed_offload_flags = tuple(
+                     _offload_with_device_pin_impl(
+@@ -6382,6 +6441,10 @@ class SdCppDiffusionBackend:
+                     )
+                     # sd.cpp reports base and Hires schedules with separate denominators.
+                     self._gen = _batch_gen((int(steps), int(hires_plan.refine_steps)), batch_size)
++                from core.inference.flux3_prompt_upsampler import make_room_for_render
++
++                drawn = hires_plan.target if hires_plan is not None else (width, height)
++                make_room_for_render(int(drawn[0]) * int(drawn[1]), cancel)
+                 if seed is None:
+                     seed = int.from_bytes(os.urandom(6), "big") & ((1 << 53) - 1)
+                 else:
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 3b4499130be..0b6e4c60939 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -60727,6 +60727,7 @@ async def _enhance_generate_prompts(
+                 family_name = family,
+                 enhance_prompt = request.enhance_prompt,
+                 reference_images = references or None,
++                pixels = request.width * request.height,
+             )
+     except pup.UpsamplerCancelledError:
+         raise HTTPException(status_code = 409, detail = DIFFUSION_CANCELLED_MSG)
+diff --git a/studio/backend/tests/test_flux3_prompt_upsampler.py b/studio/backend/tests/test_flux3_prompt_upsampler.py
+index 547fb0166dd..16c854a1e21 100644
+--- a/studio/backend/tests/test_flux3_prompt_upsampler.py
++++ b/studio/backend/tests/test_flux3_prompt_upsampler.py
+@@ -271,7 +271,7 @@ class _FakeSidecar:
+             raise self.error
+         return self.reply(payload) if callable(self.reply) else self.reply
+ 
+-    def release_if_tight(self):
++    def release_if_tight(self, pixels = None):
+         return False
+ 
+ 
+@@ -340,7 +340,9 @@ def test_empty_caption_falls_back(runnable):
+ 
+ def test_a_stopped_enhancement_still_releases_a_tight_server(runnable, monkeypatch):
+     released = []
+-    monkeypatch.setattr(runnable, "release_if_tight", lambda: released.append(True) or True)
++    monkeypatch.setattr(
++        runnable, "release_if_tight", lambda _pixels = None: released.append(True) or True
++    )
+     runnable.error = pup.UpsamplerCancelledError("Cancelled.")
+     with pytest.raises(pup.UpsamplerCancelledError):
+         pup.enhance_for_generation(["a"], family_name = "flux.3-klein", enhance_prompt = None)
+diff --git a/studio/backend/tests/test_h3_image_prompt_enhancer.py b/studio/backend/tests/test_h3_image_prompt_enhancer.py
+index 0e6eba6d116..69c0d194957 100644
+--- a/studio/backend/tests/test_h3_image_prompt_enhancer.py
++++ b/studio/backend/tests/test_h3_image_prompt_enhancer.py
+@@ -7,6 +7,7 @@ import base64
+ import hashlib
+ import io
+ import json
++import sys
+ import threading
+ 
+ import pytest
+@@ -211,7 +212,7 @@ class _FakeSidecar:
+             raise self.error
+         return self.reply(payload) if callable(self.reply) else self.reply
+ 
+-    def release_if_tight(self):
++    def release_if_tight(self, pixels = None):
+         return False
+ 
+ 
+@@ -271,6 +272,44 @@ def test_edit_sends_the_references_with_the_projector(monkeypatch):
+     assert call["payload"]["max_tokens"] == 8196
+ 
+ 
++def test_an_edit_is_enhanced_without_pytorch(monkeypatch):
++    from PIL import Image
++
++    monkeypatch.setitem(sys.modules, "torch", None)
++    sidecar = _runnable(monkeypatch, _FakeSidecar(_echo))
++    out = pup.enhance_for_generation(
++        ["swap the hat"],
++        family_name = H3,
++        enhance_prompt = None,
++        reference_images = [_png_url((300, 200))],
++    )
++    assert out.status == "applied" and out.encoded("swap the hat") == "Caption for swap the hat"
++    photo = sidecar.calls[-1]["payload"]["messages"][1]["content"][0]["image_url"]["url"]
++    sent = Image.open(io.BytesIO(base64.b64decode(photo.partition(",")[2])))
++    assert sent.size == h3pe.reference_size(300, 200)[2] and sent.getpixel((9, 9)) == (10, 20, 30)
++
++
++@pytest.mark.parametrize(
++    "size", [(300, 200), (1024, 1024), (2048, 2048), (2500, 1700), (601, 2400)]
++)
++def test_the_photo_is_the_same_without_pytorch(monkeypatch, size):
++    import numpy as np
++    from PIL import Image
++
++    pytest.importorskip("torch")
++    noise = np.random.default_rng(3).integers(0, 256, (size[1], size[0], 3), dtype = np.uint8)
++    image = Image.fromarray(noise)
++
++    def _pixels():
++        return np.asarray(Image.open(io.BytesIO(h3pe.prepare_reference(image)))).astype(int)
++
++    full = _pixels()
++    monkeypatch.setitem(sys.modules, "torch", None)
++    light = _pixels()
++    # A mean that lands on a whole level can fall on either side of it.
++    assert full.shape == light.shape and abs(full - light).max() <= 1
++
++
+ def test_a_repeated_edit_skips_the_resizes_and_the_generation(monkeypatch):
+     sidecar = _runnable(monkeypatch, _FakeSidecar(_echo))
+     prepared = []
+diff --git a/studio/backend/tests/test_prompt_enhancer_card_without_torch.py b/studio/backend/tests/test_prompt_enhancer_card_without_torch.py
+new file mode 100644
+index 00000000000..1563ee8fd63
+--- /dev/null
++++ b/studio/backend/tests/test_prompt_enhancer_card_without_torch.py
+@@ -0,0 +1,334 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import sys
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++from core.inference import (
++    diffusion_engine_router,
++    diffusion_memory,
++    flux3_prompt_upsampler as pup,
++    gpu_arbiter,
++    llama_cpp,
++    media_keepwarm,
++    sd_cpp_args,
++    stt_mtmd_sidecar,
++    stt_sidecar,
++)
++from core.inference.llama_cpp import LlamaCppBackend
++from utils import process_lifetime
++from utils.hardware import hardware
++
++from ._sparse_file import extend_sparse
++
++BINARY = "/x/llama-server"
++ENHANCER_MIB = 5690 + 270
++
++
++class _Process:
++    pid = 4242
++
++    def poll(self):
++        return None
++
++    def terminate(self):
++        pass
++
++
++def _file(folder, name, mib):
++    path = folder / name
++    with open(path, "wb") as handle:
++        extend_sparse(handle, mib << 20)
++    return str(path)
++
++
++@pytest.fixture
++def host(monkeypatch, tmp_path):
++    monkeypatch.setitem(sys.modules, "torch", None)
++    for name in ("LLAMA_ARG_DEVICE", "LLAMA_ARG_MAIN_GPU", "GGML_VK_VISIBLE_DEVICES"):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.delenv(pup.ENV_ALLOW_PARTIAL_OFFLOAD, raising = False)
++    state = SimpleNamespace(
++        cards = [], vulkan = False, cpu_build = False, inventory = True, mac = None, argv = []
++    )
++    state.model = _file(tmp_path, "pup.gguf", 5690)
++    files = SimpleNamespace(
++        diffusion_model = _file(tmp_path, "klein.gguf", 3497),
++        llm = _file(tmp_path, "encoder.gguf", 4090),
++        vae = _file(tmp_path, "vae.safetensors", 160),
++    )
++    state.media = SimpleNamespace(
++        mode = "server",
++        files = files,
++        offload_flags = ("--offload-to-cpu",),
++        server = SimpleNamespace(is_alive = lambda: True, weights_read = True, weights_on_device = None),
++    )
++    engine = SimpleNamespace(_state = state.media, _generate_lock = threading.Lock(), _loading = None)
++    monkeypatch.setattr(diffusion_engine_router, "get_active_diffusion_engine", lambda: engine)
++    monkeypatch.setitem(media_keepwarm._ENGINES, gpu_arbiter.DIFFUSION, lambda: engine)
++    monkeypatch.setattr(gpu_arbiter, "_owner", gpu_arbiter.DIFFUSION)
++
++    def _held():
++        return ENHANCER_MIB if state.sidecar.loaded else 0
++
++    def _rows(binary = None, *, for_llama_server = False):
++        return [(i, free - _held(), total) for i, (total, free) in enumerate(state.cards)]
++
++    def _probe(binary = None):
++        return [
++            {"index": i, "free_mib": free, "is_igpu": not total, "total_mib": total, "name": "GPU"}
++            for i, (total, free) in enumerate(state.cards)
++        ]
++
++    monkeypatch.setattr(pup, "find_llama_server_binary", lambda: BINARY)
++    monkeypatch.setattr(LlamaCppBackend, "_get_gpu_memory", staticmethod(_rows))
++    monkeypatch.setattr(LlamaCppBackend, "_run_vulkan_probe", staticmethod(_probe))
++    monkeypatch.setattr(
++        LlamaCppBackend, "_is_vulkan_backend", staticmethod(lambda binary = None: state.vulkan)
++    )
++    monkeypatch.setattr(
++        LlamaCppBackend,
++        "_build_cannot_use_gpu",
++        staticmethod(lambda binary = None: state.cpu_build),
++    )
++    monkeypatch.setattr(
++        LlamaCppBackend, "_igpu_backed_usable_mib", staticmethod(lambda mib, avail_mib = None: mib)
++    )
++    monkeypatch.setattr(llama_cpp, "_windows_amd_others_bytes", lambda card_bytes = None: None)
++    monkeypatch.setattr(
++        hardware,
++        "get_physical_gpu_inventory",
++        lambda **_kw: {"devices": [{"name": "GPU"}] if state.inventory else [], "unknown": False},
++    )
++    monkeypatch.setattr(sd_cpp_args, "apple_silicon_machine", lambda: state.mac is not None)
++    monkeypatch.setattr(sd_cpp_args, "metal_is_paravirtual", lambda: False)
++    monkeypatch.setattr(
++        diffusion_memory,
++        "_system_memory_mib",
++        lambda: (state.mac[0], state.mac[1] - _held()) if state.mac else (65536, 32768),
++    )
++    monkeypatch.setattr(stt_sidecar, "_training_active", lambda: False)
++    monkeypatch.setattr(stt_mtmd_sidecar, "_llama_server_child_env", lambda _binary: {})
++    monkeypatch.setattr(stt_mtmd_sidecar, "_reap", lambda _process: None)
++    monkeypatch.setattr(llama_cpp, "_llama_server_api_key_enabled", lambda: False)
++    monkeypatch.setattr(llama_cpp, "keep_vulkan_kernels", lambda *_a, **_k: None)
++    monkeypatch.setattr(process_lifetime, "is_process_shutting_down", lambda: False)
++    monkeypatch.setattr(process_lifetime, "spawn_on_lifetime_thread", lambda start: start())
++    monkeypatch.setattr(process_lifetime, "adopt_pid", lambda _pid: None)
++    monkeypatch.setattr(pup, "full_speed_without_window", lambda _process: None)
++    monkeypatch.setattr(pup, "_wait_for_server", lambda *_a: True)
++    monkeypatch.setattr(pup, "_server_has_penalize_prompt", lambda *_a: False)
++    monkeypatch.setattr(
++        pup.subprocess, "Popen", lambda cmd, **_kw: state.argv.append(cmd) or _Process()
++    )
++    pup._vulkan_rows_memo.clear()
++    state.sidecar = pup.PromptUpsamplerSidecar(keep_alive_seconds = 0)
++    state.warm = lambda: state.sidecar.warm(binary = BINARY, model = state.model, mmproj = None)
++    yield state
++    pup._vulkan_rows_memo.clear()
++
++
++def _enhance(host, side = 1024):
++    token = pup._GENERATE_NEEDS_FULL_OFFLOAD.set(True)
++    try:
++        host.sidecar._launch(BINARY, host.model, None)
++    except pup.UpsamplerUnavailableError:
++        return None, host.sidecar.loaded
++    finally:
++        pup._GENERATE_NEEDS_FULL_OFFLOAD.reset(token)
++    layers = host.sidecar.gpu_layers
++    host.sidecar.release_if_tight(side * side)
++    return layers, host.sidecar.loaded
++
++
++@pytest.mark.parametrize("vulkan", [False, True], ids = ["cuda", "vulkan"])
++@pytest.mark.parametrize(
++    "total, free, layers, stays, warm",
++    [
++        (8, 7, 99, False, "tight"),
++        (8, 6, 31, False, "tight"),
++        (12, 10, 99, False, "tight"),
++        (12, 11, 99, True, "tight"),
++        (16, 15, 99, True, "started"),
++        (24, 23, 99, True, "started"),
++        (32, 31, 99, True, "started"),
++        (24, 4, None, False, "tight"),
++    ],
++)
++def test_one_card(host, vulkan, total, free, layers, stays, warm):
++    host.vulkan, host.cards = vulkan, [(total * 1024, free * 1024)]
++    assert host.warm() == warm
++    host.sidecar.unload()
++    assert _enhance(host) == (layers, stays)
++
++
++def test_a_larger_picture_model_needs_more_room(host, tmp_path):
++    host.cards = [(20 * 1024, 18 * 1024)]
++    host.media.files.diffusion_model = _file(tmp_path, "h3.gguf", 12132)
++    assert _enhance(host) == (99, False)
++    host.media.files.diffusion_model = _file(tmp_path, "small.gguf", 1000)
++    host.media.files.llm = _file(tmp_path, "large.gguf", 15000)
++    assert _enhance(host) == (99, False)
++    host.media.offload_flags = ("--offload-to-cpu", "--clip-on-cpu")
++    assert _enhance(host) == (99, True)
++    host.media.files.diffusion_model = str(tmp_path / "h3.gguf")
++    host.media.offload_flags = ()
++    assert _enhance(host) == (99, True)
++    host.media.server.weights_read = False
++    host.sidecar.unload()
++    assert _enhance(host) == (99, False)
++
++
++def test_a_larger_picture_needs_more_room(host):
++    host.cards = [(24 * 1024, 21 * 1024)]
++    assert _enhance(host, 1024) == (99, True)
++    assert _enhance(host, 2048) == (99, False)
++    host.cards = [(32 * 1024, 31 * 1024)]
++    assert _enhance(host, 2048) == (99, True)
++
++
++@pytest.mark.parametrize("vulkan", [False, True], ids = ["cuda", "vulkan"])
++def test_an_unreadable_card_counts_as_full(host, vulkan):
++    host.vulkan = vulkan
++    assert host.warm() in ("memory", "placement") and not host.argv
++    assert _enhance(host) == (99, False)
++
++
++def test_the_processor_keeps_the_server(host):
++    host.cpu_build = True
++    assert host.warm() == "memory"
++    assert _enhance(host) == (0, True)
++    host.cpu_build, host.inventory = False, False
++    host.sidecar.unload()
++    assert _enhance(host) == (0, True)
++
++
++def test_a_chip_that_shares_the_ram(host):
++    host.vulkan, host.cards = True, [(0, 10 * 1024)]
++    assert _enhance(host) == (99, False)
++    host.cards = [(0, 40 * 1024)]
++    assert host.warm() == "started" and _enhance(host) == (99, True)
++    host.sidecar.unload()
++    host.cards = [(0, 40 * 1024), (12 * 1024, 10 * 1024)]
++    assert _enhance(host) == (99, False)
++
++
++def test_two_cards_share_the_enhancer(host):
++    host.cards = [(12 * 1024, 7 * 1024), (12 * 1024, 7 * 1024)]
++    assert host.warm() == "placement"
++    assert _enhance(host) == (99, False)
++
++
++@pytest.mark.parametrize(
++    "ram, free, stays, warm",
++    [(16, 10, False, "tight"), (24, 17, True, "started"), (64, 50, True, "started")],
++)
++def test_mac(host, ram, free, stays, warm):
++    host.mac = (ram * 1024, free * 1024)
++    assert host.warm() == warm
++    host.sidecar.unload()
++    assert _enhance(host) == (99, stays)
++
++
++@pytest.mark.parametrize("total", [0, 16 * 1024], ids = ["ryzen", "card"])
++def test_windows_counts_what_other_programs_hold_on_a_radeon(host, monkeypatch, total):
++    host.vulkan, host.cards = True, [(total, 15 * 1024)]
++    held, asked = 12 * 1024**3, []
++    monkeypatch.setattr(
++        llama_cpp, "_windows_amd_others_bytes", lambda card = None: asked.append(card) or held
++    )
++    assert _enhance(host) == (None, False)
++    assert set(asked) == {total << 20 or None}
++
++
++def test_with_pytorch_nothing_is_asked(host, monkeypatch):
++    from core.inference import torch_free
++
++    monkeypatch.setattr(torch_free, "torch_absent", lambda: False)
++    monkeypatch.setattr(
++        LlamaCppBackend, "_get_gpu_memory", staticmethod(lambda *_a, **_k: pytest.fail("asked"))
++    )
++    monkeypatch.setattr(pup, "_accelerator_memory_mib", lambda _card = None: (7000, 16384, "cuda"))
++    host.sidecar._process, host.sidecar._gpu_layers = _Process(), 99
++    assert host.sidecar.release_if_tight() is False
++
++
++def _start_caption(host, monkeypatch):
++    writing, done = threading.Event(), threading.Event()
++
++    def _post(*_a, **_k):
++        writing.set()
++        assert done.wait(10)
++        return "caption"
++
++    monkeypatch.setattr(pup, "_post_chat", _post)
++    monkeypatch.setattr(pup, "_sidecar", host.sidecar)
++    other = threading.Thread(
++        target = host.sidecar.generate,
++        args = ({},),
++        kwargs = {"binary": BINARY, "model": host.model, "mmproj": None},
++        daemon = True,
++    )
++    other.start()
++    assert writing.wait(10)
++    return other, done
++
++
++def test_a_picture_waits_for_the_caption_of_another_run(host, monkeypatch):
++    host.cards = [(8 * 1024, 7 * 1024)]
++    other, done = _start_caption(host, monkeypatch)
++    host.sidecar.release_if_tight(1024 * 1024)
++    assert host.sidecar.loaded
++    render = threading.Thread(
++        target = pup.make_room_for_render, args = (1024 * 1024, threading.Event()), daemon = True
++    )
++    render.start()
++    render.join(0.5)
++    assert render.is_alive() and host.sidecar.loaded
++    done.set()
++    render.join(10)
++    other.join(10)
++    assert not render.is_alive() and not host.sidecar.loaded
++
++
++def test_stop_ends_the_wait_for_another_caption(host, monkeypatch):
++    host.cards = [(8 * 1024, 7 * 1024)]
++    other, done = _start_caption(host, monkeypatch)
++    stop = threading.Event()
++    render = threading.Thread(
++        target = pup.make_room_for_render, args = (1024 * 1024, stop), daemon = True
++    )
++    render.start()
++    stop.set()
++    render.join(5)
++    assert not render.is_alive() and host.sidecar.loaded
++    done.set()
++    other.join(10)
++
++
++def test_with_room_a_picture_is_drawn_beside_another_caption(host, monkeypatch):
++    host.cards = [(24 * 1024, 23 * 1024)]
++    other, done = _start_caption(host, monkeypatch)
++    pup.make_room_for_render(1024 * 1024, threading.Event())
++    assert other.is_alive() and host.sidecar.loaded
++    asked = []
++    monkeypatch.setattr(pup, "_cards_without_torch", lambda: asked.append(1) or [(20000, 24576)])
++    pup.make_room_for_render(1024 * 1024, threading.Event())
++    assert not asked
++    pup.make_room_for_render(2048 * 2048, threading.Event())
++    assert asked
++    done.set()
++    other.join(10)
++
++
++def test_with_pytorch_the_render_asks_nothing(host, monkeypatch):
++    from core.inference import torch_free
++
++    monkeypatch.setattr(torch_free, "torch_absent", lambda: False)
++    monkeypatch.setattr(pup, "_sidecar", SimpleNamespace())
++    pup.make_room_for_render(1024 * 1024, threading.Event())
+diff --git a/studio/backend/tests/test_sd_cpp_backend.py b/studio/backend/tests/test_sd_cpp_backend.py
+index 53df4728823..b52b59e4402 100644
+--- a/studio/backend/tests/test_sd_cpp_backend.py
++++ b/studio/backend/tests/test_sd_cpp_backend.py
+@@ -2676,6 +2676,28 @@ def _start(shift, share):
+     return shift * share / (1 + (shift - 1) * share)
+ 
+ 
++def test_the_prompt_enhancer_makes_room_for_the_size_that_is_drawn(monkeypatch):
++    from core.inference import diffusion_hires, flux3_prompt_upsampler as pup
++
++    asked = []
++    monkeypatch.setattr(pup, "make_room_for_render", lambda pixels, _cancel: asked.append(pixels))
++    b, server = _redraw_backend("flux.3-klein")
++    b.generate(prompt = "x", steps = 4, seed = 1, init_image = _RED, upscale = 2.0)
++    sent = server.payloads[-1]
++    assert asked == [sent["width"] * sent["height"]]
++    # Hires fix draws the target, not the requested base.
++    plan = types.SimpleNamespace(target = (1536, 1536), refine_steps = 4)
++    monkeypatch.setattr(diffusion_hires, "plan_sd_cpp", lambda *_a, **_k: plan)
++
++    def _drawn(*_a, **_k):
++        raise RuntimeError("drawn")
++
++    monkeypatch.setattr(b, "_generate_server", _drawn)
++    with pytest.raises(RuntimeError, match = "drawn"):
++        b.generate(prompt = "x", steps = 4, seed = 1, width = 1024, height = 1024, hires = object())
++    assert asked[1:] == [1536 * 1536]
++
++
+ @pytest.mark.parametrize("steps", [1, 4, 8, 16, 28, 50])
+ def test_native_upscale_with_flux3_klein_starts_where_z_image_starts(steps):
+     b, server = _redraw_backend("flux.3-klein")
+diff --git a/studio/backend/tests/test_small_radeon_pc_without_torch.py b/studio/backend/tests/test_small_radeon_pc_without_torch.py
+new file mode 100644
+index 00000000000..781a4206e96
+--- /dev/null
++++ b/studio/backend/tests/test_small_radeon_pc_without_torch.py
+@@ -0,0 +1,213 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++from __future__ import annotations
++
++import sys
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++from core.inference import (
++    diffusion_device,
++    diffusion_engine_router as router,
++    diffusion_families,
++    diffusion_memory as dm,
++    diffusion_small_host,
++    sd_cpp_args,
++    sd_cpp_backend,
++    sd_cpp_multigpu,
++    torch_free,
++)
++from utils.hardware import hardware
++
++CHIP = {"name": "AMD Radeon 780M Graphics", "gfx": "gfx1103", "dedicated_memory_bytes": 512 << 20}
++CARD = {"name": "AMD Radeon RX 6400", "gfx": "gfx1034", "dedicated_memory_bytes": 4 << 30}
++ARC = {"name": "Intel(R) Arc(TM) A380 Graphics", "dedicated_memory_bytes": 6 << 30}
++OFFLOAD = ("--offload-to-cpu", "--clip-on-cpu", "--diffusion-fa", "--vae-tiling")
++ON_THE_CHIP = ("--clip-on-cpu", "--params-backend", "te=cpu", "--diffusion-fa")
++
++
++@pytest.fixture
++def pc(monkeypatch):
++    def make(
++        ram_gb = 15.2,
++        amd = (CHIP,),
++        intel = (),
++        engine = "vulkan",
++        platform = "win32",
++    ):
++        for module in (dm, sd_cpp_backend):
++            monkeypatch.setattr(
++                module, "sys", SimpleNamespace(platform = platform, modules = sys.modules)
++            )
++        monkeypatch.setattr(
++            dm, "_system_memory_mib", lambda: (int(ram_gb * 1024), int(ram_gb * 700))
++        )
++        monkeypatch.setattr(router, "image_install_accelerator", lambda _backend: engine)
++        rows = {hardware._AMD_PCI_VENDOR_ID: amd, hardware._INTEL_PCI_VENDOR_ID: intel}
++        monkeypatch.setattr(
++            hardware,
++            "_windows_amd_adapter_records_by_luid",
++            lambda vendor, **_k: None if rows[vendor] is None else dict(enumerate(rows[vendor])),
++        )
++
++    monkeypatch.setitem(sys.modules, "torch", None)
++    monkeypatch.setattr(torch_free, "_torch_spec", lambda: None)
++    monkeypatch.setattr(
++        diffusion_device,
++        "resolve_diffusion_device_target",
++        lambda *_a, **_k: SimpleNamespace(device = "cpu", backend = "cpu"),
++    )
++    monkeypatch.delenv(diffusion_families.SD_CPP_TEXT_ENCODER_QUANT_ENV, raising = False)
++    return make
++
++
++@pytest.mark.parametrize(
++    "small, host",
++    [
++        (True, {}),
++        (True, {"amd": ({"name": "AMD Radeon(TM) Graphics"},)}),
++        (False, {"ram_gb": 31.2}),
++        (False, {"ram_gb": 12, "amd": ({**CHIP, "dedicated_memory_bytes": 16 << 30},)}),
++        (False, {"amd": (CARD,)}),
++        (False, {"amd": (CHIP, CARD)}),
++        (False, {"intel": (ARC,)}),
++        (False, {"amd": (), "intel": (ARC,)}),
++        (False, {"amd": None}),
++        (False, {"intel": None}),
++        (False, {"engine": "cuda"}),
++        (False, {"engine": "cpu"}),
++        (False, {"platform": "linux"}),
++    ],
++)
++def test_a_16_gb_radeon_pc_gets_the_small_text_encoder(pc, small, host):
++    pc(**host)
++    assert dm.small_windows_radeon_pc() is small
++    assert diffusion_families.sd_cpp_text_encoder_quant() == ("Q4_K_M" if small else None)
++
++
++@pytest.mark.parametrize("vulkan, last", [(True, ("Q8_0", "BF16")), (False, ("Q8_0",))])
++def test_offline_the_large_encoder_already_on_disk_still_loads(pc, monkeypatch, vulkan, last):
++    pc()
++    if not vulkan:
++        monkeypatch.setattr(dm, "small_windows_radeon_pc", lambda: True)
++        monkeypatch.setattr(dm, "vulkan_radeon_chip_dedicated_mib", lambda: None)
++    names = diffusion_families.sd_cpp_text_encoder_cached_alternatives(
++        "unsloth/Qwen3-4B-GGUF", "Qwen3-4B-Q4_K_M.gguf", "llm"
++    )
++    assert names == tuple(f"Qwen3-4B-{tag}.gguf" for tag in last)
++
++
++@pytest.mark.parametrize("host", [{"amd": ()}, {"intel": (ARC,)}, {"amd": (CHIP, CARD)}])
++def test_other_pcs_answer_from_the_adapter_list_alone(pc, monkeypatch, host):
++    pc(**host)
++    asked = []
++    monkeypatch.setattr(
++        diffusion_device, "resolve_diffusion_device_target", lambda: asked.append("torch")
++    )
++    monkeypatch.setattr(router, "image_install_accelerator", lambda _b: asked.append("cards"))
++    assert dm.small_windows_radeon_pc() is False
++    assert asked == []
++
++
++def test_a_failed_reading_keeps_the_plan(pc, monkeypatch):
++    pc()
++
++    def fails(_backend):
++        raise OSError("no driver")
++
++    monkeypatch.setattr(router, "image_install_accelerator", fails)
++    assert dm.small_windows_radeon_pc() is False
++
++
++def test_a_pytorch_that_is_not_imported_yet_keeps_the_plan(pc, monkeypatch):
++    pc()
++    monkeypatch.delitem(sys.modules, "torch")
++    monkeypatch.setattr(torch_free, "_torch_spec", lambda: object())
++    assert dm.small_windows_radeon_pc() is False
++
++
++@pytest.fixture
++def load(pc, monkeypatch):
++    sizes = {"diffusion_model": 2484, "llm": 2382, "vae": 160}
++    monkeypatch.setattr(sd_cpp_multigpu, "file_mib", lambda path: sizes.get(path, 0))
++    monkeypatch.setattr(sd_cpp_backend, "_RAM_SETTLE_S", 0.0)
++    monkeypatch.setattr(sd_cpp_args, "sd_cpp_supports_flag", lambda *_a: True)
++    monkeypatch.setattr(sd_cpp_args, "sd_cpp_vae_tile_size_in_pixels", lambda _binary: True)
++    monkeypatch.setattr(sd_cpp_args, "whole_vae_tiles", lambda *_a: ())
++    monkeypatch.setattr(sd_cpp_args, "gpu_offload_maps_weights", lambda *_a: True)
++    monkeypatch.setattr(diffusion_small_host, "host_commit_mib", lambda: None)
++    monkeypatch.setattr(dm, "_apu_dedicated_mib", 0)
++
++    def flags(
++        ram = 11_500,
++        chip = 7_700,
++        offload = OFFLOAD,
++        automatic = True,
++        row = None,
++        **host,
++    ):
++        pc(**host)
++        monkeypatch.setattr(diffusion_small_host, "host_ram_mib", lambda: (15_564, ram))
++        monkeypatch.setattr(dm, "_available_system_memory_mib", lambda: ram)
++        row = {"free_mib": chip, "is_igpu": True, "name": CHIP["name"], **(row or {})}
++        monkeypatch.setattr(sd_cpp_backend, "_vulkan_card_row", lambda _binary: row)
++        return sd_cpp_backend._with_mmap_when_ram_short(
++            offload,
++            sd_cpp_args.SdCppModelFiles(**{k: k for k in sizes}),
++            "/x/sd-server",
++            "vulkan",
++            threading.Event(),
++            "flux.2-klein",
++            automatic = automatic,
++        )
++
++    return flags
++
++
++@pytest.mark.parametrize(
++    "tile, host",
++    [
++        ("768", {}),
++        ("512", {"chip": 5_000}),
++        ("512", {"ram": 8_500}),
++        ("256", {"chip": 3_500}),
++        ("1024", {"ram": 14_000, "chip": 12_000}),
++    ],
++)
++def test_the_weights_have_no_second_copy_in_ram(load, tile, host):
++    assert load(**host) == (*ON_THE_CHIP, "--vae-tiling", "--vae-tile-size", tile)
++
++
++def test_on_linux_only_when_the_ram_is_short(load):
++    host = {"platform": "linux", "ram_gb": 31.2}
++    assert load(ram = 9_000, **host) == (
++        *ON_THE_CHIP[:3],
++        "--mmap",
++        "--diffusion-fa",
++        "--vae-tiling",
++        "--vae-tile-size",
++        "768",
++    )
++    assert load(ram = 14_000, **host) == OFFLOAD
++
++
++@pytest.mark.parametrize(
++    "host",
++    [
++        {"ram_gb": 31.2},
++        {"row": {"is_igpu": False}},
++        {"chip": 2_600},
++        {"row": {"name": "Intel(R) Iris(R) Xe Graphics"}},
++        {"automatic": False},
++        {"offload": ("--offload-to-cpu", "--diffusion-fa", "--vae-tiling")},
++    ],
++)
++def test_other_loads_keep_their_plan(load, host):
++    assert load(**host) == host.get("offload", OFFLOAD)
++
++
++def test_weights_that_do_not_fit_are_still_read_from_the_disk(load):
++    assert load(ram = 6_000) == (*OFFLOAD, "--mmap")
