@@ -1,0 +1,108 @@
+diff --git a/studio/backend/core/inference/video_sd_cpp.py b/studio/backend/core/inference/video_sd_cpp.py
+index 9fbd004a8c9..8e5204c2584 100644
+--- a/studio/backend/core/inference/video_sd_cpp.py
++++ b/studio/backend/core/inference/video_sd_cpp.py
+@@ -752,13 +752,38 @@ class NativeClipError(RuntimeError):
+ # Linux resets a Radeon busy on one layer too long. An 8060S decodes 1280x704x33 in one piece but loses 1280x704x41;
+ # the limit is one latent frame lower. Pieces of 4 latent frames overlapping by one give the same picture (LPIPS 0.001).
+ _LTX_ONE_PIECE = 1280 * 704 * 32
+-# Wan 2.2 5B: 480x288x25 works, 832x480x25 does not. Windows does not reset the card, and one piece keeps more detail.
++# Wan 2.2 5B: 480x288x25 works, 832x480x25 does not. Windows does not reset the card, and one piece keeps more detail
++# and is 4 times faster where the memory holds it: 1280x704x49 took 13,017 MiB beside the weights on an 8060S.
+ _WAN_5B_ONE_PIECE = 480 * 288 * 28
++_WAN_5B_BYTES_PER_PIXEL = 1200  # of one latent frame
+ 
+ 
+-def _decode_pieces(fam: Any, device: str, width: int, height: int, frames: int) -> dict[str, Any]:
+-    if device == "vulkan" and fam.name == "wan2.2-ti2v-5b" and sys.platform == "linux":
+-        one_piece = width * height * ((frames - 1) // 4 + 1) * 4 <= _WAN_5B_ONE_PIECE
++def _wan_5b_one_piece_fits(runtime: NativeVideoRuntime, pixels: int) -> bool:
++    from .diffusion_memory import SHARED_GPU_KEEP_FREE_MIB, _system_memory_mib
++    from .sd_cpp_backend import _vulkan_card_row
++    from .sd_cpp_multigpu import file_mib
++
++    row = _vulkan_card_row(getattr(runtime.engine, "binary", None))
++    if row is None:
++        return False
++    # The size of the card, not what is free now: the same clip must decode the same way every time.
++    room = int(row.get("total_mib") or 0)
++    if row.get("is_igpu"):
++        room = min(room, _system_memory_mib()[0] or room)
++    files = runtime.files
++    weights = sum(file_mib(f) for f in (files.diffusion_model, files.t5xxl, files.vae))
++    decode = pixels * _WAN_5B_BYTES_PER_PIXEL >> 20
++    return weights + decode + SHARED_GPU_KEEP_FREE_MIB <= room
++
++
++def _decode_pieces(
++    fam: Any, device: str, width: int, height: int, frames: int, runtime: NativeVideoRuntime
++) -> dict[str, Any]:
++    if device == "vulkan" and fam.name == "wan2.2-ti2v-5b":
++        pixels = width * height * ((frames - 1) // 4 + 1)
++        one_piece = pixels * 4 <= _WAN_5B_ONE_PIECE or (
++            sys.platform == "win32" and _wan_5b_one_piece_fits(runtime, pixels)
++        )
+         return {} if one_piece else {"decode_frames": 4, "decode_picture_tiles": True}
+     if device != "vulkan" or fam.name not in ("ltx-2", "ltx-2.5"):
+         return {}
+@@ -1125,7 +1150,7 @@ def generate(
+             lossless = lossless,
+         )
+         if "--temporal-tiling" not in runtime.offload_flags:
+-            pieces = _decode_pieces(state.family, state.device, width, height, frames)
++            pieces = _decode_pieces(state.family, state.device, width, height, frames, runtime)
+             params = replace(params, **pieces)
+         record = backend._gen = {
+             "active": True,
+diff --git a/studio/backend/tests/test_video_sd_cpp_native.py b/studio/backend/tests/test_video_sd_cpp_native.py
+index b71846e78f9..1205ed4d578 100644
+--- a/studio/backend/tests/test_video_sd_cpp_native.py
++++ b/studio/backend/tests/test_video_sd_cpp_native.py
+@@ -918,17 +918,40 @@ def test_a_long_clip_is_decoded_in_pieces_on_a_radeon(served, monkeypatch):
+     monkeypatch.setattr(native, "host_device", lambda: "vulkan")
+     served.load(LTX25)
+     assert tiles(short) is None
+-    of = lambda model, size, device = "vulkan": native._decode_pieces(_fam(model), device, *size)
++    files = SimpleNamespace(diffusion_model = "dit", t5xxl = "text", vae = "vae")
++    runtime = SimpleNamespace(files = files, engine = SimpleNamespace(binary = "sd-cli"))
++
++    def of(
++        model,
++        size,
++        device = "vulkan",
++    ):
++        return native._decode_pieces(_fam(model), device, *size, runtime)
++
+     default = (1280, 704, 121)
+     assert of(LTX25, default) == {"decode_frames": 4} and of(LTX25, (1280, 704, 25)) == {}
+     assert of(LTX25, (960, 512, 49)) == {} and of(LTX25, (1920, 1088, 25)) == {"decode_frames": 2}
+     assert of(LTX25, default, "mps") == of(LTX25, default, "cuda") == {}
+-    for system, pieces in (
+-        ("linux", {"decode_frames": 4, "decode_picture_tiles": True}),
+-        ("win32", {}),
+-    ):
+-        monkeypatch.setattr(native, "sys", SimpleNamespace(platform = system))
+-        assert of(WAN5B, (1280, 704, 25)) == pieces and of(WAN5B, (480, 288, 25)) == {}
++    from core.inference import diffusion_memory, sd_cpp_backend, sd_cpp_multigpu
++
++    pieces, card = {"decode_frames": 4, "decode_picture_tiles": True}, {}
++    monkeypatch.setattr(sd_cpp_multigpu, "file_mib", lambda _path: 3500)
++    monkeypatch.setattr(sd_cpp_backend, "_vulkan_card_row", lambda _binary: card or None)
++    monkeypatch.setattr(diffusion_memory, "_system_memory_mib", lambda: (15564, 11000))
++    monkeypatch.setattr(native, "sys", SimpleNamespace(platform = "linux"))
++    card.update(total_mib = 97000)
++    assert of(WAN5B, (1280, 704, 25)) == pieces and of(WAN5B, (480, 288, 25)) == {}
++    # Windows keeps one piece only where the card holds it beside the weights.
++    monkeypatch.setattr(native, "sys", SimpleNamespace(platform = "win32"))
++    assert of(WAN5B, (1280, 704, 49)) == {} and of(WAN5B, default) == {}
++    card.update(is_igpu = True)
++    assert of(WAN5B, (1280, 704, 25)) == pieces and of(WAN5B, (480, 288, 25)) == {}
++    card.update(is_igpu = False, total_mib = 24000)
++    assert of(WAN5B, (1280, 704, 25)) == {} and of(WAN5B, (1280, 704, 49)) == pieces
++    card.update(total_mib = 32000)
++    assert of(WAN5B, (1280, 704, 49)) == {} and of(WAN5B, default) == pieces
++    card.clear()
++    assert of(WAN5B, (1280, 704, 25)) == pieces
+ 
+ 
+ def test_a_lost_graphics_device_is_tried_once_more_with_a_smaller_decode(served, monkeypatch):
