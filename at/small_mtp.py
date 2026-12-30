@@ -5,11 +5,12 @@ R = os.environ.get("AMD_CI_WORK", "/tmp") + "/r1252"; os.makedirs(R, exist_ok=Tr
 def sh(c): return subprocess.run(["bash", "-c", c], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout
 print(sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; nproc; lscpu | grep 'Model name'"), flush=True)
 T = "https://github.com/unslothai/llama.cpp/releases/download/b13729-mix-8561dd4/app-b13729-mix-8561dd4-linux-x64-"
+LIB = lambda q: ":".join([os.path.dirname(q), os.environ.get("LD_LIBRARY_PATH", ""), "/opt/rocm/lib", "/opt/rocm/lib64"])
 BK = {}
 for a in ("rocm-gfx1151", "vulkan"):
     print(a, sh(f"mkdir -p {R}/{a}; cd {R}/{a}; curl -sfL --retry 5 {T}{a}.tar.gz | tar xz; find . -name llama-server")[-300:], flush=True)
     g = glob.glob(f"{R}/{a}/**/llama-server", recursive=True)
-    if g: BK[a] = g[0]; print(sh(f"LD_LIBRARY_PATH={os.path.dirname(g[0])}:$LD_LIBRARY_PATH {g[0]} --list-devices 2>&1 | tail -5"), flush=True)
+    if g: BK[a] = g[0]; print(sh(f"LD_LIBRARY_PATH={LIB(g[0])} {g[0]} --list-devices 2>&1 | tail -5"), flush=True)
 MS = {}
 for n, r, f in (("2B Q4", "Qwen3.5-2B-MTP-GGUF", "Qwen3.5-2B-UD-Q4_K_XL.gguf"), ("0.8B Q4", "Qwen3.5-0.8B-MTP-GGUF", "Qwen3.5-0.8B-UD-Q4_K_XL.gguf"), ("0.8B Q8", "Qwen3.5-0.8B-MTP-GGUF", "Qwen3.5-0.8B-Q8_0.gguf")):
     print(n, sh(f"curl -sfL --retry 8 -o {R}/{f} https://huggingface.co/unsloth/{r}/resolve/main/{f}; stat -c %s {R}/{f}").strip(), flush=True); MS[n] = f"{R}/{f}"
@@ -19,7 +20,7 @@ PR = ["Write a Python class for a bank account with deposit, withdraw and a tran
 E = dict(os.environ, LLAMA_DEV_TOPK_NUCLEUS="1", LLAMA_Q35_ORDER="1", LLAMA_MTP_DRAFT_HEAD_VIEW="1", LLAMA_SERVER_LM_TAIL_MERGE="1", LLAMA_SERVER_PROMPT_SHARE="25")
 def ask(p, seed, n): return json.loads(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18090/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": p}], "max_tokens": n, "temperature": 0.7, "seed": seed, "ignore_eos": True, "cache_prompt": False}).encode(), {"Content-Type": "application/json"}), timeout=900).read())
 for where, ngl, n, rounds in [(b, 99, 300, 4) for b in BK]:
-    SRV = BK[where]; E["LD_LIBRARY_PATH"] = os.path.dirname(SRV) + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    SRV = BK[where]; E["LD_LIBRARY_PATH"] = LIB(SRV)
     for name, path in MS.items():
         res = {}
         for rnd in range(rounds):
@@ -31,6 +32,7 @@ for where, ngl, n, rounds in [(b, 99, 300, 4) for b in BK]:
                     except Exception: time.sleep(0.5)
                 dev = re.findall(r"(?:ROCm|Vulkan)0 +model buffer size *= *[\d.]+", open(R + "/log", errors="replace").read())
                 if rnd == 0: print("DEVICE", where, name, arm, dev[:1], flush=True)
+                if ok and not dev: print("NO GPU BUFFER", where, open(R + "/log", errors="replace").read()[-1500:], flush=True); p.kill(); p.wait(); continue
                 if not ok: print("B1252", where, name, arm, "NOT READY", open(R + "/log", errors="replace").read()[-500:], flush=True); p.kill(); p.wait(); continue
                 ask("Say hello.", 1, 16)
                 one = [ask(q, 7 + rnd, n)["timings"]["predicted_per_second"] for q in PR]; out = [None] * 4
