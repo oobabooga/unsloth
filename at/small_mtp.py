@@ -5,8 +5,7 @@ R = os.environ.get("AMD_CI_WORK", "/tmp") + "/r1252"; os.makedirs(R, exist_ok=Tr
 def sh(c): return subprocess.run(["bash", "-c", c], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace").stdout
 print(sh("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader; nproc; lscpu | grep 'Model name'"), flush=True)
 T = "https://github.com/unslothai/llama.cpp/releases/download/b13729-mix-8561dd4/app-b13729-mix-8561dd4-linux-x64-"
-RR = R + "/rocm"; print("ROCm", sh(f"mkdir -p {RR}; curl -sfL --retry 3 https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx1151-10.3.0a20261128.tar.gz | tar -xzf - -C {RR} --strip-components=1; ls {RR}/lib | wc -l").strip(), "files", flush=True)
-LIB = lambda q: ":".join([os.path.dirname(q), RR + "/lib", RR + "/lib64", RR + "/lib/llvm/lib", RR + "/lib/rocm_sysdeps/lib", os.environ.get("LD_LIBRARY_PATH", "")])
+LIB = lambda q: ":".join([os.path.dirname(q), os.environ.get("LD_LIBRARY_PATH", ""), "/opt/rocm/lib", "/opt/rocm/lib64"])
 BK = {}
 for a in ("rocm-gfx1151", "vulkan"):
     print(a, sh(f"mkdir -p {R}/{a}; cd {R}/{a}; curl -sfL --retry 5 {T}{a}.tar.gz | tar xz; find . -name llama-server")[-300:], flush=True)
