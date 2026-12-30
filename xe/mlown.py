@@ -29,6 +29,7 @@ def candidates(m, main, o, mdir):
         own["M_c2"] = com + ["--moe-cache-fit"]
         if alt: own["M_c5"] = com + ["--moe-cache-fit"] + alt
     if dr: own["M_c3"] = com + ["--fit", "on"] + dr
+    if m == "q4q4" and "M_c1n3" in own: own["M_c3n3"] = com + ["--fit", "on"] + own["M_c1n3"][-len(dr):]
     own["M_c4"] = com + ["--fit", "on"]
     if m not in MOE and dr and "--spec-draft-n-max" in dr:
         d2 = list(dr); k = d2.index("--spec-draft-n-max") + 1; d2[k] = str({1: 2, 2: 3, 3: 2}.get(int(d2[k]), 3)); own["M_c7"] = com + ["--fit", "on"] + d2
