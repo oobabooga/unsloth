@@ -1,0 +1,728 @@
+diff --git a/tests/test_moe_looped_experts_lora_rounded_once.py b/tests/test_moe_looped_experts_lora_rounded_once.py
+new file mode 100644
+index 000000000..8aaf070ce
+--- /dev/null
++++ b/tests/test_moe_looped_experts_lora_rounded_once.py
+@@ -0,0 +1,207 @@
++# SPDX-License-Identifier: AGPL-3.0-or-later
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Experts multiplied one after the other: the bf16 product starts from the LoRA term, so a small LoRA is not rounded away."""
++
++import os
++from types import SimpleNamespace
++
++os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
++
++import pytest
++import torch
++import torch.nn as nn
++
++import unsloth_zoo.gradient_checkpointing as GC
++from unsloth_zoo.temporary_patches import moe_gc_keep_base as KB
++from unsloth_zoo.temporary_patches import moe_utils as MU
++
++BF16 = torch.bfloat16
++E, H, I, T, TOP_K, R = 6, 64, 48, 96, 2, 8
++
++
++@pytest.fixture(autouse = True)
++def _clean(monkeypatch):
++    for name in ("UNSLOTH_LORA_FIRST_PEFT", "UNSLOTH_MOE_RECOMPUTE", "UNSLOTH_MOE_LORA_FOLD", "UNSLOTH_MOE_GC_KEEP_BASE"):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "64")
++    monkeypatch.setattr(MU, "_TORCH_GROUPED_MM_SUPPORTED", True)   # a CPU stands in for a Radeon card
++    monkeypatch.setenv("UNSLOTH_MOE_BACKEND", "grouped_mm")
++    MU.select_moe_backend.cache_clear()
++    KB.KEEP_BASE_STATS.clear()
++    yield
++    MU.select_moe_backend.cache_clear()
++
++
++def _rand(*shape, seed = 0, scale = 1.0, dtype = BF16):
++    return (torch.randn(*shape, generator = torch.Generator().manual_seed(seed)) * scale).to(dtype)
++
++
++class _Experts(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.num_experts = E
++        self.gate_up_proj = nn.Parameter(_rand(E, 2 * I, H, seed = 1, scale = H ** -0.5), requires_grad = False)
++        self.down_proj = nn.Parameter(_rand(E, H, I, seed = 2, scale = I ** -0.5), requires_grad = False)
++        self.act_fn = nn.SiLU()
++
++
++def _lora(size):
++    """A LoRA whose output is about `size` of the base output, in the layout that the wrappers stash."""
++    a = lambda n, seed: _rand(E, n, R, seed = seed, scale = n ** -0.5, dtype = torch.float32)
++    b = lambda n, seed: _rand(E, R, n, seed = seed, scale = R ** -0.5 * size, dtype = torch.float32)
++    return [t.requires_grad_(True) for t in (a(H, 3), b(2 * I, 4), a(I, 5), b(H, 6))]
++
++
++def _run(forward, experts, lora, x, dtype = BF16):
++    index = torch.stack([torch.randperm(E, generator = torch.Generator().manual_seed(i))[:TOP_K] for i in range(T)])
++    weights = torch.full((T, TOP_K), 1 / TOP_K, dtype = dtype)
++    setattr(experts, MU.moe_lora_stash_name("gate_up_proj"), (lora[0], lora[1], 2.0))
++    setattr(experts, MU.moe_lora_stash_name("down_proj"), (lora[2], lora[3], 2.0))
++    return forward(experts, x, index, weights)
++
++
++def _share(forward, experts, size = 2e-4):
++    """How much of the change that the LoRA makes in float32 is in the bf16 output."""
++    x, zero, small = _rand(T, H, seed = 7), _lora(0.0), _lora(size)
++    exact = _Experts().float()
++    got, want = [], []
++    with torch.no_grad():
++        for sign in (1, -1):
++            lora = [t * sign if i % 2 else t for i, t in enumerate(small)]
++            got.append(_run(forward, experts, lora, x).double())
++            want.append(_run(MU.forward_native_moe_loop, exact, lora, x.float(), torch.float32).double())
++    change = want[0] - want[1]
++    return float(((got[0] - got[1]) * change).sum() / change.square().sum())
++
++
++BACKENDS = {"grouped": MU.forward_native_grouped_mm, "loop": MU.forward_native_moe_loop}
++
++
++@pytest.mark.parametrize("backend", list(BACKENDS))
++def test_a_small_lora_reaches_the_output(monkeypatch, backend):
++    assert _share(BACKENDS[backend], _Experts()) == pytest.approx(1.0, abs = 0.1)
++    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
++    assert _share(BACKENDS[backend], _Experts()) < 0.5
++
++
++def test_compiled_as_eager():
++    experts = _Experts()
++    compiled = torch.compile(MU.forward_native_grouped_mm, backend = "aot_eager")
++    outs, grads = [], []
++    for forward in (MU.forward_native_grouped_mm, compiled):
++        x, lora = _rand(T, H, seed = 7).requires_grad_(True), _lora(2e-2)
++        out = _run(forward, experts, lora, x)
++        out.float().square().mean().backward()
++        outs.append(out.detach())
++        grads.append([x.grad] + [t.grad for t in lora])
++    assert torch.equal(*outs)
++    for a, b in zip(*grads):
++        assert (a.float() - b.float()).norm() <= 1e-3 * a.float().norm()
++
++
++@pytest.mark.parametrize("backend", list(BACKENDS))
++@pytest.mark.parametrize("recompute", ["0", "1"])
++def test_gradients_match_float32(monkeypatch, backend, recompute):
++    monkeypatch.setenv("UNSLOTH_MOE_RECOMPUTE", recompute)
++    grads = []
++    for dtype in (BF16, torch.float32):
++        experts = _Experts().to(dtype)
++        x, lora = _rand(T, H, seed = 7).to(dtype).requires_grad_(True), _lora(2e-2)
++        _run(BACKENDS[backend], experts, lora, x, dtype).float().square().mean().backward()
++        grads.append([x.grad] + [t.grad for t in lora])
++    for a, b in zip(*grads):
++        assert (a.float() - b.float()).norm() <= 2e-2 * b.float().norm()
++
++
++def test_the_checkpoint_replay_reuses_the_output_with_the_lora_in_it():
++    offsets = torch.tensor([20, 20, 50, 70, 90, T], dtype = torch.int32)
++    weight = _rand(E, 2 * I, H, seed = 1, scale = H ** -0.5).requires_grad_(False)
++    provider = lambda experts = None: weight.transpose(-2, -1)
++    frame, module, results = GC.CheckpointRoutingFrame(), nn.Identity(), []
++    kept = [KB.KeepSlot(frame, 0, replaying, module) for replaying in (False, True)]
++    for slots in ([None], kept):
++        x, lora = _rand(T, H, seed = 7).requires_grad_(True), _lora(2e-4)
++        for slot in slots:
++            with torch.set_grad_enabled(slot is None or slot.replaying):
++                out, left = MU._moe_base_and_lora(
++                    x, offsets, provider, True, None, (lora[0], lora[1], 2.0), weight, slot, "gate_up",
++                )
++            assert left is None
++        out.float().square().mean().backward()
++        results.append([out.detach(), x.grad, lora[0].grad, lora[1].grad])
++    assert KB.KEEP_BASE_STATS["reused"] == 1
++    assert all(torch.equal(a, b) for a, b in zip(*results))
++
++
++def test_chunks_of_experts_give_the_same_product():
++    offsets = torch.tensor([20, 20, 50, 70, 90, T], dtype = torch.int32)
++    weight = _rand(E, H, 2 * I, seed = 1, scale = H ** -0.5)
++    x, addend = _rand(T, H, seed = 7), _rand(T, 2 * I, seed = 8, scale = 1e-3)
++    chunks = [(torch.tensor([0, 1, 2]), 0, 50, torch.tensor([20, 20, 50])),
++              (torch.tensor([3, 4, 5]), 50, T, torch.tensor([20, 40, T - 50]))]
++    whole = MU._grouped_addmm_plan(x, offsets, lambda: weight, None, addend)
++    parts = MU._grouped_addmm_plan(x, offsets, lambda experts: weight[experts], SimpleNamespace(chunks = chunks), addend)
++    assert torch.equal(whole, parts)
++
++
++def test_a_trained_base_keeps_its_own_gradient():
++    weight = _rand(E, 2 * I, H, seed = 1).requires_grad_(True)
++    assert not MU._lora_starts_base_mm(_rand(T, H), weight)
++    assert MU._lora_starts_base_mm(_rand(T, H), weight.detach())
++    assert not MU._lora_starts_base_mm(_rand(T, H, dtype = torch.float32), weight.detach())
++
++
++def test_16bit_experts_on_the_cpu():
++    """Through FastCPUModel: the same LoRA in bf16 and in float32."""
++    transformers = pytest.importorskip("transformers")
++    pytest.importorskip("peft")
++    from unsloth_zoo.cpu import bnb_experts as B
++    from unsloth_zoo.cpu.loader import FastCPUModel
++    config = transformers.Qwen3MoeConfig(
++        vocab_size = 64, hidden_size = H, intermediate_size = 64, moe_intermediate_size = I, num_hidden_layers = 1,
++        num_attention_heads = 4, num_key_value_heads = 4, head_dim = 16, num_experts = E, num_experts_per_tok = TOP_K,
++    )
++    outs, grads = [], []
++    for dtype in (BF16, torch.float32):
++        torch.manual_seed(0)
++        model = transformers.AutoModelForCausalLM.from_config(config, dtype = torch.float32).to(dtype)
++        experts = model.model.layers[0].mlp.experts
++        if not isinstance(getattr(experts, "gate_up_proj", None), nn.Parameter):
++            pytest.skip("this transformers keeps one Linear per expert")
++        model = FastCPUModel.get_peft_model(
++            model, r = 4, lora_alpha = 4, use_gradient_checkpointing = False, target_modules = ["gate_up_proj", "down_proj"],
++        )
++        assert (type(experts).forward is B._stacked_forward) == (dtype == BF16)
++        layer = model.base_model.model.model.layers[0].mlp.experts
++        x = _rand(T, H, seed = 7).to(dtype).requires_grad_(True)
++        index = torch.arange(T)[:, None].add(torch.arange(TOP_K)) % E
++        got = []
++        for sign in (1, -1):
++            for i, (name, p) in enumerate((n, p) for n, p in model.named_parameters() if "lora_" in n):
++                p.data = _rand(*p.shape, seed = i, scale = 5e-4 * sign if "lora_B" in name else 0.1, dtype = p.dtype)
++            got.append(layer(x, index, torch.full((T, TOP_K), 0.5, dtype = dtype)))
++        got[1].float().square().mean().backward()
++        outs.append((got[0].double() - got[1].double()).detach())
++        grads.append([x.grad] + [p.grad for name, p in model.named_parameters() if p.grad is not None])
++    assert float((outs[0] * outs[1]).sum() / outs[1].square().sum()) == pytest.approx(1.0, abs = 0.15)
++    assert len(grads[0]) == len(grads[1]) == 5
++    for a, b in zip(*grads):
++        assert (a.float() - b.float()).norm() <= 3e-2 * b.float().norm()
++
++
++def test_4bit_experts_on_the_cpu():
++    from unsloth_zoo.cpu import bnb_experts as B
++    weight = _rand(E, 2 * I, H, seed = 1, scale = H ** -0.5)
++    weight._original_shape = weight.shape
++    counts = [20, 0, 30, 20, 20, 6]
++    x, lora = _rand(T, H, seed = 7), _lora(2e-4)
++    real, B.decode_expert = B.decode_expert, lambda w, expert, dtype = None: w[expert]
++    try:
++        got = [B.expert_linear(x, weight, counts, [(s * lora[1].transpose(1, 2), lora[0].transpose(1, 2), 2.0)]).double()
++               for s in (1, -1)]
++    finally:
++        B.decode_expert = real
++    expert = torch.repeat_interleave(torch.arange(E), torch.tensor(counts))
++    change = 4 * torch.einsum("mk,mkr,mrn->mn", x.double(), lora[0][expert].double(), lora[1][expert].double())
++    assert float(((got[0] - got[1]) * change).sum() / change.square().sum()) == pytest.approx(1.0, abs = 0.1)
+diff --git a/unsloth_zoo/cpu/bnb_experts.py b/unsloth_zoo/cpu/bnb_experts.py
+index 249efa351..3fa62ca84 100644
+--- a/unsloth_zoo/cpu/bnb_experts.py
++++ b/unsloth_zoo/cpu/bnb_experts.py
+@@ -5,12 +5,13 @@
+ import contextlib
+ import copy
+ import functools
++import os
+ import re
+ 
+ import torch
+ 
+ __all__ = ["load_4bit_experts", "is_4bit_stack", "decode_expert", "per_expert_targets", "fuse_per_expert_entries",
+-           "FusedExpertsSource"]
++           "FusedExpertsSource", "use_rows_for_16bit_experts"]
+ 
+ _STACKS = ("gate_up_proj", "down_proj")
+ _AUX_SUFFIXES = (".nested_absmax", ".nested_quant_map", ".quant_map", ".absmax",
+@@ -41,6 +42,8 @@ def _scales(state, start, stop):
+ 
+ def decode_expert(weight, expert, dtype = None):
+     """One expert as a dense (rows, columns) tensor, bit-identical to decoding the whole stack."""
++    if not is_4bit_stack(weight):
++        return weight[expert] if dtype is None else weight[expert].to(dtype)
+     from bitsandbytes.functional import QuantState, dequantize_4bit
+     state = weight.quant_state
+     shape = tuple(weight._original_shape)
+@@ -70,6 +73,11 @@ def decode_expert(weight, expert, dtype = None):
+     return out if dtype is None else out.to(dtype)
+ 
+ 
++def _stack_shape(weight):
++    """(experts, rows, columns)"""
++    return tuple(weight._original_shape) if is_4bit_stack(weight) else tuple(weight.shape)
++
++
+ def _spans(counts):
+     start = 0
+     for expert, count in enumerate(counts):
+@@ -79,24 +87,29 @@ def _spans(counts):
+ 
+ 
+ class _FrozenExperts(torch.autograd.Function):
+-    """rows @ expert.T for rows sorted by expert. Only the 4-bit weight is kept for the backward."""
++    """rows @ expert.T (+ addend) for rows sorted by expert. Only the frozen weight is kept for the backward."""
+ 
+     @staticmethod
+-    def forward(ctx, rows, weight, counts):
++    def forward(ctx, rows, weight, counts, addend = None):
+         ctx.weight, ctx.counts = weight, counts
+-        out = rows.new_empty(rows.shape[0], weight._original_shape[1])
++        out = rows.new_empty(rows.shape[0], _stack_shape(weight)[1])
+         for expert, start, stop in _spans(counts):
+-            torch.mm(rows[start:stop], decode_expert(weight, expert, rows.dtype).t(), out = out[start:stop])
++            dense = decode_expert(weight, expert, rows.dtype).t()
++            if addend is None:
++                torch.mm(rows[start:stop], dense, out = out[start:stop])
++            else:
++                torch.addmm(addend[start:stop], rows[start:stop], dense, out = out[start:stop])
+         return out
+ 
+     @staticmethod
+     def backward(ctx, grad):
++        to_addend = grad if ctx.needs_input_grad[3] else None
+         if not ctx.needs_input_grad[0]:
+-            return None, None, None
+-        out = grad.new_empty(grad.shape[0], ctx.weight._original_shape[2])
++            return None, None, None, to_addend
++        out = grad.new_empty(grad.shape[0], _stack_shape(ctx.weight)[2])
+         for expert, start, stop in _spans(ctx.counts):
+             torch.mm(grad[start:stop], decode_expert(ctx.weight, expert, grad.dtype), out = out[start:stop])
+-        return out, None, None
++        return out, None, None, to_addend
+ 
+ 
+ class _TrainedExperts(torch.autograd.Function):
+@@ -125,19 +138,24 @@ class _TrainedExperts(torch.autograd.Function):
+ 
+ 
+ def expert_linear(rows, weight, counts, lora = ()):
+-    """rows @ (weight[expert] + scaling * left[expert] @ right[expert]).T, rows sorted by expert."""
+-    out = _FrozenExperts.apply(rows, weight, counts)
++    """rows @ (weight[expert] + scaling * left[expert] @ right[expert]).T, rows sorted by expert. The base product
++    starts from the LoRA term: added to the rounded product, a small LoRA is rounded away in bf16."""
++    total = None
+     for left, right, scaling in lora:
+         x = _TrainedExperts.apply(rows.to(right.dtype), right.transpose(1, 2), counts)
+-        x = _TrainedExperts.apply(x, left.transpose(1, 2), counts)
+-        out = out + (x * scaling).to(out.dtype)
+-    return out
++        x = _TrainedExperts.apply(x, left.transpose(1, 2), counts) * scaling
++        total = x if total is None else total + x
++    if total is None:
++        return _FrozenExperts.apply(rows, weight, counts)
++    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
++        return _FrozenExperts.apply(rows, weight, counts) + total.to(rows.dtype)
++    return _FrozenExperts.apply(rows, weight, counts, total.to(rows.dtype))
+ 
+ 
+ def _stacked_forward(self, hidden_states, top_k_index, top_k_weights, *args, **kwargs):
+     tokens, top_k = hidden_states.shape[0], top_k_index.shape[-1]
+     experts, order = torch.sort(top_k_index.reshape(-1), stable = True)
+-    counts = torch.bincount(experts, minlength = self.gate_up_proj._original_shape[0]).tolist()
++    counts = torch.bincount(experts, minlength = _stack_shape(self.gate_up_proj)[0]).tolist()
+     lora = self.__dict__.get("_unsloth_expert_lora") or {}
+     rows = expert_linear(hidden_states[order // top_k], self.gate_up_proj, counts, lora.get("gate_up_proj", ()))
+     apply_gate = getattr(self, "_apply_gate", None)
+@@ -160,8 +178,8 @@ def _standard_layout(module):
+         return False
+     if not hasattr(module, "_apply_gate") and not callable(getattr(module, "act_fn", None)):
+         return False
+-    up, down = module.gate_up_proj._original_shape, module.down_proj._original_shape
+-    return up[1] % 2 == 0 and tuple(down) == (up[0], up[2], up[1] // 2)
++    up, down = _stack_shape(module.gate_up_proj), _stack_shape(module.down_proj)
++    return up[1] % 2 == 0 and down == (up[0], up[2], up[1] // 2)
+ 
+ 
+ def _packed_class(cls):
+@@ -531,6 +549,37 @@ class _LogicalStack:
+         return getattr(self._param, name)
+ 
+ 
++def _takes_rows(experts):
++    return getattr(type(experts), "forward", None) is _stacked_forward
++
++
++def use_rows_for_16bit_experts(model):
++    """PEFT adds the delta to a copy of the whole bf16 stack, which rounds a small LoRA away and also builds a dense
++    gradient of the stack. The forward of the 4-bit experts takes the factors instead."""
++    from peft.tuners.lora.layer import ParamWrapper
++    experts = {id(b): b for b in (m.get_base_layer() for m in model.modules() if isinstance(m, ParamWrapper))}
++    if sum(_use_rows_for_16bit(base) for base in experts.values()):
++        _patch_param_wrapper()
++    return model
++
++
++def _use_rows_for_16bit(experts):
++    if _takes_rows(experts):
++        return True
++    stacks = [getattr(experts, name, None) for name in _STACKS]
++    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0" or not all(
++        type(p) is torch.nn.Parameter and p.dim() == 3 and p.dtype == torch.bfloat16 and not p.requires_grad
++        and p.device.type == "cpu" for p in stacks
++    ):
++        return False
++    if "forward" in vars(experts) or not type(experts).__module__.startswith("transformers.models."):
++        return False
++    if not _standard_layout(experts):
++        return False
++    experts.__class__ = _packed_class(type(experts))
++    return True
++
++
+ def _lora_factors(wrapper, adapter):
+     """(left (experts, rows, rank), right (experts, rank, columns), scaling) of a ParamWrapper's adapter."""
+     experts, rank = wrapper.num_experts, wrapper.r[adapter]
+@@ -556,7 +605,9 @@ def _patch_param_wrapper():
+     @contextlib.contextmanager
+     def packed_activate(self, active_adapters):
+         base = self.get_base_layer()
+-        if not is_4bit_stack(getattr(base, self.parameter_name, None)):
++        if not is_4bit_stack(getattr(base, self.parameter_name, None)) and not (
++            self.parameter_name in _STACKS and _takes_rows(base)
++        ):
+             with activate(self, active_adapters):
+                 yield
+             return
+diff --git a/unsloth_zoo/cpu/loader.py b/unsloth_zoo/cpu/loader.py
+index 3b5603107..c59e14371 100644
+--- a/unsloth_zoo/cpu/loader.py
++++ b/unsloth_zoo/cpu/loader.py
+@@ -33,6 +33,7 @@ from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
+ from .onednn_decode import onednn_decode, release_onednn_decode
+ from .bnb_experts import (
+     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
++    use_rows_for_16bit_experts,
+ )
+ from .without_bitsandbytes import stand_in_replaces_package, use_16bit_without_package
+ from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
+@@ -1950,6 +1951,7 @@ class FastCPUModel:
+                 )
+             _portable_wrapped_linear_targets(model)
+             widen_trainable_tables(model)
++            use_rows_for_16bit_experts(model)
+             model.max_seq_length = max_seq_length
+             FastCPUModel._attach(model)
+         return model, tokenizer
+@@ -2267,6 +2269,7 @@ class FastCPUModel:
+         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
+         widen_trainable_tables(peft_model)
+         _apply_cpu_lora_dtype(peft_model, lora_dtype)
++        use_rows_for_16bit_experts(peft_model)
+         if max_seq_length is not None:
+             peft_model.max_seq_length = max_seq_length
+         FastCPUModel._attach(peft_model)
+diff --git a/unsloth_zoo/temporary_patches/moe_gc_keep_base.py b/unsloth_zoo/temporary_patches/moe_gc_keep_base.py
+index 2ca1e4c12..2fe2a58b0 100644
+--- a/unsloth_zoo/temporary_patches/moe_gc_keep_base.py
++++ b/unsloth_zoo/temporary_patches/moe_gc_keep_base.py
+@@ -176,10 +176,11 @@ def _unquantized(source) -> bool:
+ 
+ 
+ class GroupedMMKeptBase(torch.autograd.Function):
+-    """box is a list so the output is not an autograd input; backward is dX through the frozen weight."""
++    """box is a list so the output is not an autograd input; backward is dX through the frozen weight. addend: the LoRA
++    term that the kept output already has in it, for its gradient."""
+ 
+     @staticmethod
+-    def forward(ctx, inputs, offsets, weight_provider, box):
++    def forward(ctx, inputs, offsets, weight_provider, box, addend = None):
+         ctx.weight_provider = weight_provider
+         ctx.save_for_backward(offsets)
+         return box.pop()
+@@ -188,13 +189,14 @@ class GroupedMMKeptBase(torch.autograd.Function):
+     def backward(ctx, grad_output):
+         from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
+         (offsets,) = ctx.saved_tensors
++        grad_addend = grad_output if ctx.needs_input_grad[4] else None
+         if not ctx.needs_input_grad[0]:
+-            return None, None, None, None
++            return None, None, None, None, grad_addend
+         with torch.no_grad():
+             transposed = getattr(ctx.weight_provider, "transposed", None)
+             weight_t = transposed() if transposed is not None else ctx.weight_provider().transpose(-2, -1)
+             grad_input = _grouped_mm_with_backward_fix(grad_output.contiguous(), weight_t, offsets)
+-        return grad_input, None, None, None
++        return grad_input, None, None, None, grad_addend
+ 
+ 
+ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot, proj):
+@@ -217,6 +219,19 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
+     prepared = lora_fold_prepare(inputs, lora, source) if (lora is not None and lora_fold_prepare is not None) else None
+     if prepared is not None:
+         return lora_fold_kept(inputs, offsets, weight_provider, prepared, slot, proj), None
++    if lora is not None and mu._lora_starts_base_mm(inputs, source):
++        # As in lora_fold_kept: the checkpoint keeps the output with the LoRA in it.
++        addend, name = mu._separated_lora_delta(inputs, lora, offsets), f"{proj}_lora"
++        out = slot.take(name, inputs.shape[0], inputs.dtype, inputs.device) if slot.replaying else None
++        if out is None:
++            with torch.no_grad():
++                out = mu._grouped_addmm_plan(inputs, offsets, weight_provider, None, addend)
++        if not slot.replaying:
++            slot.store(name, out)
++        if not grad:
++            return out, None
++        # New tensor over the kept storage, so the kept one keeps no autograd history.
++        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [out.detach()], addend), None
+     if slot.replaying:
+         base = slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
+         if base is None:
+diff --git a/unsloth_zoo/temporary_patches/moe_grouped_fp16.py b/unsloth_zoo/temporary_patches/moe_grouped_fp16.py
+index 2a8d7d691..232266367 100644
+--- a/unsloth_zoo/temporary_patches/moe_grouped_fp16.py
++++ b/unsloth_zoo/temporary_patches/moe_grouped_fp16.py
+@@ -781,6 +781,17 @@ def generic_lora_accumulate_(out, lora_in, lora_w, offsets, scale, base = None):
+                                    out = out, acc_in = True, acc_src = base)
+ 
+ 
++def generic_grouped_addmm(inputs, weight, offsets, addend):
++    """addend + inputs @ weight[e], with one rounding."""
++    M, K = inputs.shape
++    E, _, N = weight.shape
++    config = generic_gemm_config(M, E, N, K, inputs.device, inputs.dtype)
++    out = grouped_gemm(inputs, weight, offsets, inputs.dtype, b_trans = False, num_experts = E, config = config,
++                       backend = "triton", ends = True, out = torch.empty_like(addend), acc_in = True, acc_src = addend)
++    LORA_CALLS["accumulate"] += 1
++    return out
++
++
+ def generic_grouped_wgrad(inputs, grad, offsets, num_experts):
+     """dW[e] = inputs[rows of e].T @ grad[rows of e] -> [E, K, N]; zeros for an empty expert."""
+     inputs = inputs if inputs.stride(-1) == 1 else inputs.contiguous()
+diff --git a/unsloth_zoo/temporary_patches/moe_lora_fold.py b/unsloth_zoo/temporary_patches/moe_lora_fold.py
+index 8ea5fdae4..0cf3def9d 100644
+--- a/unsloth_zoo/temporary_patches/moe_lora_fold.py
++++ b/unsloth_zoo/temporary_patches/moe_lora_fold.py
+@@ -104,14 +104,15 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
+         mg.GENERIC_CALLS["fallback"] += 1
+     # Separated fallback; autocast off keeps the inputs' dtype.
+     with torch.autocast(device_type = inputs.device.type, enabled = False):
+-        base = mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
+         E, r, N = lora_w.shape
+         if mu._triton_grouped_mm_class_on(inputs.device.index, r, N, E):
+             delta = mu._grouped_mm_triton_op_impl(lora_in, lora_w, offsets)
+         else:
+             delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
+-        # In place on the fresh base, one pass: base + scale * delta rounds once.
+-        out = base.add_(delta, alpha = scale)
++        if inputs.dtype == torch.bfloat16 and not mu._cuda_capturing(inputs.device) \
++                and mu._grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype):
++            return mu._grouped_addmm_impl(inputs, weight, offsets, delta.mul_(scale))   # rounds once
++        out = mu._grouped_mm_eager_all_rows(inputs, weight, offsets).add_(delta, alpha = scale)
+         # The rank kernel and torch._grouped_mm leave rows past offsets[-1] unwritten: zero them (no host read).
+         out.masked_fill_((offsets.new_ones(out.shape[0]).cumsum(0) > offsets[-1]).unsqueeze(-1), 0)
+     return out.contiguous()
+diff --git a/unsloth_zoo/temporary_patches/moe_utils.py b/unsloth_zoo/temporary_patches/moe_utils.py
+index 48296d9a1..74f34a26e 100644
+--- a/unsloth_zoo/temporary_patches/moe_utils.py
++++ b/unsloth_zoo/temporary_patches/moe_utils.py
+@@ -1721,6 +1721,142 @@ def _add_expert_bias(output, bias, expert_ids):
+     return rows.add_(output)
+ 
+ 
++def _triton_takes_addend(inputs, weight):
++    """Unsloth's Triton grouped kernel runs this product anyway, and it can start from the LoRA term."""
++    return (
++        inputs.device.type == "cuda" and not _triton_grouped_mm_layout_declines(inputs.device, weight)
++        and _triton_grouped_mm_max_rows(inputs.device.index, "lora") != 0
++        and (_triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape) or _cuda_capturing(inputs.device))
++    )
++
++
++def _grouped_addmm_impl(inputs, weight, offsets, addend):
++    """addend + inputs @ weight[expert] for rows sorted by expert, rounded once."""
++    weight = weight.to(inputs.dtype)
++    addend = addend.to(inputs.dtype).contiguous()
++    if _triton_takes_addend(inputs, weight):
++        from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
++        if mg.triton_grouped_available(inputs.device):
++            return mg.generic_grouped_addmm(inputs.contiguous(), weight, offsets, addend)
++    _count_grouped_mm_sync("loop")
++    out = torch.empty_like(addend)
++    start = 0
++    with torch.no_grad(), torch.autocast(device_type = inputs.device.type, enabled = False):
++        for expert, end in enumerate(offsets.tolist()):
++            if start < end:
++                torch.addmm(addend[start:end], inputs[start:end], weight[expert], out = out[start:end])
++            start = max(start, end)
++        out[start:] = 0
++    return out
++
++
++def _register_grouped_addmm_op():
++    """Opaque for torch.compile: the loop reads the expert bounds on the host, so CUDA graphs must not capture it."""
++    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
++        return None
++    try:
++        return torch.ops.unsloth_zoo.grouped_addmm_v1.default
++    except (AttributeError, RuntimeError):
++        pass
++    tags = {}
++    if hasattr(torch, "Tag") and hasattr(torch.Tag, "cudagraph_unsafe"):
++        import inspect
++        if "tags" in inspect.signature(torch.library.custom_op).parameters:
++            tags = {"tags": (torch.Tag.cudagraph_unsafe,)}
++    try:
++        @torch.library.custom_op("unsloth_zoo::grouped_addmm_v1", mutates_args = (), **tags)
++        def grouped_addmm_v1(
++            inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, addend: torch.Tensor,
++        ) -> torch.Tensor:
++            return _grouped_addmm_impl(inputs, weight, offsets, addend)
++
++        @grouped_addmm_v1.register_fake
++        def _(inputs, weight, offsets, addend):
++            return inputs.new_empty((inputs.shape[0], weight.shape[-1]))
++
++        return torch.ops.unsloth_zoo.grouped_addmm_v1.default
++    except Exception:
++        return None
++
++
++_GROUPED_ADDMM_OP = _register_grouped_addmm_op()
++
++
++def _grouped_addmm(inputs, weight, offsets, addend):
++    if torch.compiler.is_compiling():
++        return _GROUPED_ADDMM_OP(inputs, weight, offsets, addend)
++    return _grouped_addmm_impl(inputs, weight, offsets, addend)
++
++
++def _grouped_addmm_plan(inputs, offsets, weight_provider, plan, addend):
++    if plan is None:
++        return _grouped_addmm(inputs, weight_provider(), offsets, addend)
++    out = None
++    for experts, lo, hi, ends in plan.chunks:
++        part = _grouped_addmm(inputs[lo:hi], weight_provider(experts), ends, addend[lo:hi])
++        if len(plan.chunks) == 1:
++            return part
++        if out is None:
++            out = torch.empty_like(addend)
++        out[lo:hi] = part
++    return out
++
++
++class _GroupedAddMM(torch.autograd.Function):
++    """addend + inputs @ frozen weight[expert]; backward is dX and the gradient of the addend."""
++
++    @staticmethod
++    def forward(ctx, inputs, addend, offsets, weight_provider, recompute, plan):
++        with torch.no_grad():
++            weight = None if recompute else weight_provider()
++            out = _grouped_addmm_plan(
++                inputs, offsets, weight_provider if weight is None else lambda: weight, plan if recompute else None, addend,
++            )
++        ctx.save_for_backward(offsets, weight if ctx.needs_input_grad[0] else None)
++        ctx.weight_provider, ctx.plan = weight_provider if weight is None else None, plan if recompute else None
++        return out
++
++    @staticmethod
++    def backward(ctx, grad):
++        offsets, weight = ctx.saved_tensors
++        to_inputs = None
++        if ctx.needs_input_grad[0]:
++            if ctx.plan is not None:
++                to_inputs = _selective_grouped_mm(grad.contiguous(), ctx.weight_provider, ctx.plan, True)
++            else:
++                transposed = getattr(ctx.weight_provider, "transposed", None)
++                weight_t = weight.transpose(-2, -1) if weight is not None else (
++                    transposed() if transposed is not None else ctx.weight_provider().transpose(-2, -1)
++                )
++                to_inputs = _grouped_mm_with_backward_fix(grad.contiguous(), weight_t, offsets)
++        return to_inputs, grad if ctx.needs_input_grad[1] else None, None, None, None, None
++
++
++@_assume_constant_result
++def _grouped_mm_is_a_loop(device_type, device_index, dtype):
++    """torch._grouped_mm (or its stand-in here) multiplies one expert after the other on this device."""
++    device = torch.device(device_type, device_index) if device_index is not None else torch.device(device_type)
++    return _torch_grouped_mm_takes_fallback(device, dtype, dtype, 1) or not _check_torch_grouped_mm_supported()
++
++
++def _lora_starts_base_mm(inputs, source) -> bool:
++    """Whether the base product may start from the LoRA term, so that a small LoRA is not rounded away: bf16 products
++    that run expert by expert or on Unsloth's Triton kernel. float16 is 8 times finer, and torch's own grouped kernels
++    (H100) cannot do it. UNSLOTH_LORA_FIRST_PEFT=0 adds the term to the rounded product."""
++    if inputs.dtype != torch.bfloat16 or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
++        return False
++    if inputs.device.type not in ("cpu", "cuda") or type(inputs) not in _PLAIN_TENSOR_TYPES:
++        return False
++    if not _base_is_recomputable(source):
++        return False   # a trained base needs its own gradient
++    if torch.compiler.is_compiling():
++        if _GROUPED_ADDMM_OP is None or _exporting():
++            return False
++    elif _raw_triton_launch_traced() or _functorch_transform_active() or _cuda_capturing(inputs.device):
++        return False
++    return _grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype)
++
++
+ def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
+     if recompute:
+         if plan is not None:
+@@ -1775,6 +1911,9 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora,
+         out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
+         if out is not None:
+             return out, None
++        if _lora_starts_base_mm(inputs, source):
++            delta = _separated_lora_delta(inputs, lora, offsets)
++            return _GroupedAddMM.apply(inputs, delta, offsets, weight_provider, recompute, plan), None
+     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
+ 
+ 
+@@ -2416,7 +2555,9 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute,
+         weight_provider.transposed = lambda: param.dequantize(
+             inputs.dtype, token_counts = counts, transpose = not transpose_b,
+         )
+-    # From _mxfp4_fused_max_rows rows per expert on: unpacked first, and the LoRA term is added to the rounded product.
++    # From _mxfp4_fused_max_rows rows per expert on: unpacked first.
++    if addend is not None and _lora_starts_base_mm(inputs, param):
++        return _GroupedAddMM.apply(inputs, addend, offsets, weight_provider, recompute, None)
+     out = _base_grouped_mm(inputs, offsets, weight_provider, recompute)
+     return out if addend is None else out + addend
+ 
+@@ -7417,6 +7558,18 @@ def forward_triton_grouped_gemm(
+     return final_hidden_states
+ 
+ 
++def _loop_linear(rows, weight, lora, place):
++    """rows @ weight.T plus the expert's LoRA. The product starts from the LoRA term: added to the rounded product, a
++    small LoRA is rounded away in bf16."""
++    if lora is None:
++        return F.linear(rows, weight)
++    first, second, scaling = lora
++    delta = ((rows @ first[place]) @ second[place]) * scaling
++    if rows.dtype != torch.bfloat16 or delta.dtype != rows.dtype or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
++        return F.linear(rows, weight) + delta
++    return torch.addmm(delta, rows, weight.T)
++
++
+ def _loop_lora(lora, routed, every, device):
+     # This Unsloth Zoo code section is licensed under AGPL3
+     # One expert reads as a plain matrix; from about a third of the experts on, whole stacks are used.
+@@ -7514,12 +7667,9 @@ def forward_native_moe_loop(
+             gate_up_weight = _loop_expert_weight(self.gate_up_proj, expert_idx, current_state.dtype)
+             if grouped_mm_format or gate_up_weight.shape[-1] != current_state.shape[-1]:
+                 gate_up_weight = gate_up_weight.T
+-            gate_up = F.linear(current_state, gate_up_weight)
+-            if gate_up_lora is not None:
+-                first_weight, second_weight, scaling = gate_up_lora
+-                lora_delta = current_state @ first_weight[gate_up_at[expert_idx]]
+-                lora_delta = lora_delta @ second_weight[gate_up_at[expert_idx]]
+-                gate_up = gate_up + lora_delta * scaling
++            gate_up = _loop_linear(
++                current_state, gate_up_weight, gate_up_lora, None if gate_up_lora is None else gate_up_at[expert_idx],
++            )
+             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
+             if gate_up_bias is not None:
+                 gate_up = gate_up + gate_up_bias[expert_idx].to(gate_up.dtype)
+@@ -7552,12 +7702,9 @@ def forward_native_moe_loop(
+             down_weight = _loop_expert_weight(self.down_proj, expert_idx, current_hidden_states.dtype)
+             if grouped_mm_format or down_weight.shape[-1] != current_hidden_states.shape[-1]:
+                 down_weight = down_weight.T
+-            down = F.linear(current_hidden_states, down_weight)
+-            if down_lora is not None:
+-                first_weight, second_weight, scaling = down_lora
+-                lora_delta = current_hidden_states @ first_weight[down_at[expert_idx]]
+-                lora_delta = lora_delta @ second_weight[down_at[expert_idx]]
+-                down = down + lora_delta * scaling
++            down = _loop_linear(
++                current_hidden_states, down_weight, down_lora, None if down_lora is None else down_at[expert_idx],
++            )
+             down_bias = getattr(self, "down_proj_bias", None)
+             if down_bias is not None:
+                 down = down + down_bias[expert_idx].to(down.dtype)
