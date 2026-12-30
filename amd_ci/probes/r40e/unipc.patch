@@ -1,0 +1,233 @@
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index de614b41..f5bcbd57 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -57,6 +57,7 @@ enum sample_method_t {
+     DPMPP2M_SDE_SAMPLE_METHOD,
+     DPMPP2M_SDE_BT_SAMPLE_METHOD,
+     LMS_SAMPLE_METHOD,
++    UNIPC_SAMPLE_METHOD,
+     SAMPLE_METHOD_COUNT
+ };
+ 
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 2641bd75..dc855aec 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2514,7 +2514,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                                               float frame_rate,
+                                               const sd_cache_params_t* cache_params,
+                                               bool preview_final_step,
+-                                              const sd::Tensor<float>& video_positions) {
++                                              const sd::Tensor<float>& video_positions,
++                                              UniPCHistory* unipc_history) {
+     struct RunnerEndOnExit {
+         GGMLRunner* runner = nullptr;
+         ~RunnerEndOnExit() {
+@@ -3171,7 +3172,7 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+         LOG_DEBUG("sigmas: %s", oss.str().c_str());
+     }
+ 
+-    auto x0_opt = sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser);
++    auto x0_opt = sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, unipc_history);
+     if (x0_opt.empty()) {
+         LOG_ERROR("Diffusion model sampling failed");
+         if (control_net) {
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index 16e95cbb..88eaa537 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -26,6 +26,7 @@
+ 
+ class RNG;
+ struct Denoiser;
++struct UniPCHistory;
+ struct LoraModel;
+ struct ConditionerParams;
+ class ConditioningCache;
+@@ -520,7 +521,8 @@ public:
+                              float frame_rate,
+                              const sd_cache_params_t* cache_params,
+                              bool preview_final_step,
+-                             const sd::Tensor<float>& video_positions = {});
++                             const sd::Tensor<float>& video_positions = {},
++                             UniPCHistory* unipc_history              = nullptr);
+ 
+     int get_vae_scale_factor();
+ 
+diff --git a/src/pipeline/request.cpp b/src/pipeline/request.cpp
+index e491bb20..c69b9a10 100644
+--- a/src/pipeline/request.cpp
++++ b/src/pipeline/request.cpp
+@@ -37,6 +37,7 @@ namespace sd::pipeline {
+         "DPM++ (2M) SDE",
+         "DPM++ (2M) SDE BT",
+         "LMS",
++        "UniPC",
+     };
+ 
+     static_assert(SAMPLE_METHOD_COUNT == sizeof(sampling_methods_str) / sizeof(sampling_methods_str[0]),
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index d55ba0f4..60c73e62 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2002,6 +2002,7 @@ namespace sd::pipeline {
+ 
+         sd::Tensor<float> x_t   = latents.init_latent;
+         sd::Tensor<float> noise = sd::Tensor<float>::randn_like(x_t, sd->rng);
++        UniPCHistory unipc_history;
+ 
+         if (plan.high_noise_sample_steps > 0) {
+             if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
+@@ -2042,7 +2043,8 @@ namespace sd::pipeline {
+                                                        static_cast<float>(request.fps),
+                                                        request.cache_params,
+                                                        true,
+-                                                       latents.video_positions);
++                                                       latents.video_positions,
++                                                       &unipc_history);
+             int64_t sampling_end          = ggml_time_ms();
+             if (x_t_sampled.empty()) {
+                 LOG_ERROR("sampling(high noise) failed after %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);
+@@ -2091,7 +2093,8 @@ namespace sd::pipeline {
+                                                     static_cast<float>(request.fps),
+                                                     request.cache_params,
+                                                     plan.high_noise_sample_steps <= 0,
+-                                                    latents.video_positions);
++                                                    latents.video_positions,
++                                                    &unipc_history);
+         host_release.reset();
+ 
+         int64_t sampling_end = ggml_time_ms();
+diff --git a/src/runtime/denoiser.hpp b/src/runtime/denoiser.hpp
+index b9356073..38755252 100644
+--- a/src/runtime/denoiser.hpp
++++ b/src/runtime/denoiser.hpp
+@@ -3118,6 +3118,96 @@ static std::unique_ptr<NoiseSampler> make_noise_sampler(const sd::Tensor<float>&
+     return std::make_unique<IIDGaussianNoiseSampler>(x, rng);
+ }
+ 
++// What UniPC keeps from step to step. Wan2.2 A14B samples with two experts one after the other: the second one goes on
++// with the history of the first.
++struct UniPCHistory {
++    sd::Tensor<float> x;         // the corrected latent of the last step
++    sd::Tensor<float> x0;        // the prediction of the last step
++    sd::Tensor<float> x0_older;  // and of the one before
++    float sigma       = 0.f;
++    float sigma_older = 0.f;
++    int order         = 0;  // of the last step, 0 = nothing sampled yet
++};
++
++// UniPC (https://arxiv.org/abs/2302.04867) of order 2 with B(h) = e^h - 1 and the corrector, on x0: the solver the makers
++// of Wan ship with their models, as diffusers' UniPCMultistepScheduler computes it ("bh2", lower_order_final). One
++// evaluation of the model per step.
++static sd::Tensor<float> sample_unipc(denoise_cb_t model,
++                                      sd::Tensor<float> x,
++                                      const std::vector<float>& sigmas,
++                                      bool is_flow_denoiser,
++                                      UniPCHistory* history = nullptr) {
++    // Flow models mix (1 - sigma) of the picture with sigma of noise; pure noise has no logarithm, so it is cut there.
++    auto level = [&](float sigma) { return is_flow_denoiser ? std::min(double(sigma), 1.0 - 1e-6) : double(sigma); };
++    auto alpha = [&](float sigma) { return is_flow_denoiser ? 1.0 - level(sigma) : 1.0; };
++    auto lamda = [&](float sigma) { return std::log(alpha(sigma)) - std::log(level(sigma)); };
++
++    // The step from one level to another: x * keep - move * x0 - move * (weighted differences to x0).
++    struct Step {
++        double keep, move, hh, rk;
++    };
++    auto step_to = [&](float from, float to, float older, int order) {
++        const double h = lamda(to) - lamda(from);
++        return Step{level(to) / level(from), alpha(to) * std::expm1(-h), -h, order == 2 ? (lamda(older) - lamda(from)) / h : 1.0};
++    };
++
++    UniPCHistory own;
++    UniPCHistory& last = history != nullptr ? *history : own;
++
++    const int steps = static_cast<int>(sigmas.size()) - 1;
++    for (int i = 0; i < steps; i++) {
++        const float sigma = sigmas[i];
++        if (sigma == sigmas[i + 1]) {
++            continue;
++        }
++        auto denoised_opt = model(x, sigma, i + 1);
++        if (denoised_opt.pred.empty()) {
++            return {};
++        }
++        sd::Tensor<float> x0 = std::move(denoised_opt.pred);
++        if (sigmas[i + 1] == 0.f) {
++            return x0;  // the last step has order 1: it lands on the prediction
++        }
++
++        if (last.order > 0) {
++            // Corrector: take the last step again, now that the prediction at its end is known.
++            const Step s     = step_to(last.sigma, sigma, last.sigma_older, last.order);
++            const double phi = std::expm1(s.hh) / s.hh - 1.0;
++            const double b1  = phi / std::expm1(s.hh);
++            double older     = 0.0;
++            double newest    = 0.5;
++            if (last.order == 2) {
++                const double b2 = (phi / s.hh - 0.5) * 2.0 / std::expm1(s.hh);
++                older           = (b1 - b2) / (1.0 - s.rk);
++                newest          = b1 - older;
++                older /= s.rk;
++            }
++            x = static_cast<float>(s.keep) * last.x - static_cast<float>(s.move * (1.0 - older - newest)) * last.x0 -
++                static_cast<float>(s.move * newest) * x0;
++            if (last.order == 2) {
++                x -= static_cast<float>(s.move * older) * last.x0_older;
++            }
++        }
++
++        const int order  = last.order > 0 ? 2 : 1;
++        last.x0_older    = std::move(last.x0);
++        last.sigma_older = last.sigma;
++        last.x0          = std::move(x0);
++        last.sigma       = sigma;
++        last.order       = order;
++        last.x           = std::move(x);
++
++        // Predictor.
++        const Step s       = step_to(sigma, sigmas[i + 1], last.sigma_older, order);
++        const double older = order == 2 ? 0.5 / s.rk : 0.0;
++        x                  = static_cast<float>(s.keep) * last.x - static_cast<float>(s.move * (1.0 - older)) * last.x0;
++        if (order == 2) {
++            x -= static_cast<float>(s.move * older) * last.x0_older;
++        }
++    }
++    return x;
++}
++
+ // k diffusion reverse ODE: dx = (x - D(x;\sigma)) / \sigma dt; \sigma(t) = t
+ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+                                             denoise_cb_t model,
+@@ -3127,7 +3217,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+                                             float eta,
+                                             bool is_flow_denoiser,
+                                             const char* extra_sample_args,
+-                                            std::shared_ptr<Denoiser> denoiser_for_dispatch = nullptr) {
++                                            std::shared_ptr<Denoiser> denoiser_for_dispatch = nullptr,
++                                            UniPCHistory* unipc_history                     = nullptr) {
+     if (denoiser_for_dispatch) {
+         if (auto sefi = std::dynamic_pointer_cast<SefiFlowDenoiser>(denoiser_for_dispatch)) {
+             return sample_sefi_euler(sefi.get(), model, std::move(x));
+@@ -3177,6 +3268,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+             return sample_tcd(model, std::move(x), sigmas, *noise_sampler, eta);
+         case LMS_SAMPLE_METHOD:
+             return sample_lms(model, std::move(x), sigmas, extra_args);
++        case UNIPC_SAMPLE_METHOD:
++            return sample_unipc(model, std::move(x), sigmas, is_flow_denoiser, unipc_history);
+         case EULER_CFG_PP_SAMPLE_METHOD:
+             return sample_euler_cfg_pp(model, std::move(x), sigmas);
+         case EULER_A_CFG_PP_SAMPLE_METHOD:
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index 5bd06934..bd3a78b0 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -101,6 +101,7 @@ const char* sample_method_to_str[] = {
+     "dpm++2m_sde",
+     "dpm++2m_sde_bt",
+     "lms",
++    "unipc",
+ };
+ 
+ static_assert(SAMPLE_METHOD_COUNT == sizeof(sample_method_to_str) / sizeof(sample_method_to_str[0]),
