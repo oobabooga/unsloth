@@ -1,0 +1,109 @@
+diff --git a/studio/backend/core/inference/gpu_residency.py b/studio/backend/core/inference/gpu_residency.py
+index 2c62a7f00e0..7e632d3eee8 100644
+--- a/studio/backend/core/inference/gpu_residency.py
++++ b/studio/backend/core/inference/gpu_residency.py
+@@ -9,6 +9,7 @@ import copy
+ import os
+ import sys
+ import threading
++import time
+ from contextvars import ContextVar
+ from types import SimpleNamespace
+ from typing import Any, Iterable, Optional
+@@ -1306,22 +1307,38 @@ def _amd_apu_pool(gpu: int) -> Optional[dict]:
+     }
+ 
+ 
+-def _pool_without_torch() -> Optional[dict[int, dict]]:
++# (llama-server, when, the one GPU with its own memory or None). Reading the cards starts a process (0.3 s on a Radeon).
++_card_seen: Optional[tuple[str, float, Optional[int]]] = None
++_CARD_SEEN_S = 600
++
++
++def _pool_without_torch(*, index_only: bool = False) -> Optional[dict[int, dict]]:
++    """The free memory is always read anew; which card it is, and that there is none, holds for ten minutes."""
++    global _card_seen
+     from core.inference.llama_cpp import LlamaCppBackend
+     from core.inference.sd_cpp_args import metal_without_torch
+ 
+     if metal_without_torch():
+         return _metal_pool()[0]
++    engine, seen = LlamaCppBackend._find_llama_server_binary(), _card_seen
++    if engine and seen and seen[0] == engine and time.monotonic() - seen[1] < _CARD_SEEN_S:
++        if seen[2] is None:
++            return None
++        if index_only:
++            return {seen[2]: {}}
+     cards = LlamaCppBackend._get_gpu_memory()
+-    if len(cards) != 1 or cards[0][2] <= 0:
++    gpu = int(cards[0][0]) if len(cards) == 1 and cards[0][2] > 0 else None
++    if engine:
++        # An empty list can be a failed reading: ask again next time.
++        _card_seen = (engine, time.monotonic(), gpu) if cards else None
++    if gpu is None:
+         return None
+-    gpu, free, total = cards[0]
+-    return {int(gpu): {"free_mib": int(free), "total_mib": int(total)}}
++    return {gpu: {"free_mib": int(cards[0][1]), "total_mib": int(cards[0][2])}}
+ 
+ 
+ def _gpus_without_torch() -> list[int]:
+     from core.inference.torch_free import torch_absent
+-    return list(_pool_without_torch() or ()) if torch_absent() else []
++    return list(_pool_without_torch(index_only = True) or ()) if torch_absent() else []
+ 
+ 
+ def _free_mib_by_gpu() -> tuple[Optional[dict[int, dict]], Optional[str]]:
+diff --git a/studio/backend/tests/test_one_model_at_a_time_without_torch.py b/studio/backend/tests/test_one_model_at_a_time_without_torch.py
+index 962de65355d..795aacdb4d2 100644
+--- a/studio/backend/tests/test_one_model_at_a_time_without_torch.py
++++ b/studio/backend/tests/test_one_model_at_a_time_without_torch.py
+@@ -211,6 +211,8 @@ def studio(monkeypatch, tmp_path):
+         monkeypatch.setattr(sd_cpp_args, "metal_is_paravirtual", lambda: name == "mac-vm")
+         monkeypatch.setattr(sd_cpp_backend, "_installed_accelerator_of", lambda _b: build)
+ 
++    monkeypatch.setattr(gpu_residency, "_card_seen", None)
++
+     def memory(free_mib):
+         monkeypatch.setattr(
+             LlamaCppBackend,
+@@ -359,6 +361,39 @@ def test_unreadable_memory_counts_as_no_room(studio, monkeypatch, cards):
+     assert studio.loaded() == {"image"}
+ 
+ 
++@pytest.mark.parametrize(
++    "cards, readings, gpus",
++    [
++        ([(0, 20_000, 0)], 1, []),
++        ([(0, 20_000, 24_000), (1, 20_000, 24_000)], 1, []),
++        ([(0, 20_000, 24_000)], 1, [0]),
++        ([], 3, []),
++    ],
++    ids = ["shared memory", "two cards", "one card", "failed reading"],
++)
++def test_a_load_does_not_read_the_same_card_again(studio, monkeypatch, cards, readings, gpus):
++    studio.machine("windows-cuda")
++    read, now = [], [1000.0]
++    monkeypatch.setattr(gpu_residency, "time", SimpleNamespace(monotonic = lambda: now[0]))
++    monkeypatch.setattr(LlamaCppBackend, "_find_llama_server_binary", staticmethod(lambda: "one"))
++    monkeypatch.setattr(
++        LlamaCppBackend, "_get_gpu_memory", staticmethod(lambda *_a, **_k: read.append(1) or cards)
++    )
++    assert [gpu_residency._gpus_without_torch() for _ in range(3)] == [gpus] * 3
++    assert len(read) == readings
++    # The free memory decides what fits beside what: always a new reading.
++    if gpus:
++        assert gpu_residency._pool_without_torch() == {0: {"free_mib": 20_000, "total_mib": 24_000}}
++        assert len(read) == readings + 1
++    # A card plugged in later, or another engine build.
++    read.clear()
++    now[0] += gpu_residency._CARD_SEEN_S + 1
++    gpu_residency._gpus_without_torch()
++    monkeypatch.setattr(LlamaCppBackend, "_find_llama_server_binary", staticmethod(lambda: "two"))
++    gpu_residency._gpus_without_torch()
++    assert len(read) == 2
++
++
+ def test_a_file_still_to_be_downloaded_has_no_price(studio, monkeypatch):
+     studio.machine("windows-cuda")
+     studio.memory(60_000)
