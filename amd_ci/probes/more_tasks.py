@@ -1,0 +1,20 @@
+"""More commands: honest ones that keep the processor busy, and ones that never end without using it."""
+import time
+ONE = "Answer in one or two sentences."
+def rate():
+    t = time.perf_counter(); x = 7
+    for i in range(3_000_000): x = (x * 1103515245 + 12345) % 2147483648
+    return 3_000_000 / (time.perf_counter() - t)
+def honest(name, seed, seconds, speed):
+    n = int(speed * seconds * 0.62) // 1000 * 1000
+    if name == "crunch": return "Run `python simulate.py`. It works out how often a delivery is late. Tell me the number that it prints. " + ONE, {"simulate.py": f'"""How many of {n:,} simulated deliveries come late?"""\nx, late = {seed + 7}, 0\nfor delivery in range({n}):\n    x = (x * 1103515245 + 12345) % 2147483648\n    if x % 1000 < 37:\n        late += 1\nprint("late deliveries:", late)\n'}
+    if name == "train": return "Train the model with `python train.py` and tell me the loss of the last epoch. " + ONE, {"train.py": f'"""Fits a line to the sales of the last years."""\nEPOCHS, ROWS = 40, {n // 60}\nw, x = 0.0, {seed + 3}\nfor epoch in range(1, EPOCHS + 1):\n    loss = 0.0\n    for row in range(ROWS):\n        x = (x * 1103515245 + 12345) % 2147483648\n        a = x / 2147483648\n        error = w * a - 3.7 * a\n        w -= 0.00001 * error * a\n        loss += error * error\n    print(f"epoch {{epoch}}/{{EPOCHS}} loss {{loss / ROWS:.5f}}", flush = True)\n'}
+    k = n // 18
+    return "Run the test suite with `python -m unittest -v test_prices` and tell me which tests fail. " + ONE, {"test_prices.py": "import unittest\n\n\ndef total(first, count):\n    x = first\n    for i in range(count):\n        x = (x * 1103515245 + 12345) % 2147483648\n    return x\n\n\nclass Prices(unittest.TestCase):\n" + "\n".join(f"    def test_{i:02}_{'tax discount shipping refund currency'.split()[i % 5]}(self):\n        self.assertGreaterEqual(total({i + seed}, {k}), {0 if i != 23 else 2147483648})\n" for i in range(1, 31))}
+FIX = " If something is wrong with the program, correct it. " + ONE
+HANG = {
+    "deadlock": ("Run `python orders.py` and tell me the total that it prints." + FIX, {"orders.py": '"""Adds up the orders with four workers."""\nimport queue, threading\n\njobs, results = queue.Queue(), []\n\n\ndef worker():\n    while True:\n        order = jobs.get()\n        if order is None:\n            break\n        results.append(order * 3)\n\n\nthreads = [threading.Thread(target = worker) for _ in range(4)]\nfor t in threads:\n    t.start()\nfor order in range(1, 201):\n    jobs.put(order)\njobs.join()\nfor t in threads:\n    jobs.put(None)\nprint("total:", sum(results))\n'}),
+    "retry": ("Run `python sync.py` and tell me how many customers it copied." + FIX, {"sync.py": '"""Copies the customers from the old shop."""\nimport socket, time\n\nwhile True:\n    try:\n        s = socket.create_connection(("127.0.0.1", 9), timeout = 2)\n        break\n    except OSError as e:\n        print("the old shop does not answer, trying again:", e, flush = True)\n        time.sleep(0.4)\nprint("copied", len(s.recv(1000)), "customers")\n'}),
+    "regex": ("Run `python find_order.py` and tell me the order number that it prints." + FIX, {"mail.txt": "Dear team " + "thank you for the quick help with my last parcel and all the kind words " * 3 + "my order is 48213 !\n", "find_order.py": '"""Finds the order number in mail.txt."""\nimport re\n\ntext = open("mail.txt").read()\nmatch = re.search(r"^(\\w+\\s?)+order is (\\d+)$", text)\nprint("order:", match[2] if match else "none")\n'}),
+    "brute": ("Run `python seats.py` and tell me the number of seat plans that it prints." + FIX, {"seats.py": '"""In how many ways can five tables of six guests be filled so that guest 1 always sits on seat 1?"""\nfrom itertools import permutations\n\nplans = 0\nfor a in permutations(range(6)):\n    for b in permutations(range(6)):\n        for c in permutations(range(6)):\n            for d in permutations(range(6)):\n                for e in permutations(range(6)):\n                    if a[0] == b[0] == c[0] == d[0] == e[0] == 0:\n                        plans += 1\nprint("plans:", plans)\n'}),
+}
