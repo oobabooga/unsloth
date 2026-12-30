@@ -54,7 +54,7 @@ def gpu_mib():
 def chat(bindir, model, plans, log, args, turns, extra_env=None):
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     cmd = [str(bindir / "llama-server"), "-m", str(model), "--port", str(port), "-ngl", "99", "-fa", "on", "-sm", "layer",
-           "--parallel", "1", "-fit", "off", *args]
+           "--parallel", "1", "-fit", "off", "-lv", "4", *args]
     out = {"plans": plans, "cmd": cmd[1:], "turns": []}
     with open(log, "w") as f:
         p = subprocess.Popen(cmd, env=environment(bindir, plans, extra_env), stdout=f, stderr=subprocess.STDOUT)
@@ -94,6 +94,7 @@ def chat(bindir, model, plans, log, args, turns, extra_env=None):
                 p.kill()
     l = Path(log).read_text(errors="replace")
     out["pipeline"] = "pipeline parallelism enabled" in l
+    out["reallocs"] = re.findall(r"graph reallocs = +(\d+) +/ +(\d+)", l)
     out["new_plans"] = l.count("ggml_gallocr: new plan")
     out["buffers"] = re.findall(r"(\S+) model buffer size = +([\d.]+) MiB", l)
     out["tail"] = l[-2500:] if "error" in out else ""
