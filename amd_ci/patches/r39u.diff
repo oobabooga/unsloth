@@ -1,0 +1,160 @@
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 71692a69197..60ffbb588b9 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -2476,7 +2476,7 @@ _REPEATED_DEVICE_LOSS_HINT = (
+ def _with_low_vram_budget_hint(state: Any, exc: Exception) -> Exception:
+     """Adds the VRAM Budget hint when sd.cpp declined under that setting's cap."""
+     # A block split carries its budgets in the offload flags.
+-    capped = state.vram_cap or (
++    capped = (state.vram_cap and state.device != "vulkan") or (
+         "--max-vram" in state.offload_flags
+         and _user_budget_reserve_mib(1 << 20, state.vram_fraction) > 0
+     )
+@@ -3647,6 +3647,60 @@ def _resolved_server_physical_gpu_id(
+     return visible[local_ordinal]
+ 
+ 
++# sd.cpp plans a render by what the driver reports as free. On Windows a Radeon driver leaves out what other programs
++# hold. With 1 GB of 8.3 GB held by others, Qwen-Image-2.1-Turbo failed at 2048 px and an edit took 172 s instead of
++# 133 s.
++_SHARED_GPU_KEEP_FREE_MIB = 1024
++# sd.cpp keeps this much back by itself.
++_SHARED_GPU_OTHERS_MIN_MIB = 256
++_SHARED_GPU_READ_S = 1.0
++
++
++def _shared_gpu_held_mib() -> Optional[int]:
++    """What every program holds on the Radeon, read once the old engine has stopped. None: unread or too slow."""
++    from core.inference.llama_cpp import _windows_amd_others_bytes
++
++    found: list[Optional[int]] = []
++    reader = threading.Thread(
++        target = lambda: found.append(_windows_amd_others_bytes()),
++        name = "sd-cpp-gpu-memory",
++        daemon = True,
++    )
++    started = time.monotonic()
++    reader.start()
++    reader.join(_SHARED_GPU_READ_S)
++    held = found[0] if found else None
++    logger.debug("sd_cpp.vram_budget: GPU memory read in %.3f s", time.monotonic() - started)
++    return None if held is None else held >> 20
++
++
++def _shared_gpu_vram_cap(binary: Optional[str], flags: Sequence[str]) -> Optional[str]:
++    """``--max-vram`` for a Radeon chip that borrows its memory from the RAM under Windows, while others use it too."""
++    from core.inference import diffusion_memory
++
++    if (
++        "--offload-to-cpu" not in flags
++        or "--max-vram" in flags
++        or sys.platform != "win32"
++        or not sd_cpp_args_mod.explicit_vram_budget_enabled()
++        or "--max-vram" not in sd_cpp_graph_cut_options(binary)
++    ):
++        return None
++    total = diffusion_memory._system_memory_mib()[0]
++    own = diffusion_memory.vulkan_radeon_chip_dedicated_mib()
++    if total is None or own is None:
++        return None
++    others = _shared_gpu_held_mib()
++    if others is None or others < _SHARED_GPU_OTHERS_MIN_MIB:
++        logger.info("sd_cpp.vram_budget: no limit (other programs hold %s MiB)", others)
++        return None
++    # Windows lends the chip up to half of the RAM.
++    room = own + total // 2 - others - _SHARED_GPU_KEEP_FREE_MIB
++    cap = f"{int(max(room, 1024) / 1024 * 100) / 100:.2f}"
++    logger.info("sd_cpp.vram_budget: --max-vram %s (other programs hold %s MiB)", cap, others)
++    return cap
++
++
+ def _image_vram_cap(
+     binary: Optional[str],
+     device: str,
+@@ -3658,6 +3712,8 @@ def _image_vram_cap(
+     ordinals the server renders on; empty means sd.cpp picks, so the card with the least room
+     counts.
+     """
++    if device == "vulkan":
++        return _shared_gpu_vram_cap(binary, flags)
+     if device != "cuda" or fraction is None or _user_budget_reserve_mib(1 << 20, fraction) <= 0:
+         return None
+     # A block split already carries one budget per card.
+diff --git a/studio/backend/tests/test_small_radeon_pc_without_torch.py b/studio/backend/tests/test_small_radeon_pc_without_torch.py
+index 781a4206e96..450761fb224 100644
+--- a/studio/backend/tests/test_small_radeon_pc_without_torch.py
++++ b/studio/backend/tests/test_small_radeon_pc_without_torch.py
+@@ -15,6 +15,7 @@ from core.inference import (
+     diffusion_families,
+     diffusion_memory as dm,
+     diffusion_small_host,
++    llama_cpp,
+     sd_cpp_args,
+     sd_cpp_backend,
+     sd_cpp_multigpu,
+@@ -209,5 +210,64 @@ def test_other_loads_keep_their_plan(load, host):
+     assert load(**host) == host.get("offload", OFFLOAD)
+ 
+ 
++@pytest.mark.parametrize(
++    "cap, host",
++    [
++        ("6.09", {}),
++        ("6.80", {"others": 300}),
++        ("4.09", {"others": 3072}),
++        (None, {"others": 200}),
++        (None, {"others": None}),
++        ("2.25", {"ram_gb": 7.5}),
++        ("1.00", {"ram_gb": 3.8}),
++        ("10.09", {"ram_gb": 23.2}),
++        ("14.09", {"ram_gb": 31.2}),
++        ("9.50", {"ram_gb": 15, "amd": ({**CHIP, "dedicated_memory_bytes": 4 << 30},)}),
++        (None, {"amd": (CARD,)}),
++        (None, {"platform": "linux"}),
++        (None, {"offload": ON_THE_CHIP}),
++        (None, {"offload": (*OFFLOAD, "--max-vram", "4.00")}),
++        (None, {"options": frozenset()}),
++        (None, {"env": "off"}),
++        (None, {"device": "cpu"}),
++    ],
++)
++def test_a_render_leaves_room_for_what_other_programs_hold(pc, monkeypatch, cap, host):
++    held = host.pop("others", 1024)
++    monkeypatch.setattr(
++        llama_cpp, "_windows_amd_others_bytes", lambda: None if held is None else held << 20
++    )
++    monkeypatch.setenv(sd_cpp_args.GRAPH_CUT_EXPLICIT_BUDGET_ENV, host.pop("env", ""))
++    options = host.pop("options", frozenset({"--max-vram"}))
++    monkeypatch.setattr(sd_cpp_backend, "sd_cpp_graph_cut_options", lambda _binary: options)
++    flags, device = host.pop("offload", OFFLOAD), host.pop("device", "vulkan")
++    pc(**host)
++    assert sd_cpp_backend._image_vram_cap("/x/sd-server", device, [], flags, None) == cap
++
++
++def test_a_reading_that_hangs_sets_no_limit(pc, monkeypatch):
++    pc()
++    monkeypatch.setattr(sd_cpp_backend, "sd_cpp_graph_cut_options", lambda _binary: {"--max-vram"})
++    monkeypatch.setattr(sd_cpp_backend, "_SHARED_GPU_READ_S", 0.05)
++    release = threading.Event()
++    monkeypatch.setattr(
++        llama_cpp, "_windows_amd_others_bytes", lambda: release.wait(10) and 4096 << 20
++    )
++    try:
++        assert sd_cpp_backend._shared_gpu_vram_cap("/x/sd-server", OFFLOAD) is None
++    finally:
++        release.set()
++
++
++def test_the_automatic_limit_does_not_blame_the_vram_budget_setting(monkeypatch):
++    monkeypatch.setattr(sd_cpp_args, "is_vram_refusal_text", lambda _text: True)
++    state = SimpleNamespace(vram_cap = "6.00", offload_flags = OFFLOAD, vram_fraction = None)
++    hint = sd_cpp_args.LOW_VRAM_BUDGET_HINT
++    for device, named in (("vulkan", False), ("cuda", True)):
++        state.device = device
++        shown = str(sd_cpp_backend._with_low_vram_budget_hint(state, RuntimeError("no")))
++        assert (hint in shown) is named
++
++
+ def test_weights_that_do_not_fit_are_still_read_from_the_disk(load):
+     assert load(ram = 6_000) == (*OFFLOAD, "--mmap")
