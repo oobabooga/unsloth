@@ -1,0 +1,383 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index d48608b04d..68e0cbe31e 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -9759,6 +9759,7 @@ class DiffusionBackend:
+                 kwargs.get("hf_token"),
+                 allow_network = not local_files_only,
+             )
++            gguf_name = kwargs.get("gguf_filename")
+             shortfall = self.declared_footprint_shortfall(
+                 fam,
+                 kwargs["repo_id"],
+@@ -9776,6 +9777,21 @@ class DiffusionBackend:
+                 gpu_ordinal = kwargs.get("gpu_ordinal"),
+                 memory_mode = kwargs.get("memory_mode"),
+                 cpu_offload = bool(kwargs.get("cpu_offload")),
++                all_on_disk = lambda: all(
++                    self._hub_file_is_loadable(repo, name, None, size)
++                    for repo, name, size in (
++                        *(
++                            (kwargs["repo_id"] if name == gguf_name else fetch_base, name, size)
++                            for name, size in resident_sizes
++                        ),
++                        *fetch_te_files,
++                        *(
++                            ((dit_prequant[0], dit_prequant[1], int(dit_prequant[2] or 0)),)
++                            if dit_prequant is not None and kind == "pipeline"
++                            else ()
++                        ),
++                    )
++                ),
+             )
+             if shortfall is not None:
+                 logger.error(
+@@ -12146,6 +12162,7 @@ class DiffusionBackend:
+                 gpu_ordinal = load_kwargs.get("gpu_ordinal"),
+                 memory_mode = load_kwargs.get("memory_mode"),
+                 cpu_offload = bool(load_kwargs.get("cpu_offload")),
++                all_on_disk = lambda: not entries and not plan_failures,
+             )
+             if incompatible is not None:
+                 incompatible_code = UNIFIED_OVERSIZE_REFUSAL_CODE
+@@ -19348,6 +19365,7 @@ class DiffusionBackend:
+         gpu_ordinal: Optional[int] = None,
+         memory_mode: Optional[str] = None,
+         cpu_offload: bool = False,
++        all_on_disk: Optional[Callable[[], bool]] = None,
+     ) -> Optional[str]:
+         """Check capacity before download, allowing for models this load will replace."""
+         if fam is None or kind not in ("pipeline", "gguf"):
+@@ -19415,8 +19433,13 @@ class DiffusionBackend:
+             # As for video, credit the RAM a model being replaced can give back.
+             from .diffusion_memory import replaceable_ram_mib
+             plan.estimates["replaced_ram_mib"] = replaceable_ram_mib(device_memory)
+-        if message is not None and apu_pool_takes(plan, family = fam.name, logger = logger):
++        if message is None or apu_pool_takes(plan, family = fam.name, logger = logger):
+             return None
++        # The load asks the memory free now. On Windows a download may still take some of it.
++        if sys.platform.startswith("linux") or (all_on_disk is not None and all_on_disk()):
++            now = replace(plan, device_memory = device_memory)
++            if apu_pool_takes(now, family = fam.name, logger = logger):
++                return None
+         return message
+ 
+     def _ideogram4_fp8_storage(
+diff --git a/studio/backend/core/inference/diffusion_fast_load.py b/studio/backend/core/inference/diffusion_fast_load.py
+index 5e6bdf7c89..9bb653d28b 100644
+--- a/studio/backend/core/inference/diffusion_fast_load.py
++++ b/studio/backend/core/inference/diffusion_fast_load.py
+@@ -907,7 +907,12 @@ def _host_room_for(nbytes: int, device: Any = None) -> tuple[bool, str]:
+     own = rocm_windows_apu_own_free_bytes(device)
+     if own is not None and nbytes <= own:
+         commit = _commit_room_mib()
+-        if commit is not None and commit - (nbytes >> 20) >= _RESERVE_MIB:
++        if commit is not None:
++            if commit - (nbytes >> 20) < _RESERVE_MIB:
++                return (
++                    False,
++                    f"Windows can promise {commit / 1024:.1f} GiB more, however much RAM is free",
++                )
+             return True, f"{own / 1024**3:.1f} GiB of the GPU's own memory are free"
+     pressure, reason = pressure_decision(nbytes)
+     return not pressure, reason
+diff --git a/studio/backend/core/inference/diffusion_memory.py b/studio/backend/core/inference/diffusion_memory.py
+index d33c695eff..e378e1d355 100644
+--- a/studio/backend/core/inference/diffusion_memory.py
++++ b/studio/backend/core/inference/diffusion_memory.py
+@@ -2001,7 +2001,8 @@ def _cuda_memory_reading(
+         if kind == "unified_memory" and apu_pool_is_card():
+             free_mib, total_mib = _windows_apu_share_or_no_room(free_mib, total_mib, ordinal)
+             kind = "discrete_vram"
+-        return free_mib, total_mib, kind, None
++        basis = GPU_OWN_MEMORY if own is not None and kind == "unified_memory" else None
++        return free_mib, total_mib, kind, basis
+     except Exception:
+         return None, None, "discrete_vram", None
+ 
+@@ -2040,6 +2041,8 @@ def _windows_apu_share_or_no_room(
+ 
+ 
+ WINDOWS_COMMIT_CREDIT = "windows_commit"
++# Set aside by the firmware: Windows cannot use it, so its own needs are not in it.
++GPU_OWN_MEMORY = "gpu_own_memory"
+ _WIN_IGPU_COMMIT_CAP_ENV = "UNSLOTH_DIFFUSION_WIN_IGPU_COMMIT_CAP"
+ 
+ 
+@@ -2614,6 +2617,8 @@ def _rocm_linux_apu_os_room_outside_pool(
+ def _budget_reserve_kind(memory: DeviceMemory) -> str:
+     if getattr(memory, "metal_working_set_mib", None) is not None:
+         return METAL_WORKING_SET
++    if getattr(memory, "credit_basis", None) == GPU_OWN_MEMORY:
++        return _ROCM_APU_POOL
+     return _ROCM_APU_POOL if _rocm_linux_apu_os_room_outside_pool(memory) else memory.memory_kind
+ 
+ 
+@@ -3889,8 +3894,10 @@ def _pool_too_small_for_denoiser(
+     companion_dense_mib: Optional[int],
+     base_overhead_mib: int,
+     budget_mib: Optional[int],
++    text_encoder_dense_mib: Optional[int] = None,
+ ) -> bool:
+-    """Whole-module offload can leave no room for the steps (FLUX.2 klein 4B, 32 GB PC)."""
++    """Whole-module offload can leave no room for the steps (FLUX.2 klein 4B, 32 GB PC) or for the text encoder
++    (klein 9B GGUF, 48 GB PC)."""
+     if _APU_POOL_CARD.get() is not True or None in (
+         model_dense_mib,
+         companion_dense_mib,
+@@ -3898,7 +3905,10 @@ def _pool_too_small_for_denoiser(
+     ):
+         return False
+     denoiser = int(model_dense_mib) - int(companion_dense_mib)
+-    return denoiser > 0 and denoiser + int(base_overhead_mib) > int(budget_mib)
++    return denoiser > 0 and (
++        denoiser + int(base_overhead_mib) > int(budget_mib)
++        or int(text_encoder_dense_mib or 0) > int(budget_mib)
++    )
+ 
+ 
+ def system_ram_reserve_mib(available_mib: int) -> int:
+@@ -4355,13 +4365,17 @@ def _plan_diffusion_memory_one(
+         stream_text_encoders = True
+         reasons.append(_STREAMED_TE_REASON)
+     elif _pool_too_small_for_denoiser(
+-        model_dense_mib, companion_dense_mib, base_overhead_mib, budget
++        model_dense_mib,
++        companion_dense_mib,
++        base_overhead_mib,
++        budget,
++        text_encoder_dense_mib,
+     ):
+         policy = OFFLOAD_GROUP
+         stream_text_encoders = True
+         estimates[_POOL_STREAMS_DENOISER] = 1
+         reasons.append(
+-            "the GPU's pool cannot hold the whole transformer and room to work; it streams, and so do the text encoders"
++            "the GPU's pool cannot hold the whole transformer or text encoder and room to work; it streams, and so do the text encoders"
+         )
+     else:
+         policy = OFFLOAD_MODEL
+diff --git a/studio/backend/core/inference/video.py b/studio/backend/core/inference/video.py
+index b81d7c627f..4d6b39590d 100644
+--- a/studio/backend/core/inference/video.py
++++ b/studio/backend/core/inference/video.py
+@@ -13951,7 +13951,10 @@ class VideoBackend:
+             logger.debug("video.memory: size check before the download skipped: %r", exc)
+             return None
+         message = unified_memory_shortfall_message(plan, family = fam.name)
+-        if message is not None and apu_pool_takes(plan, family = fam.name, logger = logger):
++        # The load asks the memory free now, which can leave more room beside the pool than the full size does.
++        if message is not None and any(
++            apu_pool_takes(asked, family = fam.name, logger = logger) for asked in (plan, current)
++        ):
+             return None
+         return None if staged_could_fit else message
+ 
+diff --git a/studio/backend/core/inference/windows_free_pages.py b/studio/backend/core/inference/windows_free_pages.py
+index 7d69716183..a2a0ffaac3 100644
+--- a/studio/backend/core/inference/windows_free_pages.py
++++ b/studio/backend/core/inference/windows_free_pages.py
+@@ -307,7 +307,7 @@ def make_room_for_load(
+ 
+     done = None
+     try:
+-        from utils.hardware import rocm_windows_apu_own_memory
++        from utils.hardware import rocm_windows_apu_own_free_bytes, rocm_windows_apu_own_memory
+ 
+         from .host_pinning import rocm_is_integrated
+ 
+@@ -315,6 +315,9 @@ def make_room_for_load(
+         if rocm_is_integrated(device) and rocm_windows_apu_own_memory(device) is None:
+             if not isinstance(need_mib, (int, float)):
+                 need_mib = (getattr(need_mib, "estimates", None) or {}).get("resident_required_mib")
++            if need_mib:
++                # The GPU's own memory fills first and is no RAM.
++                need_mib = max(0, need_mib - ((rocm_windows_apu_own_free_bytes(device) or 0) >> 20))
+             done = make_room(need_mib, tuple(keep_repos), logger, stopped)
+     except Exception:  # noqa: BLE001 - a slower card at worst
+         pass
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_offload.py b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+index 77125eef6f..44cdf20c4b 100644
+--- a/studio/backend/tests/test_diffusion_apu_pool_offload.py
++++ b/studio/backend/tests/test_diffusion_apu_pool_offload.py
+@@ -278,6 +278,25 @@ def test_a_gguf_gets_its_answer_before_the_download(monkeypatch, gguf_gb, pc, re
+     assert (plan["incompatible_code"] == dm.UNIFIED_OVERSIZE_REFUSAL_CODE) is refused
+ 
+ 
++def _busy_gpu(monkeypatch, free_gib, pool_gib):
++    """Another program outside the container holds part of the GPU's half."""
++    import utils.hardware as hardware
++
++    memory = (int(free_gib * GIB) << 20, int(pool_gib * GIB) << 20)
++    monkeypatch.setattr(hardware, "trusted_mem_get_info", lambda *_a: memory)
++
++
++@pytest.mark.parametrize("ram_free_gib, refused", [(34, False), (30, True)])
++def test_a_container_with_a_busy_gpu_is_asked_what_the_load_asks(
++    monkeypatch, ram_free_gib, refused
++):
++    _pc(monkeypatch, ram_gib = 36, pool_gib = 31, ram_free_gib = ram_free_gib)
++    _busy_gpu(monkeypatch, 20, 31)
++    klein = types.SimpleNamespace(headroom = lambda _tiled: 2947)
++    monkeypatch.setattr(dm, "calibrated_image_activation", lambda *_a, **_k: klein)
++    assert (_gguf_plan(monkeypatch, 9)["incompatible_reason"] is not None) is refused
++
++
+ @pytest.mark.parametrize("dtype, refused", [("bfloat16", False), ("float32", True)])
+ def test_a_gguf_is_priced_at_the_dtype_its_encoders_load_in(monkeypatch, dtype, refused):
+     _pc(monkeypatch, ram_gib = 64, platform = "win32")
+diff --git a/studio/backend/tests/test_diffusion_apu_pool_windows.py b/studio/backend/tests/test_diffusion_apu_pool_windows.py
+index c4d859b0ba..27ed382a10 100644
+--- a/studio/backend/tests/test_diffusion_apu_pool_windows.py
++++ b/studio/backend/tests/test_diffusion_apu_pool_windows.py
+@@ -12,7 +12,7 @@ from core.inference.diffusion_memory import DeviceMemory, UnifiedMemoryShortfall
+ from utils import rocm_pal_env
+ from utils.hardware import hardware as hw
+ 
+-from .test_diffusion_apu_pool_offload import GIB, _backend, _pc, fake_runtime  # noqa: F401 - fixture
++from .test_diffusion_apu_pool_offload import GIB, _backend, _gguf_plan, _pc, fake_runtime  # noqa: F401 - fixture
+ from .test_diffusion_backend import _load_into
+ 
+ ROCM = lambda: "2.11.0+rocm7.14.0"  # noqa: E731
+@@ -56,7 +56,14 @@ def test_a_refused_model_loads_from_ordinary_ram(fake_runtime, monkeypatch, tmp_
+ KLEIN = (7393 / GIB, 7820 / GIB)  # FLUX.2 klein 4B in 16-bit: transformer, the rest
+ 
+ 
+-@pytest.mark.parametrize("sizes, policy", [(KLEIN, "group"), ((2607 / GIB, 7820 / GIB), "model")])
++@pytest.mark.parametrize(
++    "sizes, policy",
++    [
++        (KLEIN, "group"),
++        ((2607 / GIB, 7820 / GIB), "model"),
++        ((2607 / GIB, 9000 / GIB), "group"),  # the text encoder alone is too large
++    ],
++)
+ def test_a_transformer_that_fills_the_share_streams(
+     fake_runtime, monkeypatch, tmp_path, sizes, policy
+ ):
+@@ -145,6 +152,35 @@ def test_128_gb_with_96_set_aside_for_the_gpu_decides_as_before(
+             _load(monkeypatch, tmp_path, weights_gib - 9, 9)
+ 
+ 
++def test_memory_set_aside_for_the_gpu_keeps_no_room_for_windows(monkeypatch):
++    """64 GB PC, half for the GPU: Windows cannot use that half, so its needs are not taken off again."""
++    import utils.hardware as hardware
++
++    _windows_pc(monkeypatch, total = 44_600)
++    target = types.SimpleNamespace(device = "cuda", backend = "rocm", ordinal = None)
++    shared = dm.snapshot_device_memory(target)
++    assert shared.credit_basis is None
++    assert dm._safe_device_budget_mib(shared) == 44_300 - 8_920
++    own = (23_000 << 20, 32_600 << 20)
++    monkeypatch.setattr(hardware, "rocm_windows_apu_own_memory", lambda *_a: own)
++    card = dm.snapshot_device_memory(target)
++    assert (card.memory_kind, card.free_mib, card.total_mib) == ("unified_memory", 23_000, 32_600)
++    assert dm._safe_device_budget_mib(card) == 23_000 - 3_260
++    assert dm._safe_device_budget_mib(dm.unified_capacity_memory(card)) == 32_600 - 3_260
++
++
++@pytest.mark.parametrize("commit, room", [(18, False), (40, True)])
++def test_a_small_page_file_counts_however_much_ram_is_free(monkeypatch, commit, room):
++    from core.inference import diffusion_fast_load as fast_load
++    from core.inference import safetensors_pread
++
++    monkeypatch.setattr(hw, "rocm_windows_apu_own_free_bytes", lambda *_a: 47 << 30)
++    monkeypatch.setattr("utils.hardware.rocm_windows_apu_own_free_bytes", lambda *_a: 47 << 30)
++    monkeypatch.setattr(fast_load, "_commit_room_mib", lambda: commit * GIB)
++    monkeypatch.setattr(safetensors_pread, "pressure_decision", lambda _n: (False, "RAM is free"))
++    assert fast_load._host_room_for(13 << 30)[0] is room
++
++
+ def test_a_video_load_is_not_touched(monkeypatch):
+     _windows_pc(monkeypatch)
+     plan = types.SimpleNamespace(
+@@ -192,6 +228,26 @@ def test_the_check_before_the_download_agrees_with_the_load(
+     assert dm.apu_pool_offload_fits(plan, family) is fits
+ 
+ 
++@pytest.mark.parametrize("on_disk", [True, False])
++@pytest.mark.parametrize("ram_free_gib, loads", [(34, True), (31, False)])
++def test_files_on_the_disk_need_no_room_for_a_download(monkeypatch, on_disk, ram_free_gib, loads):
++    import psutil
++
++    from core.inference.diffusion import DiffusionBackend
++
++    _windows_pc(monkeypatch, ram_free_gib = ram_free_gib, server_mib = 1600, commit_gib = 60)
++    process = types.SimpleNamespace(memory_info = lambda: types.SimpleNamespace(rss = 1600 << 20))
++    monkeypatch.setattr(psutil, "Process", lambda *a: process)
++    monkeypatch.setattr(
++        DiffusionBackend,
++        "_files_already_cached",
++        staticmethod(lambda _repo, files, *_a: set(files) if on_disk else set()),
++    )
++    plan = _gguf_plan(monkeypatch, 4)
++    assert bool(plan["entries"]) is not on_disk
++    assert (plan["incompatible_reason"] is None) is (on_disk and loads)
++
++
+ def test_a_request_is_checked_against_the_share(monkeypatch):
+     _windows_pc(monkeypatch, share = (3000, SHARE))
+     monkeypatch.setattr(dm, "cuda_reclaimable_bytes", lambda: 5000 << 20)
+diff --git a/studio/backend/tests/test_video_apu_pool_offload.py b/studio/backend/tests/test_video_apu_pool_offload.py
+index 9aadd2cc8b..05b1f57af9 100644
+--- a/studio/backend/tests/test_video_apu_pool_offload.py
++++ b/studio/backend/tests/test_video_apu_pool_offload.py
+@@ -12,7 +12,7 @@ import core.inference.diffusion_memory as dm
+ import core.inference.video as V
+ from core.inference.diffusion_device import DiffusionDeviceTarget
+ from core.inference.diffusion_memory import DeviceMemory, UnifiedMemoryShortfallError
+-from .test_diffusion_apu_pool_offload import OVERRIDE, SWITCH, _pc
++from .test_diffusion_apu_pool_offload import OVERRIDE, SWITCH, _busy_gpu, _pc
+ from .test_diffusion_apu_pool_windows import _windows_pc
+ from .test_video_backend import fake_runtime  # noqa: F401 - fixture
+ 
+@@ -20,6 +20,7 @@ GIB = 1024
+ GB = 1000**3
+ WAN_5B = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+ LTX_25 = "Lightricks/LTX-2.5-Diffusers"
++LTX_23 = "unsloth/LTX-2.3-GGUF"
+ 
+ 
+ def _target(
+@@ -318,6 +319,18 @@ def test_ram_the_app_holds_counts_with_no_model_listed(monkeypatch, sizes):
+     assert _before_download("ltx-2.5", LTX_25, kind = "gguf", file_gb = 16.0) is None
+ 
+ 
++@pytest.mark.parametrize("ram_free_gib, refused", [(54, False), (48, True)])
++def test_a_container_with_a_busy_gpu_is_asked_what_the_load_asks(
++    monkeypatch, sizes, ram_free_gib, refused
++):
++    _pc(monkeypatch, ram_gib = 56, pool_gib = 47, ram_free_gib = ram_free_gib)
++    _busy_gpu(monkeypatch, 34, 47)
++    _target(monkeypatch)
++    monkeypatch.setattr(V, "replaceable_ram_mib", lambda _now: 0)
++    message = _before_download("ltx-2", LTX_23, kind = "gguf", file_gb = 22.0)
++    assert (message is not None) is refused
++
++
+ def test_the_answer_before_a_download_is_never_stricter_than_the_load(
+     fake_runtime, monkeypatch, tmp_path
+ ):
+diff --git a/studio/backend/tests/test_windows_free_pages.py b/studio/backend/tests/test_windows_free_pages.py
+index 2e8fa4b900..e5ec570eee 100644
+--- a/studio/backend/tests/test_windows_free_pages.py
++++ b/studio/backend/tests/test_windows_free_pages.py
+@@ -127,6 +127,18 @@ def test_only_a_radeon_that_shares_the_ram(pc, monkeypatch):
+     assert W.make_room_for_load(types.SimpleNamespace(), "cuda:0", ()) is None
+ 
+ 
++def test_what_the_gpus_own_memory_holds_needs_no_ram(pc, monkeypatch):
++    """48 GB for the GPU, 80 for Windows: a 56 GB model takes 8 GB of RAM."""
++    import utils.hardware as hardware
++    from core.inference import host_pinning
++
++    monkeypatch.setattr(host_pinning, "rocm_is_integrated", lambda device: True)
++    monkeypatch.setattr(hardware, "rocm_windows_apu_own_memory", lambda device: None)
++    monkeypatch.setattr(hardware, "rocm_windows_apu_own_free_bytes", lambda device: 48_000 << 20)
++    assert W.make_room_for_load(56_000, "cuda:0", ())["want_mib"] == 10_000
++    assert W.make_room_for_load(40_000, "cuda:0", ()) is None
++
++
+ def test_files_of_a_model_in_use_stay_cached(pc, monkeypatch):
+     ns = types.SimpleNamespace
+     llama = ns(is_active = True, gguf_path = "C:\\hub\\models--Chat--GGUF\\snapshots\\1\\m-Q4.gguf")
