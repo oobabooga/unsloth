@@ -27,6 +27,7 @@ ap.add_argument("--ctx", type=int, default=65536)
 ap.add_argument("--parallel", type=int, default=None, help="None or 0 = Studio server default (4)")
 ap.add_argument("--spec", default="auto")
 ap.add_argument("--n-max", type=int, default=None)
+ap.add_argument("--kv", default=None, help="K/V type the user picks, e.g. q8_0")
 ap.add_argument("--env", action="append", default=[])
 a = ap.parse_args(); os.environ.get("NO_MARKER") or _marker(a.fakebin)
 home = os.path.join(os.path.dirname(os.path.abspath(a.out_json)), "studio_home", a.label)
@@ -76,6 +77,8 @@ from utils.models.model_config import ModelConfig
 req_kw = dict(model_path=a.model, max_seq_length=a.ctx)
 if a.spec != "auto":
     req_kw["speculative_type"] = a.spec
+if a.kv:
+    req_kw["cache_type_kv"] = a.kv
 if a.parallel:
     req_kw["n_parallel"] = a.parallel
 if a.n_max:
