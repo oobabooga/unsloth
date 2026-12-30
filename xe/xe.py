@@ -64,6 +64,7 @@ STRATA_FAM = {"q4q4": ("qwen4-35b-a3b", "UD-Q4_K_XL"), "ink": ("inkling-2-mini",
 STRATA_ARGS = {"q4q4": ["--mtp", "on", "--set", "spec=4"], "ink": ["--draft", "off"]}   # S_best; user 12-25: OUR drafter (Qwen4 MTP, 3 drafts) or none on both sides
 OURS_DRAFT = {}   # filled from Studio's own launch: the same draft model and length for Strata
 STRATA_VER = "v0.2.46"
+START = time.time(); R27 = ("3260a77d6f04ad2a5b227b1915b6a1d148140fad", "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6")   # model file of 12-27
 ROCM_VER = "10.0.0"
 ROCM_IDX = "https://stable.repo.amd.com/rocm/whl-next/"
 TORCH_IDX = ["https://repo.amd.com/rocm/whl/gfx1151/", "https://repo.amd.com/rocm/whl-multi-arch/"]
@@ -703,6 +704,15 @@ def main():
             b = dict(b, name="M_none", cmd=[b["cmd"][0], "-m", b["files"][0] if b.get("files") else b["cmd"][b["cmd"].index("-m") + 1], "--host", "127.0.0.1", "--port", str(PORT)]); q = os.path.join(O, "plan_noarg.json")
             json.dump(dict(plan, rounds=1, scens=["d0"], groups=[{"name": g["name"], "arms": [b], "rounds": 1}]), open(q, "w", encoding="utf-8"), indent=1)
             log("noarg rc", subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", q, os.path.join(O, "noarg")], env=e))
+    if os.environ.get("XE_OLDFILE") and (DRY or time.time() - START < 6600):   # 12-30: the same launch with the model file of 12-27 (output layer 6-bit instead of 8-bit): milliseconds per writing step, 4 rounds in turned order; downloaded only now, so that nothing runs beside the table
+        try:
+            od_ = os.path.join(W, "m", "old27"); p_ = os.path.join(od_, os.path.basename(MODELS["q4q4"][0][2])); log("file of 12-27:", fetch(hf(Q4, R27[0], MODELS["q4q4"][0][2]), p_, R27[1]))
+            u_ = next(x for x in groups[0]["arms"] if x["name"] in ("U", "Uvk")); f0_ = u_["cmd"][u_["cmd"].index("-m") + 1]; f1_ = os.path.join(os.path.dirname(f0_), os.path.basename(MODELS["q4q4"][1][2])); link(f1_, os.path.join(od_, os.path.basename(f1_)))
+            A_ = [dict(u_, name="U_f30"), dict(u_, name="U_f27", cmd=[p_ if x == f0_ else x for x in u_["cmd"]], files=[p_, os.path.join(od_, os.path.basename(f1_))])]; q = os.path.join(O, "plan_file27.json")
+            json.dump(dict(plan, rounds=4, scens=["d0", "d16k", "chat"], groups=[{"name": groups[0]["name"], "arms": A_, "rounds": 4}]), open(q, "w", encoding="utf-8"), indent=1)
+            log("file27 rc", subprocess.call([sys.executable, "-X", "utf8", "-u", os.path.join(HERE, "h8bench.py"), "run", q, os.path.join(O, "file27")], env=e))
+        except Exception as ex: log("file27 NOT RUN:", str(ex)[:400])
+    elif os.environ.get("XE_OLDFILE"): log("file27 NOT RUN: no time left, %.0f minutes used" % ((time.time() - START) / 60))
     for g in groups:
         d = os.path.join(O, "bench", g["name"])
         if os.path.exists(os.path.join(d, "rows.jsonl")):
