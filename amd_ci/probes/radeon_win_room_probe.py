@@ -30,8 +30,14 @@ def say(*a):
 
 
 def size_of(url):
-    with urllib.request.urlopen(urllib.request.Request(url, method = "HEAD"), timeout = 60) as r:
-        return int(r.headers["Content-Length"])
+    for k in range(8):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method = "HEAD"), timeout = 60) as r:
+                return int(r.headers["Content-Length"])
+        except OSError as e:
+            say("retry size", url[-40:], repr(e)[:120])
+            time.sleep(5 * (k + 1))
+    raise RuntimeError(url)
 
 
 def get_part(url, path, a, b):
