@@ -37,6 +37,7 @@ from core.inference.sse_control_frames import is_sse_error, sanitize_provider_ss
 from core.inference.stream_errors import LlamaStreamError
 from core.inference.tool_call_parser import (
     MAX_ACT_REPROMPTS,
+    _normalize_for_repeat,
     answered_before_tools,
     is_reprompt_repeat,
     is_short_intent_without_action,
@@ -65,6 +66,7 @@ def _append_mcp_images_owned(
     )
 
 
+from core.inference.repeat_gate import RepeatGate
 from core.inference.usage_cap import TokenLimitReached
 from core.inference.tool_facts import ASK_USER_TOOL_NAME
 from core.inference.tool_loop_controller import (
@@ -1693,6 +1695,11 @@ async def _stream_with_studio_tools(
     claude_nudges = []
     max_reprompts = MAX_ACT_REPROMPTS
     last_reprompt_text = ""
+    # The reply a nudge followed, until a tool runs.
+    nudged_reply = ""
+    # Per reply, until a tool brings something new: the same words on a new page are a new step.
+    nudged_counts: dict[str, int] = {}
+    seen_results: set[int] = set()
     thought_nudged = False
     reply_before_tools = ""
     provider_turns = 0
@@ -1756,6 +1763,9 @@ async def _stream_with_studio_tools(
             tool_choice = turn_tool_choice,
             cancel_event = cancel_event,
         )
+        repeat_gate = RepeatGate(nudged_reply) if nudged_reply else None
+        if repeat_gate is not None:
+            generator = repeat_gate.stream(generator)
         limit_reached: TokenLimitReached | None = None
         try:
             async for line in generator:
@@ -2091,10 +2101,13 @@ async def _stream_with_studio_tools(
             if provider_error_line is not None:
                 yield provider_error_line
                 break
+            if repeat_gate is not None and repeat_gate.repeated:
+                break
             visible_answer = "".join(turn.text)
             # A turn that only thought leaves a blank reply (#23890).
             thought_only = not visible_answer.strip() and bool("".join(turn.thought).strip())
             intent_text = "".join(turn.thought) if thought_only else visible_answer
+            stall = _normalize_for_repeat(visible_answer)
             # Not nudged when truncated: the next round's stop would hide the length stop.
             if (
                 tools_available
@@ -2106,13 +2119,19 @@ async def _stream_with_studio_tools(
                     not thought_nudged
                     and not answered_before_tools(conversation, reply_before_tools)
                     if thought_only
-                    else is_short_intent_without_action(visible_answer)
+                    # Asked once and still no call: the reply was the answer (#28572).
+                    else not nudged_reply
+                    and nudged_counts.get(stall, 0) < MAX_ACT_REPROMPTS
+                    and is_short_intent_without_action(visible_answer)
                 )
                 and not is_reprompt_repeat(intent_text, last_reprompt_text)
             ):
                 reprompts += 1
                 thought_nudged = thought_nudged or thought_only
                 last_reprompt_text = intent_text
+                if not thought_only:
+                    nudged_reply = visible_answer
+                    nudged_counts[stall] = nudged_counts.get(stall, 0) + 1
                 prompt = reprompt_to_act_message(tool_hint)
                 stalled_hosted = turn.hosted_replay_text()
                 if stalled_hosted or visible_answer.strip():
@@ -2630,7 +2649,12 @@ async def _stream_with_studio_tools(
                 remaining -= 1
             turn_executed_real_tool = True
             executed_any = True
-            last_reprompt_text = ""
+            last_reprompt_text = nudged_reply = ""
+            # A hash: results can carry whole screenshots.
+            seen_result = hash((decision.key, str(completion.result)))
+            if seen_result not in seen_results:
+                seen_results.add(seen_result)
+                nudged_counts.clear()
             yield _sse(completion.tool_end_event())
             tool_messages.append(completion.tool_message())
             _completion_images = (
