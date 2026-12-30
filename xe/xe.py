@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """xe.py (xengine_1220, AMD CI gfx1151): r14.2 cross-engine speed cells on one runner (Linux ROCm or Windows 11). Stdlib only, no token.
 
-Bins (published release assets only, sha256 = GitHub digest; no CI build): u = unslothai/llama.cpp r14.2 b13729-mix-8561dd4 rocm-gfx1151,
+Bins (published release assets only, sha256 = GitHub digest; no CI build): u = unslothai/llama.cpp r14.2 b13729-mix-2232914 rocm-gfx1151,
 uvk = its Vulkan asset, m = ggml-org b13810 HIP (Windows rocm-10.0 asset; b13810 publishes no Linux ROCm asset), mv = ggml-org b13810 Vulkan.
 Arms per model: U = Studio main Auto argv (captured plan-only here, ROCm torch) on u; U_aa = A/A repeat; U0 = Studio spec-off argv on u;
 Uvk = Studio Auto argv captured against uvk; M / Mvk = the U / Uvk argv with fork-only flags (absent from its --help) dropped;
@@ -19,17 +19,21 @@ for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
 WIN = os.name == "nt"
 EXE = ".exe" if WIN else ""
 EX = {"chat_template_kwargs": {"enable_thinking": False}}
-REL = "https://github.com/unslothai/llama.cpp/releases/download/b13729-mix-8561dd4/"
+REL = "https://github.com/unslothai/llama.cpp/releases/download/b13729-mix-2232914/"
 UP = "https://github.com/ggml-org/llama.cpp/releases/download/b13810/"
 ASSETS = {
-    "linux": {"u": (REL + "app-b13729-mix-8561dd4-linux-x64-rocm-gfx1151.tar.gz", "80dbb86fed3f6eab1a211592f5893b16aa73e000e41f6f521667091bcbb0a35f"),
-              "uvk": (REL + "app-b13729-mix-8561dd4-linux-x64-vulkan.tar.gz", "3b09c16ab33a6b521cd5f038717dd55e2a7f199a725202ea191500221bcd1e40"),
+    "linux": {"u": (REL + "app-b13729-mix-2232914-linux-x64-rocm-gfx1151.tar.gz", "d6cb0d5c6842687c5f2b3c691151b5e8f6f1bb5e4c51782bf7adf3da4c90abe1"),
+              "uvk": (REL + "app-b13729-mix-2232914-linux-x64-vulkan.tar.gz", "c4d3aa4d4edaa5baa5fe243d90aa2ae0f1388f6438d4ff8d32a3f68b2deb0a8e"),
               "mv": (UP + "llama-b13810-bin-ubuntu-vulkan-x64.tar.gz", "844df871a1cf1a080d92d61318f2ce6608589b24d2585fd34e65ae47c57093d9")},
-    "windows": {"u": (REL + "app-b13729-mix-8561dd4-windows-x64-rocm-gfx1151.zip", "e2154f865c5af073fea7526fc78738f7dd7b31310bfb63c729764d36c2c85c84"),
-                "uvk": (REL + "app-b13729-mix-8561dd4-windows-x64-vulkan.zip", "581dd3039cd3cd91abf3603fd4ee9eaa27c68a7dedef6091e5edbf436568d21d"),
+    "windows": {"u": (REL + "app-b13729-mix-2232914-windows-x64-rocm-gfx1151.zip", "c24858995003cdb03149e77201f012cef475b3d26ca6d007f3bd1b9174f7d94c"),
+                "uvk": (REL + "app-b13729-mix-2232914-windows-x64-vulkan.zip", "3914664b9c0fb5f75aa46f1a6a8cfc457a3b7f2b9f6dbadc48593a86601d8b13"),
                 "m": (UP + "llama-b13810-bin-win-rocm-10.0-x64.zip", "c596523e21db14d86c56bf3865287c0dc93011d807a85f6448a964edd47f9fe5"),
                 "mv": (UP + "llama-b13810-bin-win-vulkan-x64.zip", "7850b6925a12084c97f459ef95c710d979319f3fa1975d5f10f797418b9eb87a")}}
-VK = ("uvk", "mv")
+PKG = "b13729-mix-2232914"; PKGN = "b13729-mix-8561dd4"   # ours = what users have (v0.1.944-beta), arm Unext = our next package (main, 12-29); the build that Studio starts on each system
+RELN = "https://github.com/unslothai/llama.cpp/releases/download/" + PKGN + "/app-" + PKGN
+ASSETS["linux"]["un"] = (RELN + "-linux-x64-rocm-gfx1151.tar.gz", "80dbb86fed3f6eab1a211592f5893b16aa73e000e41f6f521667091bcbb0a35f")
+ASSETS["windows"]["unvk"] = (RELN + "-windows-x64-vulkan.zip", "581dd3039cd3cd91abf3603fd4ee9eaa27c68a7dedef6091e5edbf436568d21d")
+VK = ("uvk", "mv", "unvk")
 Q4 = "unsloth/Qwen4-35B-A3B-GGUF"; NEW = "b068eeccbecff93347583944ec4d42bca763b8ce"; OLD = "85a51187d937d87d799be9a10fa30732ee31432c"
 G = "unsloth/gemma-4-26B-A4B-it-GGUF"; GR = "c099eb48e663fd284577b04978a94ffccb261841"
 Q38 = "unsloth/Qwen3.8-27B-GGUF"; Q38R = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
@@ -480,6 +484,7 @@ def main():
     for k, (u, s) in A.items():
         try:
             bins[k] = unpack(os.path.join(W, "dl", os.path.basename(u)), os.path.join(W, "bins", k))
+            if k[0] == "u": open(os.path.join(bins[k], "PKG_TAG"), "w").write(PKGN if k in ("un", "unvk") else PKG)
         except Exception as e:
             log("unpack", k, "failed", e); status["notes"].append("unpack %s failed: %s" % (k, e))
     if "m" not in A:
@@ -523,10 +528,10 @@ def main():
                             text=True, timeout=900, encoding="utf-8", errors="replace")
         open(os.path.join(O, "studio_backend_probe.txt"), "w", encoding="utf-8").write(pb.stdout + pb.stderr)
         log("studio backend probe rc", pb.returncode, (pb.stdout + pb.stderr)[-3000:])
-        caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk")}
+        caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk"), "next": bins.get("unvk" if WIN else "un")}
         for m in models:
             mp = os.path.join(W, "m", m, os.path.basename(MODELS[m][0][2]))
-            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk"), ("stq8", "auto", "hip"), ("stvkq8", "auto", "vk")):
+            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk"), ("stq8", "auto", "hip"), ("stvkq8", "auto", "vk"), ("stnext", "auto", "next")):
                 if not caps_by.get(fb):
                     continue
                 j = os.path.join(O, "sargv", "%s_%s.json" % (m, t)); os.makedirs(os.path.dirname(j), exist_ok=True)
@@ -620,7 +625,7 @@ def main():
             sp_ = (stv if WIN and stv is not None else st)
             s_ = strata_arm(W, O, m, sj[m]); arms.append(s_); p_ = s_["cmd"][s_["cmd"].index("--config") + 1]; c_ = json.load(open(p_, encoding="utf-8")); a_ = list(map(str, c_.get("args") or []))
             cx_ = sp_[sp_.index("-c") + 1] if "-c" in sp_ else None; kv_ = {"q8_0": "int8", "q4_0": "q4_0"}.get(sp_[sp_.index("--cache-type-k") + 1] if "--cache-type-k" in sp_ else "f16", "fp16"); cf_ = next((f for f in ("--max-context", "--max-ctx", "--context") if f in a_), None)
-            if cx_ and cf_:   # S_ctx: the same launch with our context and K/V type (12-25)
+            if cx_ and cf_ and not WIN:   # S_ctx: the same launch with our context and K/V type (12-25); not on Windows: 16 minutes a round there on 12-27
                 a_[a_.index(cf_) + 1] = str(cx_)
                 if "--kv" in a_: a_[a_.index("--kv") + 1] = kv_
                 else: a_ += ["--kv", "k8v8" if kv_ == "int8" else kv_]
@@ -631,6 +636,11 @@ def main():
         if sjo.get(m, (0, 0))[1]: arms.append(strata_arm(W, O, m, sjo[m][1], sjo[m][0]))
         ub_, ua_, ue_ = ("uvk", stv, senvv) if WIN and stv is not None else ("u", st, senv)   # noise and 8-bit arm of the launch Studio starts here
         mk("U_aa", ub_, ua_, ue_)
+        nx_ = S.get("stnext"); nb_ = "unvk" if WIN else "un"
+        if nx_:
+            ne_ = {k: v for k, v in nx_["env"].items() if k.startswith(keep)}; mk("Unext", nb_, nx_["argv"], ne_); mk("Unext_aa", nb_, nx_["argv"], ne_)
+            log("next launch: argv only ours", [x for x in ua_ if x not in nx_["argv"]], "only next", [x for x in nx_["argv"] if x not in ua_], "| env only ours", {k: v for k, v in ue_.items() if ne_.get(k) != v}, "only next", {k: v for k, v in ne_.items() if ue_.get(k) != v})
+        else: status["notes"].append("Unext: NOT RUN, no launch from Studio for " + PKGN)
         if m == "q4q4" and "--cache-type-k" not in ua_: q8_ = S.get("stvkq8" if ub_ == "uvk" else "stq8"); mk("Uq8", ub_, q8_["argv"], {k: v for k, v in q8_["env"].items() if k.startswith(keep)}) if q8_ else mk("Uq8", ub_, list(ua_) + ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"], ue_)   # beside Strata's own 8-bit launch
         if m == "ink":   # Strata cannot load our drafter there: both without one (12-25)
             n_, j_ = [], 0

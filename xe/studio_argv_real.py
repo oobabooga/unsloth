@@ -7,9 +7,10 @@ usage: studio_argv_mac.py --studio <studio/backend> --fakebin <real llama-server
 """
 import argparse, collections, dataclasses, inspect, json, os, shlex, sys
 
-def _marker(b, tag="b13729-mix-8561dd4"):
+def _marker(b, tag="b13729-mix-2232914"):
     """12-27: the published archive's UNSLOTH_PREBUILT_INFO.json lacks what Studio's installer writes into it; without binary_repo / binary_release_tag Studio leaves out its 8-bit K/V step on CUDA cards. Written as the installer does."""
-    p = os.path.join(os.path.dirname(b), "UNSLOTH_PREBUILT_INFO.json")
+    p = os.path.join(os.path.dirname(b), "UNSLOTH_PREBUILT_INFO.json"); t = os.path.join(os.path.dirname(b), "PKG_TAG")
+    if os.path.exists(t): tag = open(t).read().strip()   # 12-29: two of our packages in one run
     try: d = json.load(open(p, encoding="utf-8"))
     except Exception: d = {}
     if d.get("binary_repo") or tag not in str(d.get("upstream_tag") or tag): return
