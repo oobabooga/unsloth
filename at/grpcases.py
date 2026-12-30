@@ -27,7 +27,7 @@ edit(S + "/ggml/src/ggml-cuda/fattn.cu", [
  ("    const auto kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);\n", '''    const auto kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
     if (getenv("AT_LOG")) {
         static int64_t at_n[8] = {};
-        const int64_t n = ++at_n[(int) kernel];
+        const int64_t n = ++at_n[kernel == BEST_FATTN_KERNEL_MMA_F16 ? 0 : kernel == BEST_FATTN_KERNEL_TILE ? 1 : kernel == BEST_FATTN_KERNEL_VEC ? 2 : 3];
         if ((n & (n - 1)) == 0) {
             fprintf(stderr, "AT_KERNEL %s launch %d head %d n_q %d n_kv %d heads %d of %d K %s\\n", kernel == BEST_FATTN_KERNEL_MMA_F16 ? "matrix" : kernel == BEST_FATTN_KERNEL_TILE ? "tile" : kernel == BEST_FATTN_KERNEL_VEC ? "vector" : "none",
                 (int) n, (int) dst->src[0]->ne[0], (int) dst->src[0]->ne[1], (int) dst->src[1]->ne[1], (int) dst->src[0]->ne[2], (int) dst->src[1]->ne[2], ggml_type_name(dst->src[1]->type));
