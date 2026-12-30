@@ -57,13 +57,32 @@ def attention(heads_kv=4):
     return {"rel_err": [float((a - b).norm() / a.norm()) for a, b in zip(e, c)]}
 
 
+def repeated_head():
+    """Gemma 4 E2B: one key / value head expanded to every query head."""
+    import torch
+    torch.manual_seed(0)
+    W = [torch.randn(128, h * 256, device="cuda", dtype=torch.bfloat16) / 12 for h in (8, 1, 1)]
+    x = torch.randn(2, 93, 128, device="cuda", dtype=torch.bfloat16)
+    angle = torch.randn(1, 1, 93, 256, device="cuda", dtype=torch.bfloat16)
+    def f(x, angle, *w):
+        q, k, v = ((x @ m).view(2, 93, -1, 256).transpose(1, 2) for m in w)
+        q, k = (t * angle.cos() + t.roll(1, -1) * angle.sin() for t in (q, k))
+        k, v = (t[:, :, None].expand(2, 1, 8, 93, 256).reshape(2, 8, 93, 256) for t in (k, v))
+        o = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return o.transpose(1, 2).float().square().mean()
+    def grads(fn):
+        l = [w.clone().requires_grad_() for w in W]; fn(x, angle, *l).backward(); return [t.grad.float() for t in l]
+    e = grads(f); c = grads(torch.compile(f))
+    return {"rel_err": [float((a - b).norm() / a.norm()) for a, b in zip(e, c)]}
+
+
 def sft():
     import torch, unsloth
     from unsloth import FastLanguageModel
     from transformers import AutoConfig, AutoTokenizer, AutoModelForImageTextToText
     from datasets import Dataset
     from trl import SFTConfig, SFTTrainer
-    repo = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration"
+    repo = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink"
     cfg = AutoConfig.from_pretrained(repo); t = cfg.text_config
     t.num_attention_heads, t.num_key_value_heads, t.head_dim = 24, 4, 256
     t.num_hidden_layers = 2; t.layer_types = ["full_attention"] * 2
@@ -93,7 +112,7 @@ def unfixed(fn):
     return fn()
 
 
-CASES = {"layouts": layouts, "attention": attention, "sft": sft,
+CASES = {"layouts": layouts, "attention": attention, "repeated_head": repeated_head, "sft": sft,
          "cache_seed_without_fix": lambda: unfixed(attention), "cache_reuse": attention}
 
 
@@ -124,7 +143,17 @@ def install(name):
     target = Path(os.environ.get("RUNNER_TEMP", tempfile.gettempdir())) / ("wheel_" + name.replace("+", "_"))
     if not (target / "torch").exists():
         base = ["--python", sys.executable, "--target", str(target), "--index-url", index, *spec]
-        p = subprocess.run(["uv", "pip", "install", *base], capture_output=True, text=True)
+        import shutil
+        env = {k: v for k, v in os.environ.items() if k not in ("PIP_CONSTRAINT", "UV_CONSTRAINT", "PYTHONPATH", "PIP_INDEX_URL", "UV_INDEX_URL")}
+        uv = shutil.which("uv")
+        if not uv:
+            boot = target.parent / "uv_boot"
+            subprocess.run([sys.executable, "-m", "ensurepip"], env=env, capture_output=True)
+            q = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", str(boot), "uv"], env=env, capture_output=True, text=True)
+            uv = str(boot / "bin" / "uv")
+            if not os.path.exists(uv): return None, "no uv: " + (q.stdout + q.stderr)[-800:]
+        if "amd.com" in index: base += ["--extra-index-url", "https://pypi.org/simple"]
+        p = subprocess.run([uv, "pip", "install", *base], capture_output=True, text=True, env=env)
         if p.returncode: return None, (p.stdout + p.stderr)[-1500:]
     return str(target), None
 
@@ -139,7 +168,7 @@ def main():
     for wheel in a.wheels.split(","):
         target, err = install(wheel)
         res[wheel] = {"install_error": err} if err else {}
-        if err: continue
+        if err: print(wheel, "INSTALL", err, flush=True); continue
         cache = tempfile.mkdtemp()
         for case in CASES:
             env = dict(os.environ, TORCHINDUCTOR_CACHE_DIR=cache if case.startswith("cache") else tempfile.mkdtemp(), UNSLOTH_IS_PRESENT="1")
@@ -152,7 +181,7 @@ def main():
             except subprocess.TimeoutExpired:
                 r = {"ok": False, "error": "timeout"}
             res[wheel][case] = r
-            print(wheel, case, json.dumps(r)[:700], flush=True)
+            r.pop("tag", None) if case != "attention" else None; print(wheel, case, json.dumps(r), flush=True)
     a.out.write_text(json.dumps({"wheels": res}), encoding="utf-8")
 
 

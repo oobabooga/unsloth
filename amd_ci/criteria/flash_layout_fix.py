@@ -43,7 +43,7 @@ def base_shows_defect(base):
 
 def head_is_fixed(head):
     w = _w(head)
-    bad = [c for c in ("layouts", "attention") if not (w.get(c) or {}).get("ok")]
+    bad = [c for c in ("layouts", "attention", "repeated_head") if not (w.get(c) or {}).get("ok")]
     bad += [k for k, x in ((w.get("layouts") or {}).get("value") or {}).items() if x["match"] is False]
     bad += [] if (w.get("attention") or {}).get("flash_after") else ["flash turned off"]
     return not bad, "; ".join(bad) or "layouts agree and the compiled attention trains with flash on"
