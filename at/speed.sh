@@ -11,5 +11,4 @@ python3 "$GITHUB_WORKSPACE/at/summ.py" "$O" | tee "$O/summary.txt"; log "attenti
 b() { timeout 1500 bash -c '. "$GITHUB_WORKSPACE/at/env.sh"; r '$2' llama-bench -m "'"$M/$1.gguf"'" -ngl 99 -fa 1 -p '$3' -n 0 -r 1 -o jsonl' > "$O/bench_$1_$2_$4.jsonl" 2> "$O/bench_$1_$2_$4.err" || log "bench $1 $2 $4 rc=$?"; }
 for k in 0 1 2; do for a in $A; do b q35 $a 8192,32768,65536,98304 $k; b q3 $a 8192,32768 $k; done; turn; done
 for k in 3 4 5; do for a in $A; do b q35 $a 8192,32768 $k; b q3 $a 8192,32768 $k; done; turn; done
-for k in 6 7; do for a in $A; do b q3 $a 65536 $k; done; turn; done
 python3 "$GITHUB_WORKSPACE/at/summ.py" "$O" | tee "$O/summary.txt"; rm -rf "${M:?}"; log "=== JOB DONE"
