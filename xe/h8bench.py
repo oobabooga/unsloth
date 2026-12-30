@@ -298,6 +298,9 @@ def launch(arm, out, rnd, P, scens, rf, mode, idle_mib):
         extra = arm.get("extra_body") or {}
         qbench.warmups(arm, port, extra, lf)   # xengine_1220: fair_r142 warm-ups (Studio's own request for U arms + Strata standard-v1), not recorded
         rf.write(json.dumps(dict(base, **qbench.prompt_seen(arm, port, extra))) + "\n"); rf.flush()
+        if "pp8k" in scens:   # 12-30, as the NVIDIA kit: one 8K prompt of another round per launch, thrown away
+            try: q8 = [r_.get("pp") for r_ in qbench.scenario(port, "pp8k", P["rounds"][(rnd + 1) % len(P["rounds"])], extra)]; base["warm8k_pp"] = q8[0] if q8 else None
+            except Exception as e: base["warm8k_pp"] = "FAILED " + str(e)[:80]
         for s in scens:
             try:
                 for row in qbench.scenario(port, s, R, extra):
