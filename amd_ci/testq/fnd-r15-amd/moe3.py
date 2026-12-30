@@ -1,0 +1,6 @@
+"""moe3.py DIR : a small Qwen3 MoE with random weights, for Transformers versions without Qwen4."""
+import sys, torch, tokenizers; from transformers import GenerationConfig, PreTrainedTokenizerFast, Qwen3MoeConfig, Qwen3MoeForCausalLM
+o = sys.argv[1]; torch.manual_seed(0); m = Qwen3MoeForCausalLM(Qwen3MoeConfig(vocab_size = 32000, hidden_size = 1024, intermediate_size = 2048, moe_intermediate_size = 512, num_hidden_layers = 8, num_attention_heads = 16, num_key_value_heads = 4, head_dim = 64, num_experts = 16, num_experts_per_tok = 4, decoder_sparse_step = 1, tie_word_embeddings = False, max_position_embeddings = 4096, bos_token_id = 0, eos_token_id = 1, pad_token_id = 2)).bfloat16()
+m.generation_config = GenerationConfig(bos_token_id = 0, eos_token_id = 1, pad_token_id = 2); m.save_pretrained(o)
+t = tokenizers.Tokenizer(tokenizers.models.WordLevel({"<bos>": 0, "<eos>": 1, "<pad>": 2, "<unk>": 3, **{f"x{i}": i for i in range(4, 31000)}}, unk_token = "<unk>")); t.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+t = PreTrainedTokenizerFast(tokenizer_object = t, unk_token = "<unk>", pad_token = "<pad>", eos_token = "<eos>", bos_token = "<bos>", padding_side = "left", model_input_names = ["input_ids", "attention_mask"]); t.chat_template = "{% for m in messages %}{{ m['content'] }} {% endfor %}"; t.save_pretrained(o); print("MADE qwen3 moe")
