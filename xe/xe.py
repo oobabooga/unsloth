@@ -33,6 +33,7 @@ PKG = "b13729-mix-2232914"; PKGN = "b13729-mix-8561dd4"   # ours = what users ha
 RELN = "https://github.com/unslothai/llama.cpp/releases/download/" + PKGN + "/app-" + PKGN
 ASSETS["linux"]["un"] = (RELN + "-linux-x64-rocm-gfx1151.tar.gz", "80dbb86fed3f6eab1a211592f5893b16aa73e000e41f6f521667091bcbb0a35f")
 ASSETS["windows"]["unvk"] = (RELN + "-windows-x64-vulkan.zip", "581dd3039cd3cd91abf3603fd4ee9eaa27c68a7dedef6091e5edbf436568d21d")
+ASSETS["windows"]["u"] = (RELN + "-windows-x64-rocm-gfx1151.zip", "e2154f865c5af073fea7526fc78738f7dd7b31310bfb63c729764d36c2c85c84")
 VK = ("uvk", "mv", "unvk")
 Q4 = "unsloth/Qwen4-35B-A3B-GGUF"; NEW = "b068eeccbecff93347583944ec4d42bca763b8ce"; OLD = "85a51187d937d87d799be9a10fa30732ee31432c"
 G = "unsloth/gemma-4-26B-A4B-it-GGUF"; GR = "c099eb48e663fd284577b04978a94ffccb261841"
