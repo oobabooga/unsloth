@@ -1,0 +1,80 @@
+name: "AMD CI r1206bytes: every byte of a saved and loaded chat, Linux gfx1151"
+
+# The public package b13729-mix-8561dd4 with libggml-hip.so of https://github.com/unslothai/llama.cpp/pull/1106 (commit 8d54f8b6f633; test build, it names every copy through the buffer in the log) and public unsloth GGUFs. No token or secret is sent to the runner.
+# A chat is saved and loaded 200 times per length while a second chat writes; every state is compared byte for byte with a direct copy.
+
+on:
+  push:
+    branches: [amd-ci-r1206bytes]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+
+  gpu-linux:
+    name: "r1206bytes every byte of a saved and loaded chat"
+    runs-on: [self-hosted, Linux, strix-halo, devlab-dispatch]
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Preamble
+        run: |
+          source amd_ci/lib/preamble.sh "r1206bytes"
+      - name: Hardware gate
+        run: |
+          set +e
+          mkdir -p "$AMD_CI_WORK/out" "$AMD_CI_WORK/dl" "$AMD_CI_WORK/m" "$AMD_CI_WORK/bins" "$AMD_CI_WORK/build"
+          python3 amd_ci/lib/gate.py --no-torch --out "$AMD_CI_WORK/out/host.json" > /dev/null
+          R=$(command -v rocminfo || echo /opt/rocm/bin/rocminfo)
+          "$R" 2>&1 | grep -m3 -E "Marketing Name|gfx1151" | tee "$AMD_CI_WORK/out/rocminfo.txt"
+          if [ ! -e /dev/kfd ] || ! grep -q gfx1151 "$AMD_CI_WORK/out/rocminfo.txt"; then echo "GATE FAILED: no gfx1151 via KFD"; exit 1; fi
+          { echo "runner ${RUNNER_NAME:-?}"; uname -a; nproc; free -m | head -2; df -h "$AMD_CI_WORK" | tail -1; uptime; which cmake ninja git gcc
+             cmake --version | head -1; ls /usr/share/vulkan/icd.d/ 2>/dev/null; dpkg -l 2>/dev/null | grep -E "mesa-vulkan|libvulkan1" | head; } 2>&1 | tee "$AMD_CI_WORK/out/diag.txt"
+          FREE=$(df -Pk "$AMD_CI_WORK" | awk 'NR==2 {print int($4/1048576)}')
+          echo "free GB: $FREE"
+          if [ "$FREE" -lt 30 ]; then echo "GATE FAILED: free disk ${FREE} GB < 30 GB before downloads"; exit 1; fi
+          echo "gate ok"
+      - name: Bytes
+        timeout-minutes: 90
+        run: |
+          set +e
+          K=$PWD/kit; cd "$AMD_CI_WORK" || exit 1; mkdir -p kit out && cp -r "$K"/. kit/
+          get() { mkdir -p "m/$2"; curl -sSfL --retry 5 -o "m/$2/$3" "https://huggingface.co/unsloth/$1/$3" || { echo "DOWNLOAD FAILED $3"; exit 1; }; s=$(sha256sum "m/$2/$3" | cut -c1-64); echo "$3 $s"; [ "$4" = - ] || [ "$4" = "$s" ] || { echo "WRONG FILE $3"; exit 1; }; }
+          pkg() { curl -sSfL --retry 5 -o p.tgz "https://github.com/unslothai/llama.cpp/releases/download/$1/app-$1-linux-x64-rocm-gfx1151.tar.gz" && mkdir -p "dl_$2" && tar xzf p.tgz -C "dl_$2" && rm p.tgz && ln -sfn "$(dirname "$(find "$PWD/dl_$2" -name llama-server -type f | head -1)")" "bins/$2" || { echo "PACKAGE FAILED $1"; exit 1; }; }
+          get Qwen3-0.6B-GGUF/resolve/main q06 Qwen3-0.6B-Q4_0.gguf -
+          get Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5 q59 Qwen3.5-9B-UD-Q4_K_XL.gguf 6f5d30666c2d8ae16a306e616d95341dcf3cc46810df84d7e6f5a7d1e4c1b293
+          pkg b13729-mix-8561dd4 new
+          P=$(readlink -f bins/new); xz -dc kit/libggml-hip.so.xz > "$P/libggml-hip.so"; cp kit/state_bytes "$P/"; chmod 755 "$P/state_bytes"; sha256sum "$P/libggml-hip.so" | tee out/lib.txt
+          export LD_LIBRARY_PATH=$P GGML_HIP_STAGED_COPY_LOG_ALL=1; bad=0
+          "$P/llama-server" --list-devices 2>&1 | tail -n 8 | tee -a out/lib.txt; grep -q "ROCm0" out/lib.txt || { echo "LIBRARY DOES NOT LOAD"; ldd "$P/libggml-hip.so" | grep -v "=> $P"; exit 1; }
+          go() { timeout 1500 "$P/state_bytes" "$@" 2>&1 | tee -a out/bytes.txt | tail -n 16; r=${PIPESTATUS[0]}; echo "rc $r $1 staged=${GGML_HIP_STAGED_COPY:-default}" | tee -a out/bytes.txt; return $r; }
+          A=m/q06/Qwen3-0.6B-Q4_0.gguf; Z=m/q59/Qwen3.5-9B-UD-Q4_K_XL.gguf
+          go $A 200 8000 || bad=1; go $Z 200 24000 || bad=1
+          echo "##### control: with the buffer off the program must say NOT ENGAGED (rc 5)" | tee -a out/bytes.txt
+          GGML_HIP_STAGED_COPY=0 go $A 20 8000; c=$?; [ $c = 5 ] || { echo "CONTROL BAD: rc $c" | tee -a out/bytes.txt; bad=1; }
+          [ $bad = 0 ] || GGML_HIP_STAGED_COPY=0 go $Z 100 24000
+          echo "BYTES $([ $bad = 0 ] && echo PASS || echo FAIL)" | tee -a out/bytes.txt; [ $bad = 0 ]
+      - name: Stop leftover processes and delete models
+        if: always()
+        run: |
+          set +e
+          for p in $(pgrep -u "$(id -u)" -x llama-server; pgrep -u "$(id -u)" -x klm; pgrep -u "$(id -u)" -x test-backend-ops; pgrep -u "$(id -u)" -x llama-bench; pgrep -u "$(id -u)" -x state_bytes); do kill -9 "$p"; done
+          if [ -n "$AMD_CI_WORK" ] && [ -d "$AMD_CI_WORK/m" ]; then rm -rf "${AMD_CI_WORK:?}/m" "${AMD_CI_WORK:?}/bins/m" "${AMD_CI_WORK:?}/venv_cap"; fi
+          echo "cleanup done"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r1206bytes
+          path: |
+            ${{ env.AMD_CI_WORK }}/out
+            !${{ env.AMD_CI_WORK }}/out/**/*.gguf
+          retention-days: 7
+          if-no-files-found: warn
