@@ -324,7 +324,7 @@ def port_busy(port):
         s.close()
 
 
-def strata_setup(W, O, m, cli):
+def strata_setup(W, O, m, cli, extra=None, tag=""):
     """One `strata launch` of the model with Strata's defaults (fetches its engine, writes its launch json), then stopped.
     Returns the launch json copy path or None."""
     if not cli or m not in STRATA_FAM:
@@ -345,9 +345,9 @@ def strata_setup(W, O, m, cli):
     for f in glob.glob(os.path.join(ld, "*.json")):
         shutil.move(f, os.path.join(sv, os.path.basename(f)))
     t0 = time.time()
-    lg = os.path.join(O, "strata_setup_%s.log" % m)
+    lg = os.path.join(O, "strata_setup_%s%s.log" % (m, tag))
     try:
-        r = subprocess.run(cli + ["launch", "--family", fam, "--model", q, "--data-dir", data, "--no-api-key", "--yes", "--no-tui", "--port", "8090"] + (list(OURS_DRAFT.get(m) or STRATA_ARGS[m])),
+        r = subprocess.run(cli + ["launch", "--family", fam, "--model", q, "--data-dir", data, "--no-api-key", "--yes", "--no-tui", "--port", "8090"] + (list(extra or OURS_DRAFT.get(m) or STRATA_ARGS[m])),
                            stdout=open(lg, "w", encoding="utf-8"), stderr=subprocess.STDOUT, env=e, timeout=3000)
         rc = r.returncode
     except subprocess.TimeoutExpired:
@@ -376,17 +376,17 @@ def strata_setup(W, O, m, cli):
     js = sorted((f for f in glob.glob(os.path.join(ld, "*.json")) if "choices" not in os.path.basename(f)), key=os.path.getmtime)
     if not js:
         log("strata %s: no launch json" % m); return None
-    dst = os.path.join(O, "strata_%s.json" % m)
+    dst = os.path.join(O, "strata_%s%s.json" % (m, tag))
     shutil.copy(js[-1], dst)
     log("strata %s launch json %s healthy=%s" % (m, js[-1], ok))
     return dst if ok else None
 
 
-def strata_arm(W, O, m, lj):
+def strata_arm(W, O, m, lj, name="S_same"):
     c = json.load(open(lj, encoding="utf-8"))
-    c["log"] = os.path.join(O, "bench", m, "strata_S_best.engine.log")
+    c["log"] = os.path.join(O, "bench", m, "strata_%s.engine.log" % name)
     os.makedirs(os.path.dirname(c["log"]), exist_ok=True)
-    p = os.path.join(W, "strata_cfg_%s.json" % m)
+    p = os.path.join(W, "strata_cfg_%s_%s.json" % (m, name))
     json.dump(c, open(p, "w", encoding="utf-8"), indent=1)
     T = strata_term(W)
     py = strata_python(T)
@@ -394,7 +394,7 @@ def strata_arm(W, O, m, lj):
                                                        "LOCALAPPDATA", "STRATA_DATA_DIR", "STRATA_NO_PATH")}
     files = [os.path.join(W, "m", m, MODELS[m][0][2].split("/")[-1])] if m == "ink" else \
         [os.path.join(W, "m", m, os.path.basename(MODELS[m][0][2])), os.path.join(W, "m", m, os.path.basename(MODELS[m][1][2]))]
-    return {"name": "S_best", "cmd": [py, "-m", "serve.server", "--engine", "strata", "--config", p, "--host", "127.0.0.1", "--port", "8090",
+    return {"name": name, "cmd": [py, "-m", "serve.server", "--engine", "strata", "--config", p, "--host", "127.0.0.1", "--port", "8090",
                                      "--parallel", str(c.get("parallel") or 1)], "cwd": T, "port": 8090, "health_key": "loaded",
             "ready_s": 2400, "env": e, "files": files, "extra_body": EX,
             "wipe_glob": [os.path.join(W, "shome", "**", "conversations")]}
@@ -523,14 +523,14 @@ def main():
         caps_by = {"hip": bins.get("u"), "vk": bins.get("uvk")}
         for m in models:
             mp = os.path.join(W, "m", m, os.path.basename(MODELS[m][0][2]))
-            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk")):
+            for t, spec, fb in (("st", "auto", "hip"), ("stvk", "auto", "vk"), ("stq8", "auto", "hip"), ("stvkq8", "auto", "vk")):
                 if not caps_by.get(fb):
                     continue
                 j = os.path.join(O, "sargv", "%s_%s.json" % (m, t)); os.makedirs(os.path.dirname(j), exist_ok=True)
                 e = env_for(caps_by[fb]); e["PYTHONDONTWRITEBYTECODE"] = "1"
                 r = subprocess.run([cap_py, "-X", "utf8", os.path.join(HERE, "studio_argv_real.py"), "--studio", os.path.join(src, "studio", "backend"),
                                     "--fakebin", os.path.join(caps_by[fb], "llama-server" + EXE), "--model", mp, "--ctx", "0", "--spec", spec,
-                                    "--label", "%s_%s" % (m, t), "--out-json", j], capture_output=True, text=True, env=e, timeout=900,
+                                    "--label", "%s_%s" % (m, t), "--out-json", j] + (["--kv", "q8_0"] if t.endswith("q8") else []), capture_output=True, text=True, env=e, timeout=900,
                                    encoding="utf-8", errors="replace")
                 open(j[:-5] + ".log", "w", encoding="utf-8").write(r.stdout + r.stderr)
                 pl = [x for x in (r.stdout + r.stderr).splitlines() if x.startswith("[plan]")]
@@ -549,19 +549,21 @@ def main():
             OURS_DRAFT[m_] = ["--mtp", "on", "--set", "spec=%d" % n_] if "mtp" in k_ else ["--drafting", "dflash2", "--set", "spec=%d" % n_] if "dflash" in k_ else ["--mtp", "off", "--drafting", "off"]
             log("our drafter:", k_ or "none", n_ - 1, "-> Strata", OURS_DRAFT[m_])
     # ---- Strata default launches (one at a time, before the bench: each loads its model once)
-    sj = {}
+    sj, sjo = {}, {}
     if strata_on:
         for m in models:
             if m in STRATA_FAM:
                 try:
                     sj[m] = strata_setup(W, O, m, scli)
+                    if m == "q4q4" and sj[m] and "off" not in OURS_DRAFT.get(m, ["off"]):   # 12-30: the same drafter with its own width
+                        own_ = "S_df2" if "dflash2" in OURS_DRAFT[m] else "S_best"; sjo[m] = (own_, strata_setup(W, O, m, scli, OURS_DRAFT[m][:2], "_own"))
                 except Exception as e:
                     log("strata setup", m, "failed", e)
                 if not sj.get(m):
-                    status["notes"].append("S_best %s: Strata did not install or launch headless (see strata_install.log / strata_setup_%s.log)" % (m, m))
+                    status["notes"].append("S_same %s: Strata did not install or launch headless (see strata_install.log / strata_setup_%s.log)" % (m, m))
     for m in models:
         if m not in STRATA_FAM:
-            status["notes"].append("S_best %s: not supported (Strata %s has no pack for this model)" % (m, STRATA_VER))
+            status["notes"].append("S_same %s: not supported (Strata %s has no pack for this model)" % (m, STRATA_VER))
     # ---- plan
     hf_ = {k: flags_of(O, k) for k in bins}
     groups, notes, probes = [], {}, {}
@@ -618,10 +620,11 @@ def main():
                 if "--kv-resident" in a_ and int(a_[a_.index("--kv-resident") + 1]) > int(cx_): a_[a_.index("--kv-resident") + 1] = str(cx_)
                 for k_ in ("args", "args_written", "args_derived"):
                     if isinstance(c_.get(k_), list): c_[k_] = a_
-                c_["log"] = c_["log"].replace("S_best", "S_ctx"); q_ = p_.replace(".json", "_ctx.json"); json.dump(c_, open(q_, "w", encoding="utf-8"), indent=1); arms.append(dict(s_, name="S_ctx", cmd=[q_ if x == p_ else x for x in s_["cmd"]]))
+                c_["log"] = c_["log"].replace("S_same", "S_ctx"); q_ = p_.replace(".json", "_ctx.json"); json.dump(c_, open(q_, "w", encoding="utf-8"), indent=1); arms.append(dict(s_, name="S_ctx", cmd=[q_ if x == p_ else x for x in s_["cmd"]]))
+        if sjo.get(m, (0, 0))[1]: arms.append(strata_arm(W, O, m, sjo[m][1], sjo[m][0]))
         ub_, ua_, ue_ = ("uvk", stv, senvv) if WIN and stv is not None else ("u", st, senv)   # noise and 8-bit arm of the launch Studio starts here
         mk("U_aa", ub_, ua_, ue_)
-        if m == "q4q4" and "--cache-type-k" not in ua_: mk("Uq8", ub_, list(ua_) + ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"], ue_)   # beside Strata's own 8-bit launch
+        if m == "q4q4" and "--cache-type-k" not in ua_: q8_ = S.get("stvkq8" if ub_ == "uvk" else "stq8"); mk("Uq8", ub_, q8_["argv"], {k: v for k, v in q8_["env"].items() if k.startswith(keep)}) if q8_ else mk("Uq8", ub_, list(ua_) + ["--cache-type-k", "q8_0", "--cache-type-v", "q8_0"], ue_)   # beside Strata's own 8-bit launch
         if m == "ink":   # Strata cannot load our drafter there: both without one (12-25)
             n_, j_ = [], 0
             while j_ < len(st):
