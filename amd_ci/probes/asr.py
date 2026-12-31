@@ -79,7 +79,10 @@ root=Path(os.environ['AMD_CI_WORK'])/('asr-'+args.state)
 root.mkdir(exist_ok=True)
 os.chdir(root)
 extra=root/'extra'
-subprocess.run(['uv','pip','install','--target',str(extra),'--no-deps','transformers==5.20.2','huggingface_hub==1.33.0','tokenizers==0.23.3'],check=True)
+work=root.parent
+uv=shutil.which('uv') or next((str(p) for p in [work/'studio/uv/uv', work/'home/.local/bin/uv', *work.rglob('uv')] if p.is_file() and os.access(p,os.X_OK)),None)
+pip=[uv,'pip','install','--python',sys.executable] if uv else [sys.executable,'-m','pip','install']
+subprocess.run(pip+['--target',str(extra),'--no-deps','transformers==5.20.2','huggingface_hub==1.33.0','tokenizers==0.23.3'],check=True)
 sys.path.insert(0,str(extra))
 os.environ.update(UNSLOTH_DISABLE_AUTO_UPDATES='1',UNSLOTH_COMPILE_LOCATION=str(root/'cache'),TORCHINDUCTOR_CACHE_DIR=str(root/'inductor'),TORCHINDUCTOR_COMPILE_THREADS='1')
 import unsloth
