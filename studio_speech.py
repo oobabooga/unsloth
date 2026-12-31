@@ -121,6 +121,21 @@ def flm_mib():
     return out
 
 
+def kill_flm():
+    """What the kernel does to flm serve when the PC runs out of memory."""
+    import signal
+    killed = []
+    for d in Path("/proc").iterdir():
+        try:
+            if d.name.isdigit() and b"serve" in (d / "cmdline").read_bytes() and "flm" in (d / "comm").read_text():
+                os.kill(int(d.name), signal.SIGKILL)
+                killed.append(int(d.name))
+        except OSError:
+            pass
+    time.sleep(2)
+    return killed
+
+
 def avail_mib():
     try:
         return int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1]) // 1024
@@ -272,6 +287,12 @@ def dictate():
     record("chat_after_cancelled_transcription", bool(c["text"]), first_token_s = c["first_token_s"], error = c.get("error"))
     r = transcribe(b"not audio")
     record("asr_bad_audio", r["status"] is not None and 400 <= r["status"] < 500, status = r["status"], body = r["bytes"][:200].decode("utf-8", "replace"))
+    killed = kill_flm()
+    t0 = time.time()
+    c = chat("Name three primary colors. One line.", 40)
+    record("chat_after_flm_was_killed", bool(killed and c["text"]), killed = killed, secs = round(time.time() - t0, 2), chat = c)
+    r = transcribe(jfk)
+    record("asr_after_flm_was_killed", wer(JFK, r["text"]) < 0.2, secs = r["secs"], error = why(r))
     r = stt("unload")
     record("asr_unload", r["ok"], error = why(r))
     still_chatting("chat_after_asr_unload")
