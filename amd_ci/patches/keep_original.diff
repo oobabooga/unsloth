@@ -1,0 +1,776 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 1cc650bf64..9a7256d905 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -675,6 +675,7 @@ from .diffusion_mask import (
+     blur_mask,
+     fix_crop_overlay_scale,
+     inpaint_class_accepts_padding_mask_crop,
++    keep_outside_mask,
+     klein_crop_inputs,
+     mask_is_empty,
+     overlay_with_mask,
+@@ -1938,6 +1939,26 @@ def decode_b64_image_sized(
+     return (flattened_rgb(img) if mode == "RGB" else img.convert(mode)), (w, h)
+ 
+ 
++def picture_to_keep(data: str, flat: Any) -> Any:
++    """``flat`` as uploaded: with its transparency, if it has any."""
++    import base64
++    import io
++
++    from PIL import Image
++
++    from core.inference.image_color import condition_srgb
++
++    raw = data.strip()
++    raw = raw.partition(",")[2] if raw.startswith("data:") else raw
++    with Image.open(io.BytesIO(base64.b64decode(raw))) as head:
++        if "A" not in head.getbands() and "transparency" not in head.info:
++            return flat
++    image = decode_b64_image(data, mode = "RGBA")
++    if image.getchannel("A").getextrema()[0] == 255:
++        return flat
++    return condition_srgb(image, in_place = True)
++
++
+ def _snap_to_multiple(img: Any, multiple: int = 16) -> Any:
+     """Image-conditioned pipelines reject sizes not divisible by 16."""
+     from PIL import Image
+@@ -22503,6 +22524,7 @@ class DiffusionBackend:
+         mask_blur: Optional[int] = None,
+         inpaint_only_masked: Optional[bool] = None,
+         inpaint_padding: Optional[int] = None,
++        extending: bool = False,
+         # Upscale workflow: a model upscaler id replaces the Lanczos resize.
+         upscale_model: Optional[str] = None,
+         cfg_interval_end: Optional[float] = None,
+@@ -22727,7 +22749,7 @@ class DiffusionBackend:
+ 
+                 pipe = state.pipe
+                 fam = state.family
+-                init_pil = mask_pil = None
++                init_pil = mask_pil = kept_pil = None
+                 advice_size: dict = {}
+                 control_pil = None
+                 cn_scale = cn_gstart = cn_gend = cn_mode = None
+@@ -22974,7 +22996,9 @@ class DiffusionBackend:
+                         # Fit to the requested size so Resolution caps output; img2img only, as shrinking inpaint breaks its mask.
+                         init_pil = _fit_within(init_pil, min(2048, width), min(2048, height))
+                     elif workflow == "inpaint":
++                        kept_pil = _clamp_max_side(picture_to_keep(init_image, init_pil), 2048)
+                         init_pil = _clamp_max_side(init_pil, 2048)
++                        kept_mask = mask_pil
+                     init_pil = _snap_to_multiple(init_pil, 16)
+                     if mask_pil is not None and mask_pil.size != init_pil.size:
+                         from PIL import Image as _PILImage
+@@ -23012,8 +23036,13 @@ class DiffusionBackend:
+                         inpaint_padding_applied = None
+                     if mask_blur:
+                         # The pipeline binarizes the mask, so an overlay carries the blur; padding_mask_crop already does its own.
+-                        if inpaint_padding_applied is None and init_pil is not None:
+-                            soft_overlay = (init_pil, mask_pil)
++                        if inpaint_padding_applied is None and kept_pil is not None:
++                            soft_overlay = (kept_pil, mask_pil)
++                    elif kept_pil is not None and not aux_pass:
++                        # The Detailer feathers its crops itself.
++                        if kept_mask.size != kept_pil.size:
++                            kept_mask = kept_mask.resize(kept_pil.size, Image.NEAREST)
++                        soft_overlay = (kept_pil, kept_mask, extending)
+ 
+                 if (
+                     workflow in ("img2img", "inpaint", "upscale")
+@@ -24690,7 +24719,8 @@ class DiffusionBackend:
+                             per_image_seeds.extend(s for _, s in chunk)
+                         else:
+                             if soft_overlay is not None:
+-                                out = [overlay_with_mask(o, *soft_overlay) for o in out]
++                                put_back = overlay_with_mask if mask_blur else keep_outside_mask
++                                out = [put_back(o, *soft_overlay) for o in out]
+                             if row_order:
+                                 _append_flux3_rows(
+                                     images, per_image_seeds, row_order, ready_rows, chunk, out
+diff --git a/studio/backend/core/inference/diffusion_detailer.py b/studio/backend/core/inference/diffusion_detailer.py
+index bcdb38220d..d31c2b5612 100644
+--- a/studio/backend/core/inference/diffusion_detailer.py
++++ b/studio/backend/core/inference/diffusion_detailer.py
+@@ -350,8 +350,14 @@ def detail_image(
+     import numpy as np
+     from PIL import Image
+ 
++    from core.inference.mcp_images import flattened_rgb
++
+     started = time.perf_counter()
+-    current = np.array(image.convert("RGB"), dtype = np.uint8)
++    # An inpainted cut-out keeps its transparency.
++    clear = image.getchannel("A") if image.mode == "RGBA" else None
++    current = np.array(
++        flattened_rgb(image) if clear is not None else image.convert("RGB"), dtype = np.uint8
++    )
+     height, width = current.shape[:2]
+     done: list[dict] = []
+     # Undersized boxes take no [SEP] prompt, seed or cap slot (Impact-Pack drops them at detection).
+@@ -423,7 +429,10 @@ def detail_image(
+         record["skipped"] = skipped
+     if len(sized) > MAX_DETECTIONS:
+         record["dropped"] = len(sized) - MAX_DETECTIONS
+-    return DetailResult(Image.fromarray(current), record)
++    detailed = Image.fromarray(current)
++    if clear is not None:
++        detailed.putalpha(clear)
++    return DetailResult(detailed, record)
+ 
+ 
+ def settings_record(settings: DetailerSettings) -> dict:
+diff --git a/studio/backend/core/inference/diffusion_mask.py b/studio/backend/core/inference/diffusion_mask.py
+index 5ca0a4a13f..79179ca824 100644
+--- a/studio/backend/core/inference/diffusion_mask.py
++++ b/studio/backend/core/inference/diffusion_mask.py
+@@ -20,23 +20,131 @@ def blur_mask(mask: Any, radius: Optional[int]) -> Any:
+     return mask.filter(ImageFilter.GaussianBlur(int(radius)))
+ 
+ 
++def _opaque(image: Any) -> Any:
++    if image.mode != "RGBA":
++        return image.convert("RGB")
++    from .mcp_images import flattened_rgb
++    return flattened_rgb(image)
++
++
++def extend_fade(mask: Any) -> Any:
++    """Fades a join inside the mask only: the strip Extend redraws is as wide, and still holds the picture."""
++    from PIL import ImageChops, ImageFilter, ImageOps
++
++    box = ImageOps.invert(mask).getbbox()
++    reach = round(min(box[2] - box[0], box[3] - box[1]) * 0.02) // 2 if box else 0
++    if reach < 1:
++        return mask
++    spread = ImageFilter.BoxBlur(reach)
++    near = mask.point(lambda v: 0 if v else 255).filter(spread).point(lambda v: 255 if v else 0)
++    return ImageChops.darker(mask, ImageOps.invert(near.filter(spread)))
++
++
++def _strip_around(mask: Any, reach: int) -> Any:
++    """The mask with a strip outside it that fades out: a model draws a little beyond its mask."""
++    from PIL import ImageChops, ImageFilter
++
++    spread = ImageFilter.BoxBlur(max(1, reach // 2))
++    marked = mask.point(lambda v: 255 if v else 0)
++    wide = marked.filter(spread).point(lambda v: 255 if v else 0)
++    return ImageChops.lighter(mask, wide.filter(spread))
++
++
++def _match_colours(image: Any, source: Any, weight: Any) -> Any:
++    """Takes the decoder's colour shift, read where ``weight`` is black, off the new area."""
++    import numpy as np
++    from PIL import Image
++
++    # 8 px cells: texture averages out, a shift stays.
++    small = (-(-image.width // 8), -(-image.height // 8))
++
++    def resized(plane: Any, size: tuple[int, int], how: Any) -> Any:
++        return np.asarray(Image.fromarray(plane.astype(np.float32)).resize(size, how))
++
++    def around(values: Any, reach: int = 8) -> Any:
++        for axis in (0, 1, 0, 1):
++            ends = [(0, 0)] * values.ndim
++            ends[axis] = (reach, reach)
++            padded = np.pad(values, ends, mode = "edge")
++            windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * reach + 1, axis)
++            values = windows.mean(-1)
++        return values
++
++    kept = resized(np.asarray(weight) == 0, small, Image.BOX) > 0.999
++    if not kept.any():
++        return image
++    cells = [np.asarray(i.resize(small, Image.BOX)).astype(np.float32) for i in (image, source)]
++    shift = cells[1] - cells[0]
++    close = kept & (np.abs(shift).max(-1) <= 40)
++    # The cells beside the new area count most.
++    share = kept * (1 + 8 * around((~kept).astype(np.float32)))
++    offset = np.zeros(3, np.float32)
++    for _ in range(4):
++        counted = share * close
++        if not counted.any():
++            return image
++        offset = (shift * counted[..., None]).sum((0, 1)) / counted.sum()
++        rest = np.abs(shift - offset).max(-1)
++        # Cells that still differ much show another picture, not the decoder.
++        close = kept & (rest <= max(6.0, 2.5 * float(np.median(rest[kept]))))
++    rest = shift - offset
++    known = kept & (np.abs(rest).max(-1) <= 32)
++    sums = around(np.dstack([rest * known[..., None], known, kept]).astype(np.float32))
++    known, all_kept = sums[..., 3:4], np.maximum(sums[..., 4:], 1e-6)
++    trust = np.clip(known / all_kept * 4 - 2, 0, 1) * np.clip(all_kept * 4, 0, 1)
++    near = np.clip(sums[..., :3] / np.maximum(known, 1e-6), -6, 6) * trust
++    change = np.clip(offset + near, -20, 20)
++    bands = []
++    for band, plane in zip(image.split(), np.moveaxis(change, -1, 0)):
++        moved = np.asarray(band) + resized(plane, image.size, Image.BILINEAR)
++        bands.append(Image.fromarray(np.rint(moved).clip(0, 255).astype(np.uint8)))
++    return Image.merge("RGB", bands)
++
++
++def keep_outside_mask(
++    image: Any,
++    source: Any,
++    mask: Any,
++    extending: bool = False,
++) -> Any:
++    """The redraw in the mask, the source elsewhere. The join lies in Extend's own strip or just around the mask."""
++    from PIL import Image
++
++    if not isinstance(image, Image.Image):
++        return image
++    if extending:
++        weight = extend_fade(mask)
++    else:
++        # In pixels of the render: a model works in cells of 16, and its decoder smears them.
++        weight = _strip_around(mask, round(24 * source.width / image.width))
++    image = image.convert("RGB")
++    if image.size != source.size:
++        image = image.resize(source.size, Image.LANCZOS)
++    return overlay_with_mask(_match_colours(image, _opaque(source), weight), source, weight)
++
++
+ def mask_is_empty(mask: Any) -> bool:
+     return mask.convert("L").getbbox() is None
+ 
+ 
+ def overlay_with_mask(image: Any, source: Any, mask: Any) -> Any:
+-    """Inpaint pipelines binarize the mask, so blurring only their input moves the hard edge."""
++    """A redraw decodes the whole picture, so the source is put back where the mask is black."""
+     from PIL import Image
+ 
+     if not isinstance(image, Image.Image):
+         return image
+-    size = image.size
+-    if source.size != size:
+-        source = source.resize(size, Image.LANCZOS)
++    size = source.size
++    if image.size != size:
++        image = image.resize(size, Image.LANCZOS)
+     if mask.size != size:
+         mask = mask.resize(size, Image.BILINEAR)
+-    mode = image.mode
+-    out = Image.composite(image.convert("RGB"), source.convert("RGB"), mask.convert("L"))
++    mode, mask = image.mode, mask.convert("L")
++    out = Image.composite(image.convert("RGB"), _opaque(source), mask)
++    if source.mode == "RGBA":
++        # What was transparent stays so; what the model drew is opaque.
++        out.putalpha(Image.composite(Image.new("L", size, 255), source.getchannel("A"), mask))
++        out.paste(source, mask = mask.point(lambda v: 0 if v else 255))
++        return out
+     return out if mode == "RGB" else out.convert(mode)
+ 
+ 
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 0439ec56f5..c7e3ba1173 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -43,6 +43,7 @@ from core.inference.diffusion_multigpu import (
+ )
+ from core.inference.sd_cpp_multigpu import split_for_load
+ from core.inference import (
++    diffusion_bg_compile,
+     finished_images,
+     hub_replay,
+     media_load_ids,
+@@ -3191,6 +3192,10 @@ class _NativeRedraw:
+     strength: float
+     mask_blur: Optional[int] = None
+     sigmas: Optional[list[float]] = None
++    # The picture and its mask at their own size, to put back outside the mask.
++    kept: Any = None
++    kept_mask: Any = None
++    extending: bool = False
+ 
+     @property
+     def size(self) -> tuple[int, int]:
+@@ -3204,18 +3209,13 @@ class _NativeRedraw:
+         }
+ 
+     def finish(self, image: Any) -> Any:
+-        if self.mask is None:
++        if self.kept is None:
+             return image
+-        from core.inference.diffusion_mask import blur_mask, overlay_with_mask
+-        return overlay_with_mask(image, self.source, blur_mask(self.mask, self.mask_blur))
++        from core.inference.diffusion_mask import blur_mask, keep_outside_mask, overlay_with_mask
+ 
+-
+-def _extend_blur(mask: Any) -> int:
+-    from PIL import ImageOps
+-
+-    kept = ImageOps.invert(mask).getbbox()
+-    short = min(kept[2] - kept[0], kept[3] - kept[1]) if kept else 0
+-    return min(64, round(short * 0.05))
++        if self.mask_blur:
++            return overlay_with_mask(image, self.kept, blur_mask(self.mask, self.mask_blur))
++        return keep_outside_mask(image, self.kept, self.kept_mask, self.extending)
+ 
+ 
+ _REDRAW_STRENGTH = {"img2img": 0.75, "inpaint": 1.0, "upscale": 0.35}
+@@ -3267,6 +3267,7 @@ def _native_redraw(
+     mask_blur: Optional[int],
+     width: Optional[int],
+     height: Optional[int],
++    extending: bool = False,
+ ) -> _NativeRedraw:
+     from PIL import Image
+ 
+@@ -3275,6 +3276,7 @@ def _native_redraw(
+         _fit_within,
+         _snap_to_multiple,
+         decode_b64_image,
++        picture_to_keep,
+     )
+     from core.inference.diffusion_conditioning import check_output_size
+     from core.inference.image_color import condition_srgb
+@@ -3283,8 +3285,10 @@ def _native_redraw(
+     mask = decode_b64_image(mask_image, mode = "L") if mask_image is not None else None
+     multiple = int(getattr(fam, "dimension_multiple", 16) or 16)
+     max_side = min(2048, int(getattr(fam, "max_output_side", 2048) or 2048))
++    kept = kept_mask = None
+     if mask is not None:
+         workflow = "inpaint"
++        kept = _clamp_max_side(picture_to_keep(init_image, source), max_side)
+         source = _clamp_max_side(source, max_side)
+     elif upscale is not None and upscale > 1:
+         workflow = "upscale"
+@@ -3301,6 +3305,8 @@ def _native_redraw(
+         source = _fit_within(
+             source, min(max_side, width or max_side), min(max_side, height or max_side)
+         )
++    if mask is not None:
++        kept_mask = mask if mask.size == kept.size else mask.resize(kept.size, Image.NEAREST)
+     source = _snap_to_multiple(source, multiple)
+     check_output_size(fam, *source.size)
+     if mask is not None and mask.size != source.size:
+@@ -3311,6 +3317,9 @@ def _native_redraw(
+         mask = mask,
+         strength = _REDRAW_STRENGTH[workflow] if strength is None else float(strength),
+         mask_blur = mask_blur,
++        kept = kept,
++        kept_mask = kept_mask,
++        extending = extending,
+     )
+ 
+ 
+@@ -6956,9 +6965,11 @@ class SdCppDiffusionBackend:
+                         mask_blur,
+                         width,
+                         height,
++                        extending,
+                     )
+-                    if extending and redraw.mask is not None and mask_blur is None:
+-                        redraw = replace(redraw, mask_blur = _extend_blur(redraw.mask))
++                    if diffusion_bg_compile.auxiliary():
++                        # The Detailer feathers its crops itself.
++                        redraw = replace(redraw, kept = None)
+                     width, height = redraw.size
+                     if redraw.workflow == "upscale" and not state.sample_sigmas:
+                         shift = _request_flow_shift(state, width, height)
+@@ -7526,9 +7537,8 @@ class SdCppDiffusionBackend:
+                         f"sd-server returned {len(rendered)} of {expected} requested images in the batch."
+                     )
+                 kept = _keep_layers(rendered, layers or 0)
+-                if redraw is not None:
+-                    kept = [redraw.finish(im) for im in kept]
+-                images.extend(_native_output_image(state.family, im) for im in kept)
++                kept = [_native_output_image(state.family, im) for im in kept]
++                images.extend(kept if redraw is None else (redraw.finish(im) for im in kept))
+                 # sd.cpp advances the seed per generation, not per layer.
+                 per = len(kept) // count if count else 1
+                 seeds.extend(
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index af3bfc886a..64625ff123 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -6449,6 +6449,19 @@ class DiffusionGenerateRequest(BaseModel):
+             )
+         return self
+ 
++    @model_validator(mode = "before")
++    @classmethod
++    def _the_picture_sets_the_size(cls, data: Any) -> Any:
++        # Inpaint, Extend and Upscale ignore the size sent, so a saved picture's own can be sent back.
++        if not isinstance(data, dict) or data.get("provider_id") or not data.get("init_image"):
++            return data
++        factor = data.get("upscale")
++        if not (data.get("mask_image") or (isinstance(factor, (int, float)) and factor > 1)):
++            return data
++        sizes = {k: data[k] for k in ("width", "height") if type(data.get(k)) is int}
++        fits = {k: min(max(round(v / 16) * 16, 256), MAX_REQUEST_SIDE) for k, v in sizes.items()}
++        return {**data, **fits}
++
+     @field_validator("width", "height")
+     @classmethod
+     def _multiple_of_16(cls, value: int) -> int:
+diff --git a/studio/backend/tests/test_diffusion_detailer.py b/studio/backend/tests/test_diffusion_detailer.py
+index ce470d7e95..7cf2ba7a74 100644
+--- a/studio/backend/tests/test_diffusion_detailer.py
++++ b/studio/backend/tests/test_diffusion_detailer.py
+@@ -236,6 +236,22 @@ def test_pass_changes_only_inside_the_feathered_masks():
+     assert "prompt" not in record["detections"][0]
+ 
+ 
++def test_a_transparent_picture_stays_transparent():
++    image = _scene().convert("RGBA")
++    image.putalpha(Image.linear_gradient("L").resize(image.size))
++    out = det.detail_image(
++        image,
++        [_face((40, 30, 80, 80))],
++        det.DetailerSettings(),
++        base_seed = 1,
++        prompt = "p",
++        negative_prompt = None,
++        inpaint = _FakeInpaint(),
++    ).image
++    assert out.mode == "RGBA"
++    assert out.getchannel("A").tobytes() == image.getchannel("A").tobytes()
++
++
+ def test_pass_is_deterministic():
+     image = _scene()
+     detections = [_face((40, 30, 80, 80)), _face((150, 60, 200, 120))]
+diff --git a/studio/backend/tests/test_diffusion_inpaint_mask.py b/studio/backend/tests/test_diffusion_inpaint_mask.py
+index bf49a578db..e7c717d347 100644
+--- a/studio/backend/tests/test_diffusion_inpaint_mask.py
++++ b/studio/backend/tests/test_diffusion_inpaint_mask.py
+@@ -409,7 +409,167 @@ def test_mask_blur_pastes_the_render_back_through_the_soft_mask(
+     assert render[1] > edge[1] > source[1] and source[0] > edge[0] > render[0]
+     assert out["mask_blur"] == 4
+     plain = _inpaint(backend)["images"][0]
+-    assert plain.getpixel((2, 2)) == render
++    # Without blur the marked area is all render; the soft edge lies outside it.
++    assert plain.getpixel((16, 32)) == render
++
++
++STRIP = 24
++
++
++def _picture_job(size, hole):
++    """A noisy picture and a mask that is white inside ``hole``."""
++    import base64
++    import io
++
++    import numpy as np
++    from PIL import Image
++
++    noise = np.random.default_rng(3).integers(0, 256, (size[1], size[0], 3), dtype = np.uint8)
++    picture, mask = Image.fromarray(noise), Image.new("L", size, 0)
++    mask.paste(255, hole)
++
++    def b64(image):
++        buf = io.BytesIO()
++        image.save(buf, format = "PNG")
++        return base64.b64encode(buf.getvalue()).decode()
++
++    job = dict(prompt = "x", steps = 4, guidance = 0.0, seed = 5, strength = 1.0)
++    far = np.ones((size[1], size[0]), bool)
++    x0, y0, x1, y1 = hole
++    far[max(0, y0 - STRIP - 2) : y1 + STRIP + 2, max(0, x0 - STRIP - 2) : x1 + STRIP + 2] = False
++    job.update(init_image = b64(picture), mask_image = b64(mask))
++    return job, noise, np.asarray(mask), far
++
++
++@pytest.mark.parametrize("size", [(256, 256), (275, 250)])
++@pytest.mark.parametrize("only_masked", [None, True])
++def test_the_picture_stays_as_it_was_beyond_a_strip_around_the_mask(
++    fake_runtime, tmp_path, monkeypatch, size, only_masked
++):
++    import diffusers
++    import numpy as np
++
++    pipeline = _PilCropInpaintPipeline if only_masked else _PilInpaintPipeline
++    monkeypatch.setattr(diffusers, "ZImageInpaintPipeline", pipeline, raising = False)
++    backend = _loaded_backend(tmp_path)
++    job, picture, mask, far = _picture_job(size, (90, 90, 150, 150))
++    out = backend.generate(**job, inpaint_only_masked = only_masked)
++    image = out["images"][0]
++    # Rounding the size to 16 for the model must not resample the picture.
++    assert image.size == size and out["mask_blur"] is None
++    assert np.array_equal(np.asarray(image)[far], picture[far])
++    assert (np.asarray(image)[mask == 255] == (0, 200, 0)).all()
++    # What a model draws a little beyond the mask is not cut off at it.
++    off = np.abs(np.asarray(image).astype(int) - (0, 200, 0)).sum(-1)[100:140, 150:180].mean(0)
++    assert off[2] < 60 < 100 < off[28]
++
++
++def test_extend_fades_only_inside_the_new_area(fake_runtime, tmp_path, monkeypatch):
++    import diffusers
++    import numpy as np
++    from routes.inference import _inpaint_mask_kwargs
++
++    monkeypatch.setattr(diffusers, "ZImageInpaintPipeline", _PilInpaintPipeline, raising = False)
++    backend = _loaded_backend(tmp_path)
++    job, picture, mask, _far = _picture_job((480, 320), (320, 0, 480, 320))
++    request = types.SimpleNamespace(workflow = "outpaint")
++    extra = _inpaint_mask_kwargs(backend.generate, request)
++    assert extra == {"extending": True}
++    image = np.asarray(backend.generate(**job, **extra)["images"][0]).astype(int)
++    assert np.array_equal(image[mask == 0], picture[mask == 0])
++    # 2 % of the kept side: the strip that Extend redraws although it still holds the picture.
++    assert (image[:, 327:] == (0, 200, 0)).all()
++    off = np.abs(image - (0, 200, 0)).sum((0, 2))[320:327]
++    assert off[0] > off[2] > off[4] > 0
++
++
++def test_the_detailer_gets_its_crop_as_drawn(fake_runtime, tmp_path, monkeypatch):
++    import diffusers
++    from core.inference import diffusion_bg_compile
++
++    # It feathers across its own mask: a crop put back hard would leave a step there.
++    monkeypatch.setattr(diffusers, "ZImageInpaintPipeline", _PilInpaintPipeline, raising = False)
++    backend = _loaded_backend(tmp_path)
++    with diffusion_bg_compile.auxiliary_pass():
++        assert _inpaint(backend)["images"][0].getpixel((2, 2)) == (0, 200, 0)
++
++
++def test_extend_fade_leaves_the_kept_picture_alone():
++    import numpy as np
++    from PIL import Image
++
++    mask = Image.new("L", (300, 260), 255)
++    mask.paste(0, (50, 40, 250, 220))
++    before, after = np.asarray(mask), np.asarray(diffusion_mask.extend_fade(mask))
++    assert not after[before == 0].any()
++    assert (after[before == 255] > 0).all() and after[130, 40] == 255
++    assert list(after[130, 45:50]) == sorted(after[130, 45:50], reverse = True)
++    small = Image.new("L", (32, 32), 255)
++    small.paste(0, (0, 0, 16, 32))
++    assert diffusion_mask.extend_fade(small) is small
++
++
++@pytest.mark.parametrize("mask_blur", [None, 2])
++def test_a_transparent_picture_stays_transparent_outside_the_mask(
++    fake_runtime, tmp_path, monkeypatch, mask_blur
++):
++    import base64
++    import io
++
++    import diffusers
++    import numpy as np
++    from PIL import Image
++
++    monkeypatch.setattr(diffusers, "ZImageInpaintPipeline", _PilInpaintPipeline, raising = False)
++    backend = _loaded_backend(tmp_path)
++    job, picture, mask, far = _picture_job((275, 250), (90, 90, 150, 150))
++    picture = np.dstack([picture, np.zeros(mask.shape, np.uint8)])
++    picture[:, :120, 3] = 180
++    buf = io.BytesIO()
++    Image.fromarray(picture).save(buf, format = "PNG")
++    job["init_image"] = base64.b64encode(buf.getvalue()).decode()
++    image = backend.generate(**job, mask_blur = mask_blur)["images"][0]
++    assert _FakeInpaintPipe.last_kwargs["image"].mode == "RGB"
++    out = np.asarray(image)
++    assert image.mode == "RGBA" and tuple(out[120, 110]) == (0, 200, 0, 255)
++    assert np.array_equal(out[far], picture[far])
++    opaque = _picture_job((64, 64), (0, 0, 32, 32))[0]
++    assert backend.generate(**opaque)["images"][0].mode == "RGB"
++
++
++def _redrawn(shift, size = 384):
++    import numpy as np
++    from PIL import Image
++
++    x, y = np.meshgrid(np.arange(size) % 97, np.arange(size) % 61)
++    source = np.stack([60 + x, 90 + y, 150 - x // 2], -1).astype(np.int16)
++    drawn = (source + np.array(shift)).clip(0, 255)
++    drawn[184:200, 184:200] = (250, 20, 20)
++    mask = Image.new("L", (size, size), 0)
++    mask.paste(255, (96, 96, 288, 288))
++    pictures = [Image.fromarray(p.astype(np.uint8)) for p in (drawn, source)]
++    return np.asarray(diffusion_mask.keep_outside_mask(*pictures, mask)).astype(int), source, drawn
++
++
++def test_a_colour_shift_of_the_decoder_is_taken_off_the_new_area():
++    import numpy as np
++
++    out, source, drawn = _redrawn((-8, 1, 6))
++    new = np.zeros(source.shape[:2], bool)
++    new[40:344, 40:344] = True
++    new[180:204, 180:204] = False
++    assert np.abs(out - source)[new].max() <= 1
++    # A new object only moves by the same few levels.
++    assert np.abs(out[192, 192] - drawn[192, 192]).max() <= 8
++
++
++def test_another_picture_around_the_mask_is_no_colour_shift():
++    import numpy as np
++
++    out, _source, drawn = _redrawn((90, -70, 60))
++    assert np.array_equal(out[150:234, 150:234], drawn[150:234, 150:234])
++    out, _source, drawn = _redrawn((30, 30, 30))
++    assert np.abs(out - drawn)[150:234, 150:234].max() <= 20
+ 
+ 
+ def test_only_masked_with_blur_is_not_overlaid_twice(fake_runtime, tmp_path, monkeypatch):
+diff --git a/studio/backend/tests/test_diffusion_inpaint_mask_sdxl.py b/studio/backend/tests/test_diffusion_inpaint_mask_sdxl.py
+index 182d2caa41..f1a84ca8d4 100644
+--- a/studio/backend/tests/test_diffusion_inpaint_mask_sdxl.py
++++ b/studio/backend/tests/test_diffusion_inpaint_mask_sdxl.py
+@@ -188,7 +188,11 @@ def test_mask_blur_feathers_the_render_into_the_source(backend, monkeypatch):
+     _, img = _render(backend, mask_blur = 8)
+     src = np.asarray(_source(), dtype = np.float64)
+     assert int(np.abs(img[:8, :8] - src[:8, :8]).max()) <= 2
+-    assert int(np.abs(ref[:8, :8] - src[:8, :8]).max()) > 2
++    assert int(np.abs(raw[0][:8, :8] - src[:8, :8]).max()) > 2
++    # Beyond the 24 px strip around the mask at (40, 48, 72, 80).
++    beyond = np.ones((SIZE, SIZE), bool)
++    beyond[22:106, 14:98] = False
++    assert np.array_equal(ref[beyond], src[beyond])
+     m = (np.asarray(_mask().filter(ImageFilter.GaussianBlur(8)), dtype = np.float64) / 255.0)[
+         ..., None
+     ]
+diff --git a/studio/backend/tests/test_edit_without_a_size.py b/studio/backend/tests/test_edit_without_a_size.py
+index 54c449b698..7de297fb43 100644
+--- a/studio/backend/tests/test_edit_without_a_size.py
++++ b/studio/backend/tests/test_edit_without_a_size.py
+@@ -165,6 +165,63 @@ def test_pytorch_edit_without_a_size_keeps_the_first_photos_shape(
+         assert _answer(app, init_image = _photo(shape), **second, **named) == (expected, "reference")
+ 
+ 
++def test_a_reference_may_have_any_size(studio, fake_runtime, tmp_path):
++    app = studio(_pytorch(tmp_path, PYTORCH["flux.2-klein"]))
++    assert _answer(app, init_image = _photo((1000, 750))) == ((1184, 880), "reference")
++
++
++@pytest.mark.parametrize("workflow", [None, "outpaint"])
++@pytest.mark.parametrize("size", [(1000, 750), (270, 260)])
++@pytest.mark.parametrize("engine", ["diffusers", "sd_cpp"])
++def test_the_saved_recipe_of_a_masked_picture_can_be_sent_back(
++    studio, fake_runtime, tmp_path, monkeypatch, engine, size, workflow
++):
++    import diffusers
++
++    from .test_diffusion_inpaint_mask import _PilInpaintPipeline
++    from .test_sd_cpp_backend import _redraw_backend
++
++    monkeypatch.setattr(diffusers, "ZImageInpaintPipeline", _PilInpaintPipeline, raising = False)
++    native = engine == "sd_cpp"
++    client = TestClient(studio(_redraw_backend()[0] if native else _loaded_backend(tmp_path)))
++    url = "/api/inference/images/"
++    mask = Image.new("L", size, 0)
++    mask.paste(255, (40, 40, 120, 100))
++    out = io.BytesIO()
++    mask.save(out, format = "PNG")
++    body = {"init_image": _photo(size), "mask_image": base64.b64encode(out.getvalue()).decode()}
++    body.update(prompt = "a kite", steps = 4, guidance = 0.0, seed = 3, workflow = workflow)
++    first = client.post(url + "generate", json = body)
++    assert first.status_code == 200, first.text
++    saved = first.json()["images"][0]
++    assert (saved["width"], saved["height"]) == size
++    recipe = {k: saved[k] for k in ("prompt", "width", "height", "steps", "guidance", "seed")}
++    again = client.post(url + "generate", json = {**body, **recipe})
++    assert again.status_code == 200, again.text
++    again = again.json()["images"][0]
++    assert (again["width"], again["height"]) == size
++    pixels = [
++        Image.open(io.BytesIO(client.get(url + f"gallery/{i['id']}/file").content)).tobytes()
++        for i in (saved, again)
++    ]
++    assert pixels[0] == pixels[1]
++    # Where the size counts it is still checked.
++    for other in ({}, {"init_image": body["init_image"]}, {"mask_image": body["mask_image"]}):
++        sent = {"prompt": "a kite", "width": 1000, "height": 750, **other}
++        assert client.post(url + "generate", json = sent).status_code == 422
++
++
++def test_an_upscale_ignores_the_size_it_is_sent():
++    from models.inference import DiffusionGenerateRequest
++
++    sent = {"prompt": "p", "init_image": "x", "width": 1000, "height": 750}
++    asked = DiffusionGenerateRequest(**sent, upscale = 2)
++    assert (asked.width, asked.height) == (992, 752)
++    for other in ({"upscale": 1}, {"upscale": 2, "provider_id": "cloud"}):
++        with pytest.raises(ValueError, match = "multiple of 16"):
++            DiffusionGenerateRequest(**sent, **other)
++
++
+ @pytest.mark.parametrize("workflow", ["reference", "edit"])
+ @pytest.mark.parametrize("device, expected", [("cpu", (384, 688)), ("vulkan", (768, 1360))])
+ def test_a_klein_edit_starts_small_only_on_the_processor(
+diff --git a/studio/backend/tests/test_sd_cpp_backend.py b/studio/backend/tests/test_sd_cpp_backend.py
+index 9912ac26b0..1d68655a06 100644
+--- a/studio/backend/tests/test_sd_cpp_backend.py
++++ b/studio/backend/tests/test_sd_cpp_backend.py
+@@ -2739,7 +2739,7 @@ def test_native_upscale_levels_are_for_flux3_klein_upscale_only():
+         assert _server_redraw_steps(server.payloads[-1]) == 6
+ 
+ 
+-def test_native_inpaint_restores_everything_outside_the_mask():
++def test_native_inpaint_restores_the_picture_beyond_a_strip_around_the_mask():
+     mask = Image.new("L", (512, 384), 0)
+     mask.paste(255, (0, 0, 200, 384))
+     b, _server = _redraw_backend()
+@@ -2747,21 +2747,61 @@ def test_native_inpaint_restores_everything_outside_the_mask():
+     picture = out["images"][0]
+     assert out["workflow"] == "inpaint"
+     assert picture.getpixel((199, 100)) == (0, 0, 255)
+-    assert picture.getpixel((200, 100)) == (255, 0, 0)
++    # What the model draws a little beyond the mask is not cut off at it.
++    reds = [picture.getpixel((x, 100))[0] for x in range(200, 226)]
++    assert reds == sorted(reds) and reds[2] < 60 and reds[-1] == 255
++    assert picture.crop((225, 0, 512, 384)).getcolors() == [(287 * 384, (255, 0, 0))]
+ 
+ 
+-def test_native_extend_fades_into_the_kept_picture():
++def test_native_extend_fades_only_inside_the_new_area():
+     mask = Image.new("L", (512, 384), 255)
+     mask.paste(0, (128, 0, 384, 384))
+     b, _server = _redraw_backend()
+     job = dict(prompt = "x", steps = 4, seed = 1, init_image = _RED, mask_image = _data_url(mask))
+     out = b.generate(**job, extending = True)
+-    reds = [out["images"][0].getpixel((x, 192))[0] for x in range(80, 170)]
+-    assert reds == sorted(reds) and len(set(reds)) > 20
+-    assert (reds[0], out["images"][0].getpixel((256, 192))) == (0, (255, 0, 0))
++    reds = [out["images"][0].getpixel((x, 192))[0] for x in range(110, 129)]
++    assert reds == sorted(reds) and len(set(reds)) > 4
++    assert (reds[0], reds[-1]) == (0, 255)
++    assert out["images"][0].crop((128, 0, 384, 384)).getcolors() == [(256 * 384, (255, 0, 0))]
+     assert "mask_blur" not in out
+-    hard = b.generate(**job)["images"][0]
+-    assert (hard.getpixel((127, 192))[0], hard.getpixel((128, 192))[0]) == (0, 255)
++
++
++def test_native_inpaint_keeps_the_size_and_the_pixels_of_the_picture():
++    picture = Image.effect_noise((500, 375), 80).convert("RGB")
++    mask = Image.new("L", picture.size, 0)
++    mask.paste(255, (0, 0, 200, 375))
++    b, server = _redraw_backend()
++    job = dict(prompt = "x", steps = 4, seed = 1, mask_image = _data_url(mask))
++    out = b.generate(**job, init_image = _data_url(picture))["images"][0]
++    assert (server.payloads[-1]["width"], server.payloads[-1]["height"]) == (496, 368)
++    rest = (226, 0, 500, 375)
++    assert out.size == picture.size
++    assert out.crop(rest).tobytes() == picture.crop(rest).tobytes()
++
++
++def test_native_inpaint_keeps_the_transparency_of_the_picture():
++    picture = Image.effect_noise((500, 375), 80).convert("RGBA")
++    picture.putalpha(Image.linear_gradient("L").resize(picture.size))
++    mask = Image.new("L", picture.size, 0)
++    mask.paste(255, (0, 0, 200, 375))
++    b, _server = _redraw_backend()
++    job = dict(prompt = "x", steps = 4, seed = 1, mask_image = _data_url(mask))
++    out = b.generate(**job, init_image = _data_url(picture))["images"][0]
++    rest = (226, 0, 500, 375)
++    assert out.mode == "RGBA" and out.crop(rest).tobytes() == picture.crop(rest).tobytes()
++    assert out.getpixel((100, 5)) == (0, 0, 255, 255)
++
++
++def test_the_detailer_gets_its_native_crop_as_drawn():
++    from core.inference import diffusion_bg_compile
++
++    mask = Image.new("L", (512, 384), 0)
++    mask.paste(255, (0, 0, 200, 384))
++    b, _server = _redraw_backend()
++    job = dict(prompt = "x", steps = 4, seed = 1, init_image = _RED, mask_image = _data_url(mask))
++    assert b.generate(**job)["images"][0].getpixel((300, 100)) == (255, 0, 0)
++    with diffusion_bg_compile.auxiliary_pass():
++        assert b.generate(**job)["images"][0].getpixel((300, 100)) == (0, 0, 255)
+ 
+ 
+ def test_native_live_preview_reaches_progress_and_can_be_turned_off():
