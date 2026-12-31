@@ -1,0 +1,186 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 213ba3dc56..506e8a21a4 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -111,2 +111,3 @@ from .diffusion_families import (
+     default_generation_params,
++    fast_build_steps,
+     generation_params_with_grid,
+@@ -667,3 +668,5 @@ from .diffusion_fp16_variant import (
+ from .diffusion_file_recipe import (
++    apply_few_step_grid,
+     apply_file_recipe,
++    few_step_lora_scheduler,
+     gguf_is_released_model,
+@@ -3211,2 +3214,13 @@ def _default_negative_prompt(
+ 
++def _recipe_ids(
++    repo_id: Optional[str], gguf_filename: Optional[str], base_repo: Optional[str], family: Any
++) -> tuple[Optional[str], ...]:
++    return _family_default_ids(family, gguf_filename, repo_id) + (
++        gguf_filename,
++        content_variant_hint(repo_id, gguf_filename),
++        repo_id,
++        base_repo,
++    )
++
++
+ def _generation_defaults_for(
+@@ -3221,11 +3235,5 @@ def _generation_defaults_for(
+     try:
+-        identifiers = _family_default_ids(family, gguf_filename, repo_id) + (
+-            gguf_filename,
+-            content_variant_hint(repo_id, gguf_filename),
+-            repo_id,
+-            base_repo,
+-        )
+         steps, guidance = generation_params_with_grid(
+             grid,
+-            *identifiers,
++            *_recipe_ids(repo_id, gguf_filename, base_repo, family),
+             family = recipe_family(family, gguf_filename, repo_id),
+@@ -17448,5 +17456,15 @@ class DiffusionBackend:
+ 
+-                    if kind in ("single_file", "gguf"):
+-                        apply_file_recipe(
+-                            pipe, fam, base, gguf_filename, display_repo_id, repo_id, logger = logger
++                    if kind not in ("single_file", "gguf") or not apply_file_recipe(
++                        pipe, fam, base, gguf_filename, display_repo_id, repo_id, logger = logger
++                    ):
++                        apply_few_step_grid(
++                            pipe,
++                            fam,
++                            fast_build_steps(
++                                *_recipe_ids(repo_id, gguf_filename, base, fam),
++                                family = recipe_family(fam, gguf_filename, repo_id),
++                                loaded = loaded,
++                            ),
++                            gguf_filename,
++                            logger,
+                         )
+@@ -23104,2 +23122,4 @@ class DiffusionBackend:
+                 )
++                if swapped is None:
++                    swapped = few_step_lora_scheduler(pipe, state.family, steps, guidance)
+                 if swapped is not None:
+diff --git a/studio/backend/core/inference/diffusion_families.py b/studio/backend/core/inference/diffusion_families.py
+index 9f97793466..c6ce25c70d 100644
+--- a/studio/backend/core/inference/diffusion_families.py
++++ b/studio/backend/core/inference/diffusion_families.py
+@@ -2368,2 +2368,16 @@ def _fast_steps(identifiers: tuple[Optional[str], ...]) -> Optional[int]:
+ 
++def fast_build_steps(
++    *identifiers: Optional[str],
++    family: Optional[str] = None,
++    loaded: Any = None,
++) -> Optional[int]:
++    """The steps of a distilled build of a full-length model, else None: steps, guidance and noise grid follow one table."""
++    row = recipe_of_loaded_model(loaded, *identifiers, family = family) or _generation_defaults_row(
++        *identifiers, family = family
++    )
++    if row is not None and fast_guidance(row) is None:
++        return None
++    return _fast_steps(identifiers)
++
++
+ def named_generation_params(
+diff --git a/studio/backend/core/inference/diffusion_file_recipe.py b/studio/backend/core/inference/diffusion_file_recipe.py
+index e4e3b62439..2142f18d79 100644
+--- a/studio/backend/core/inference/diffusion_file_recipe.py
++++ b/studio/backend/core/inference/diffusion_file_recipe.py
+@@ -11,2 +11,3 @@ from typing import Any, NamedTuple, Optional
+ from .diffusion_families import canonical_base
++from .fast_model_names import FULL_LENGTH_STEPS, fast_name_steps
+ from .family_name_match import _CONTAINER_SEGMENT, _LOCAL_PATH, model_identity
+@@ -169,2 +170,53 @@ def apply_file_recipe(
+ 
++def _full_noise_scheduler(pipe: Any, **overrides: Any) -> Any:
++    scheduler = getattr(pipe, "scheduler", None)
++    config = getattr(scheduler, "config", None) or {}
++    # LCM and TCD schedulers have a grid of their own.
++    if config.get("timestep_spacing") != "leading" or "original_inference_steps" in config:
++        return None
++    return type(scheduler).from_config(config, timestep_spacing = "trailing", **overrides)
++
++
++def apply_few_step_grid(
++    pipe: Any,
++    fam: Any,
++    steps: Optional[int],
++    filename: Optional[str] = None,
++    logger: Any = None,
++) -> bool:
++    """Distilled SDXL builds (Lightning, Turbo, Hyper, DMD) start at full noise; SDXL Base's grid starts below it, at 831 for 6 steps."""
++    if getattr(fam, "name", None) != "sdxl" or steps is None:
++        return False
++    leaf = PurePosixPath(str(filename or "").replace("\\", "/")).stem.lower()
++    # sdxl_lightning_1step_x0.safetensors predicts the picture instead of the noise.
++    clean = steps == 1 and re.search(r"(?<![a-z0-9])x0(?![a-z0-9])", leaf)
++    scheduler = _full_noise_scheduler(pipe, **({"prediction_type": "sample"} if clean else {}))
++    if scheduler is None:
++        return False
++    pipe.scheduler = scheduler
++    if logger is not None:
++        logger.info("diffusion.file_recipe: a %d-step build, noise steps start at 999", steps)
++    return True
++
++
++# Makers of distilled LoRAs ask for guidance 0 to 2.
++_FEW_STEP_LORA_GUIDANCE = 2.0
++
++
++def few_step_lora_scheduler(pipe: Any, fam: Any, steps: int, guidance: Optional[float]) -> Any:
++    """The same grid for a distilled SDXL LoRA (sdxl_lightning_4step_lora) at its few steps and low guidance; None keeps the model's own."""
++    if (
++        getattr(fam, "name", None) != "sdxl"
++        or steps >= FULL_LENGTH_STEPS
++        or (guidance or 0.0) > _FEW_STEP_LORA_GUIDANCE
++    ):
++        return None
++    for _name, path, weight in getattr(pipe, "_unsloth_loras", ()) or ():
++        path = str(path).replace("\\", "/")
++        name = path if "models--" in path else PurePosixPath(path).name
++        if weight and fast_name_steps("image", (name,), lambda _segment: False) is not None:
++            return _full_noise_scheduler(pipe)
++    return None
++
++
+ class LoadedModel(NamedTuple):
+diff --git a/studio/backend/core/inference/diffusion_sampler.py b/studio/backend/core/inference/diffusion_sampler.py
+index bd7ff1b5fc..e1f27b2ae9 100644
+--- a/studio/backend/core/inference/diffusion_sampler.py
++++ b/studio/backend/core/inference/diffusion_sampler.py
+@@ -132,2 +132,4 @@ def sampler_options(scheduler: Any, flow_solvers: bool = False) -> list[dict[str
+         return []
++    # Diffusers' Euler a cannot step a model that predicts the picture.
++    left_out = "euler_a" if config.get("prediction_type") == "sample" else None
+     return [
+@@ -135,2 +137,3 @@ def sampler_options(scheduler: Any, flow_solvers: bool = False) -> list[dict[str
+         for sid, label, types in _options_for(type(scheduler))
++        if sid != left_out
+     ]
+diff --git a/studio/backend/core/training/diffusion_lora_trainer.py b/studio/backend/core/training/diffusion_lora_trainer.py
+index dd88a2def4..449f6673f2 100644
+--- a/studio/backend/core/training/diffusion_lora_trainer.py
++++ b/studio/backend/core/training/diffusion_lora_trainer.py
+@@ -574,2 +574,8 @@ def run_diffusion_lora_training(
+             sample_vae = vae
++        if sample_plan is not None:
++            from core.inference.diffusion_families import detect_family, fast_build_steps
++            from core.inference.diffusion_file_recipe import apply_few_step_grid
++            apply_few_step_grid(
++                pipe, detect_family("sdxl"), fast_build_steps(cfg.base_model, family = "sdxl")
++            )
+         # Separate RNG so the seeded loop draws match with or without the cache.
+diff --git a/studio/backend/core/training/diffusion_samples.py b/studio/backend/core/training/diffusion_samples.py
+index b5ebfdfa3c..6ea2994c3c 100644
+--- a/studio/backend/core/training/diffusion_samples.py
++++ b/studio/backend/core/training/diffusion_samples.py
+@@ -87,2 +87,7 @@ def sample_inference_settings(family: str, base_model: str) -> SampleSettings:
+     if family == "sdxl":
++        from core.inference.diffusion_families import fast_build_steps
++
++        fast = fast_build_steps(base_model, family = family)
++        if fast is not None:
++            return SampleSettings(fast, 0.0)
+         return SampleSettings(4, 0.0) if "turbo" in name else SampleSettings(20, 5.0)
