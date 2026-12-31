@@ -8,6 +8,7 @@ import { normalizeTimestamp } from "../../../features/hub/inventory/inventory-ti
 import { jsonEqual } from "../../../features/hub/inventory/share-rows.ts";
 import { modelSearchTermsFor } from "../../../features/hub/lib/search-text.ts";
 import type { TranslationKey } from "../../../i18n/messages.ts";
+import { looksLikeLocalPath } from "../../../lib/local-path.ts";
 import {
   compactHaystackHasTerms,
   compactSearchHaystack,
@@ -365,41 +366,63 @@ export function dedupeRows<T extends PickerRow>(rows: readonly T[]): T[] {
   return out;
 }
 
-/** Favorites lists each pinned quant of a repo as its own row, as the header picker did. */
+/**
+ * Favorites lists each pinned quant of a repo as its own row, as the header picker did.
+ * A pinned repo keeps its own row, which also stands for its only quant on disk.
+ */
 export function expandQuantFavorites<
   T extends PickerRow & {
     favoriteQuant?: string;
+    favoriteKeys?: string[];
     loadedQuant?: string | null;
     loadedId?: string;
     loadedCopies?: LoadedCopy[];
     inventoryKey?: string;
   },
->(rows: readonly T[], pinned: readonly string[]): T[] {
+>(
+  rows: readonly T[],
+  pinned: readonly string[],
+  soleQuantOf: (row: T) => string | null,
+): T[] {
   return rows.flatMap((row) => {
     if (row.kind === "external") {
       return [row];
     }
-    const base = norm(row.id);
-    let whole = false;
-    const quants: string[] = [];
+    // Folders can differ only by case; Hub ids cannot.
+    const fold = looksLikeLocalPath(row.id) ? (id: string) => id.trim() : norm;
+    const base = fold(row.id);
+    const whole: string[] = [];
+    const quants = new Map<string, { quant: string; keys: string[] }>();
     for (const key of pinned) {
-      const k = norm(key);
+      const k = fold(key);
       if (k === base) {
-        whole = true;
+        whole.push(key);
       } else if (k.startsWith(`${base}::`)) {
-        quants.push(key.slice(key.indexOf("::") + 2));
+        const quant = key.slice(key.indexOf("::") + 2);
+        const held = quants.get(norm(quant));
+        if (held) {
+          held.keys.push(key);
+        } else {
+          quants.set(norm(quant), { quant, keys: [key] });
+        }
       }
     }
-    if (quants.length === 0) {
-      return [row];
+    if (quants.size === 0) {
+      return [whole.length > 1 ? { ...row, favoriteKeys: whole } : row];
     }
-    const perQuant = quants.map((quant) => {
+    const soleQuant = whole.length > 0 ? norm(soleQuantOf(row)) : "";
+    const sole = quants.get(soleQuant);
+    if (sole) {
+      quants.delete(soleQuant);
+    }
+    const perQuant = [...quants.values()].map(({ quant, keys }) => {
       const copy = row.loadedCopies?.find((c) => norm(c.quant) === norm(quant));
       return {
         ...row,
         key: `${row.key}::${quant}`,
         inventoryKey: row.key,
         favoriteQuant: quant,
+        favoriteKeys: keys,
         ...(row.loadedCopies
           ? {
               loaded: copy !== undefined,
@@ -414,20 +437,22 @@ export function expandQuantFavorites<
             }),
       };
     });
-    return whole ? [row, ...perQuant] : perQuant;
+    if (sole) {
+      const keys = new Set([...whole, ...sole.keys]);
+      return [
+        { ...row, favoriteKeys: pinned.filter((key) => keys.has(key)) },
+        ...perQuant,
+      ];
+    }
+    return whole.length > 0 ? [row, ...perQuant] : perQuant;
   });
 }
 
 export function favoritePinKey(
   pinned: readonly string[],
   id: string,
-  quant?: string,
 ): string | null {
   const base = norm(id);
-  if (quant) {
-    const want = `${base}::${norm(quant)}`;
-    return pinned.find((key) => norm(key) === want) ?? null;
-  }
   return (
     pinned.find((key) => {
       const k = norm(key);

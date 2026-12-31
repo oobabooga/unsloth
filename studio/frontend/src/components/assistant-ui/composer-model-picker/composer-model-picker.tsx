@@ -336,6 +336,8 @@ interface Row extends PickerRow {
   partial?: boolean;
   resumable?: boolean;
   favoriteQuant?: string;
+  /** Every pin this favorite row stands for, in saved order. */
+  favoriteKeys?: string[];
   inventoryKey?: string;
   variant?: string;
 }
@@ -2076,6 +2078,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const chatModels = useChatRuntimeStore((s) => s.models);
   const pinned = usePinnedModelsStore((s) => s.pinned);
   const togglePinned = usePinnedModelsStore((s) => s.togglePinned);
+  const unpinKeys = usePinnedModelsStore((s) => s.unpinKeys);
   const unpinRepo = usePinnedModelsStore((s) => s.unpinRepo);
   const toggleRepoPinned = usePinnedModelsStore((s) => s.toggleRepoPinned);
   const pinnedConnected = usePinnedConnectedModelsStore((s) => s.pinned);
@@ -3363,7 +3366,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       if (row.kind === "external") {
         return pinnedConnected.includes(row.id) ? row.id : null;
       }
-      return favoritePinKey(pinned, row.id, row.favoriteQuant);
+      return row.favoriteKeys?.[0] ?? favoritePinKey(pinned, row.id);
     },
     [pinned, pinnedConnected],
   );
@@ -3592,11 +3595,19 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         ? pinned.length + pinnedConnected.indexOf(key ?? "")
         : pinned.indexOf(key ?? "");
     };
-    return expandQuantFavorites(found, pinned).sort(
+    const soleQuantOf = (row: Row) => {
+      const onDisk = deviceQuants.get(row.key) ?? NO_QUANTS;
+      return onDisk.length === 1 && !devicePartials.get(row.key)?.length
+        ? onDisk[0].quant
+        : null;
+    };
+    return expandQuantFavorites(found, pinned, soleQuantOf).sort(
       (a, b) => rank(a) - rank(b),
     );
   }, [
     viewed,
+    deviceQuants,
+    devicePartials,
     favoriteKeyOf,
     pinned,
     pinnedConnected,
@@ -3618,14 +3629,10 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     scope: "composer-favorites",
     order: () => favoriteDragOrder(false),
     onDrop: (fromKey, drop) => {
-      const store = usePinnedModelsStore.getState();
-      const anchor = pinDropAnchor(store.pinned, fromKey, drop.key, drop.edge);
-      if (!anchor) {
-        return;
-      }
-      store.beginPinnedDrag();
-      store.movePinned(fromKey, anchor);
-      store.endPinnedDrag(true);
+      const moved = shownRows.find((row) => row.favoriteKeys?.[0] === fromKey);
+      usePinnedModelsStore
+        .getState()
+        .movePinnedKeys(moved?.favoriteKeys ?? [fromKey], drop.key, drop.edge);
     },
   });
   const connectedFavoriteDrag = usePinnedRowDrag({
@@ -4231,10 +4238,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       togglePinnedConnected(row.id);
       return;
     }
-    const pinnedKey = row.favoriteQuant ? favoriteKeyOf(row) : null;
-    if (pinnedKey) {
-      const at = pinnedKey.indexOf("::");
-      togglePinned(pinnedKey.slice(0, at), pinnedKey.slice(at + 2));
+    if (row.favoriteKeys) {
+      unpinKeys(row.favoriteKeys);
       return;
     }
     const target =
