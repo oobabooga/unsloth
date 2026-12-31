@@ -1,0 +1,340 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 29d31b6f3b..5c93151872 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -8449,6 +8449,18 @@ class DiffusionBackend:
+     def _pipeline_int8_ram_refusal(self, fam: Any, kwargs: dict) -> Optional[str]:
+         """The refusal of a pipeline load, asked before the unload and the download."""
+         try:
++            if getattr(fam, "name", None) == MINIMAX_H3_IMAGE_FAMILY_NAME:
++                from .diffusion_minimax_h3_image import ram_refusal
++                ordinal = kwargs.get("gpu_ordinal")
++                with media_plan_scope(), diffusion_device_scope(ordinal):
++                    return ram_refusal(
++                        self._target_for_ordinal(fam, ordinal),
++                        transformer_quant = kwargs.get("transformer_quant"),
++                        text_encoder_quant = kwargs.get("text_encoder_quant"),
++                        local_encoder = (
++                            Path(kwargs["repo_id"]).expanduser() / "text_encoder" / "config.json"
++                        ).is_file(),
++                    )
+             if (
+                 kwargs.get("transformer_prequant_path")
+                 or (refusal := self._int8_ram_refusal(fam)) is None
+@@ -12477,7 +12489,13 @@ class DiffusionBackend:
+                     "text_encoder_quant": text_encoder_quant,
+                 },
+             )
+-        if kind == "pipeline" and fam is not None and allow_device_probe:
++        # A plan for training asks no verdict: that load is another one.
++        if (
++            kind == "pipeline"
++            and fam is not None
++            and allow_device_probe
++            and (memory_verdict or not h3_image)
++        ):
+             incompatible = incompatible or self._pipeline_int8_ram_refusal(
+                 fam,
+                 {
+diff --git a/studio/backend/core/inference/diffusion_minimax_h3_image.py b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+index 60348866f5..ce30b886d8 100644
+--- a/studio/backend/core/inference/diffusion_minimax_h3_image.py
++++ b/studio/backend/core/inference/diffusion_minimax_h3_image.py
+@@ -1886,6 +1886,14 @@ TE_VISION_GB = 1.2
+ TE_MAPPED_HOST_GB = TE_TOP_GB
+ 
+ 
++class HostRamShort(RuntimeError):
++    """No layout of the plan fits the system memory."""
++
++    def __init__(self, message: str, need_gb: float) -> None:
++        super().__init__(message)
++        self.need_gb = need_gb
++
++
+ def plan_te_host_gb(plan: "H3ImagePlan") -> float:
+     return TE_MAPPED_HOST_GB if plan.te_mapped else float(plan.te_gb)
+ 
+@@ -1894,6 +1902,7 @@ def plan_te_host_gb(plan: "H3ImagePlan") -> float:
+ LAYOUT_TODAY = "today"
+ LAYOUT_PARKED = "parked"
+ LAYOUT_PARKED_VAE = "parked+vae"
++LAYOUTS = (LAYOUT_TODAY, LAYOUT_PARKED, LAYOUT_PARKED_VAE)
+ # Multiply-adds of one DiT block per token (attention + feed-forward).
+ BLOCK_PARAMS = 385e6
+ # Priced / measured block time at the int8 GEMM rate.
+@@ -2021,8 +2030,10 @@ def plan_placement(
+     park: Optional[bool] = None,
+     te_mapped: bool = False,
+     te_card_gb: Optional[float] = None,
++    layout: Optional[str] = None,
+ ) -> H3ImagePlan:
+-    """Pure planner: budgets in GB, None = unknown/CPU; ``inflight`` = streamed members on the device at once."""
++    """Pure planner: budgets in GB, None = unknown/CPU; ``inflight`` = streamed members on the device at once;
++    ``layout`` = the only streamed layout to consider."""
+     reasons = []
+     act = activation_gb(width, height, references)
+     margin = 1.5
+@@ -2123,7 +2134,9 @@ def plan_placement(
+             (LAYOUT_PARKED, parked_spare, _kept(parked_spare), DIT_REFINER_GB, 0.0),
+             (LAYOUT_PARKED_VAE, vae_spare, _kept(vae_spare), DIT_REFINER_GB + vae_gb, ungraphed),
+         ]
+-        candidates = [c + (_keep(c[0], c[2]),) for c in candidates]
++        candidates = [
++            c + (_keep(c[0], c[2]),) for c in candidates if layout is None or c[0] == layout
++        ]
+         priced = None
+         if h2d_gib_s and block_tops:
+             priced = dict(
+@@ -2194,10 +2207,11 @@ def plan_placement(
+                 if plan.te_mapped
+                 else f"the {te_gb:.1f} GB text encoder while it loads"
+             )
+-            raise RuntimeError(
++            raise HostRamShort(
+                 f"MiniMax-H3-Image needs about {peak:.1f} GB of free system memory on this GPU "
+                 f"({choice} placement: {dit_host:.1f} GB of DiT blocks on the host plus {held}), and "
+-                f"{host_gb:.1f} GB is available. Close other applications or use a machine with more memory."
++                f"{host_gb:.1f} GB is available. Close other applications or use a machine with more memory.",
++                peak,
+             )
+         if plan.te_mapped and not beside:
+             reasons.append(
+@@ -2212,6 +2226,75 @@ def plan_placement(
+     return plan
+ 
+ 
++def ram_refusal(
++    target: Any,
++    *,
++    transformer_quant: Optional[str] = None,
++    text_encoder_quant: Optional[str] = None,
++    local_encoder: bool = False,
++) -> Optional[str]:
++    """Why no layout of the load fits this computer, even with all its RAM and the whole card free."""
++    import torch
++
++    from .diffusion_memory import snapshot_device_memory
++    from .diffusion_small_host import host_ram_mib
++
++    dev = torch.device(target.device)
++    if dev.type != "cuda":
++        return None
++    card = snapshot_device_memory(target)
++    total_mib = host_ram_mib()[0]
++    if card.is_unified or not card.total_mib or not total_mib:
++        return None
++    vram = float(os.environ.get(VRAM_BUDGET_ENV) or card.total_mib * 2**20 / 1e9)
++    host = float(os.environ.get(HOST_BUDGET_ENV) or total_mib * 2**20 / 1e9)
++
++    def least_gb(dit: Optional[str], te: Optional[str]) -> Optional[float]:
++        """None when a layout fits, or when the card is what is too small."""
++        te_scheme = h3_image_te_scheme(te)
++        args = {
++            "vram_gb": vram,
++            "host_gb": host,
++            "dit_gb": dit_gb_for(planned_dit_scheme(dit, dev, te), adaln_table_enabled()),
++            "te_gb": te_gb_for(te_scheme),
++            "forced": (os.environ.get(PLACEMENT_ENV) or "").strip().lower() or None,
++            "inflight": stream_inflight(),
++            "park": park_setting(),
++            "te_mapped": te_mapped_for(te_scheme, supplied = False, local_encoder = local_encoder),
++        }
++        needs = []
++        for layout in LAYOUTS:
++            try:
++                plan_placement(**args, layout = layout)
++                return None
++            except HostRamShort as exc:
++                needs.append(exc.need_gb)
++            except RuntimeError:
++                continue
++        return min(needs, default = None)
++
++    need = least_gb(transformer_quant, text_encoder_quant)
++    if need is None:
++        return None
++    asked = [
++        label
++        for value, label in (
++            (transformer_quant, "Precision to Auto"),
++            (text_encoder_quant, "Text encoder precision to Default"),
++        )
++        if (value or "auto").strip().lower() != "auto"
++    ]
++    advice = (
++        f"Set {' and '.join(asked)}"
++        if asked and least_gb(None, None) is None
++        else "Choose the GGUF instead"
++    )
++    return (
++        f"Not enough system RAM to load this model: MiniMax-H3-Image needs at least {need * 1e9 / 2**30:.1f} GB "
++        f"with this graphics card, and this computer has {total_mib / 1024:.1f} GB. {advice}."
++    )
++
++
+ def replan_for_encoder(
+     plan: H3ImagePlan,
+     te_gb: float,
+diff --git a/studio/backend/core/inference/media_offers.py b/studio/backend/core/inference/media_offers.py
+index d5674d78a5..069df51701 100644
+--- a/studio/backend/core/inference/media_offers.py
++++ b/studio/backend/core/inference/media_offers.py
+@@ -403,7 +403,13 @@ def _gguf_suits_the_ram(model: _Model, target: Any, auto: Optional[str]) -> bool
+     from . import diffusion_memory as memory
+ 
+     name = getattr(model.family, "name", None)
+-    if not model.gguf or getattr(target, "backend", None) != "cuda":
++    if not model.gguf:
++        return False
++    if name == "minimax-h3-image":
++        from .diffusion_minimax_h3_image import ram_refusal
++        if ram_refusal(target) is not None:
++            return True
++    if getattr(target, "backend", None) != "cuda":
+         return False
+     if name == "minimax-h3":
+         from .video_minimax_h3 import H3_RELEASED_LOAD_HOST_GB, h3_host_total_bytes
+diff --git a/studio/backend/tests/test_diffusion_backend.py b/studio/backend/tests/test_diffusion_backend.py
+index 1439357114..3ade665b0a 100644
+--- a/studio/backend/tests/test_diffusion_backend.py
++++ b/studio/backend/tests/test_diffusion_backend.py
+@@ -9493,6 +9493,39 @@ def test_h3_preview_does_not_activate_the_selected_card(monkeypatch, tmp_path):
+     assert cuda.target == -1
+ 
+ 
++def test_h3_image_is_refused_before_the_download_where_its_load_refuses_the_ram(
++    monkeypatch, tmp_path
++):
++    from core.inference import diffusion_memory
++    from core.inference.diffusion_families import detect_family
++
++    cuda = _two_cuda_cards(monkeypatch, [(8, 9), (8, 6)])
++
++    def asked(ram_gib, **kwargs):
++        monkeypatch.setattr(diffusion_memory, "_host_ram_capacity_mib", lambda: ram_gib * 1024)
++        plan = _h3_image_download_plan(
++            monkeypatch, tmp_path, _H3_ENCODER_REPOS, None, gpu_ordinal = 1, **kwargs
++        )
++        before_the_unload = DiffusionBackend().precision_refusal_before_unload(
++            detect_family("MiniMaxAI/MiniMax-H3-Image"),
++            "MiniMaxAI/MiniMax-H3-Image",
++            kind = "pipeline",
++            base_repo = None,
++            gguf_filename = None,
++            hf_token = None,
++            gpu_ordinal = 1,
++        )
++        return plan["incompatible_reason"], before_the_unload
++
++    said, before_the_unload = asked(12)
++    assert "this computer has 12.0 GB. Choose the GGUF instead." in said
++    assert before_the_unload == said
++    assert asked(32) == (None, None)
++    # A plan for training asks for the files only.
++    assert asked(12, memory_verdict = False)[0] is None
++    assert set(cuda.asked) == {1}
++
++
+ def test_h3_preview_refuses_fp8_for_the_selected_card(monkeypatch):
+     from core.inference.media_plan import media_plan_scope
+ 
+diff --git a/studio/backend/tests/test_diffusion_h3_image_small_host.py b/studio/backend/tests/test_diffusion_h3_image_small_host.py
+index e9202d444d..619fcd9ac0 100644
+--- a/studio/backend/tests/test_diffusion_h3_image_small_host.py
++++ b/studio/backend/tests/test_diffusion_h3_image_small_host.py
+@@ -171,3 +171,73 @@ def test_file_mapped_bytes_sees_safetensors_views(tmp_path):
+     assert total == 256 * 256 * 2 + 64 * 4 and mapped == total
+     copied = torch.nn.Linear(64, 64)
+     assert h3i.file_mapped_bytes(copied) == (0, (64 * 64 + 64) * 4)
++
++
++@pytest.fixture
++def computer(monkeypatch):
++    """A PC with one card: what the download plan and the load route ask before the files."""
++    from types import SimpleNamespace
++
++    from core.inference import diffusion_memory
++    from core.inference.diffusion_transformer_quant import normalize_transformer_quant
++
++    monkeypatch.setattr(
++        h3i,
++        "planned_dit_scheme",
++        lambda dit, *_a: "int8" if (dit or "auto") == "auto" else normalize_transformer_quant(dit),
++    )
++
++    def of(
++        card_gib,
++        ram_gib,
++        kind = "discrete_vram",
++    ):
++        memory = diffusion_memory.DeviceMemory("cuda", "cuda", kind, 1024, card_gib * 1024)
++        monkeypatch.setattr(diffusion_memory, "snapshot_device_memory", lambda _t: memory)
++        monkeypatch.setattr(diffusion_memory, "_host_ram_capacity_mib", lambda: ram_gib * 1024)
++        return SimpleNamespace(device = "cuda", backend = "cuda")
++
++    return of
++
++
++@pytest.mark.parametrize("card_gib", [8, 12])
++def test_a_16_gb_pc_is_told_before_the_download_that_no_layout_fits(computer, card_gib):
++    refusal = h3i.ram_refusal(computer(card_gib, 16))
++    assert "this computer has 16.0 GB. Choose the GGUF instead." in refusal
++    assert h3i.ram_refusal(computer(card_gib, 32)) is None
++    assert h3i.ram_refusal(computer(card_gib, 16, "unified_memory")) is None
++
++
++def test_the_16_bit_build_is_refused_where_8_bits_load(computer):
++    target = computer(12, 32)
++    refusal = h3i.ram_refusal(target, transformer_quant = "none", text_encoder_quant = "none")
++    assert "Set Precision to Auto and Text encoder precision to Default." in refusal
++    assert h3i.ram_refusal(computer(12, 128), transformer_quant = "none") is None
++
++
++@pytest.mark.parametrize("vram_gb", [6.4, 8.6, 10.7, 12.9, 17.2, 25.8, 34.4, 51.5])
++def test_the_refusal_is_the_loads_own_for_every_link_speed(computer, vram_gb):
++    """Refused exactly where the load refuses with all the memory free, whatever layout the link prices best."""
++    refused = 0
++    for ram_gib in range(8, 49, 2):
++        target = computer(vram_gb * 1e9 / 2**30, ram_gib)
++        said = h3i.ram_refusal(target) is not None
++        loads = []
++        for h2d, tops in ((None, None), (3.0, 60.0), (12.0, 60.0), (26.0, 400.0)):
++            for park in (None, True, False):
++                try:
++                    h3i.plan_placement(
++                        vram_gb = vram_gb,
++                        host_gb = ram_gib * 2**30 / 1e9,
++                        h2d_gib_s = h2d,
++                        block_tops = tops,
++                        te_mapped = True,
++                        park = park,
++                        **INT8,
++                    )
++                    loads.append(True)
++                except RuntimeError:
++                    loads.append(False)
++        assert not (said and any(loads)), (vram_gb, ram_gib)
++        refused += said
++    assert refused or vram_gb > 25
+diff --git a/studio/backend/tests/test_media_offers.py b/studio/backend/tests/test_media_offers.py
+index 706683c7f3..920fd5a429 100644
+--- a/studio/backend/tests/test_media_offers.py
++++ b/studio/backend/tests/test_media_offers.py
+@@ -217,6 +217,16 @@ def test_h3_leads_with_the_gguf_where_its_int8_load_refuses_the_ram(pc):
+     assert pc(12, 32)["minimaxai/minimax-h3"][0] == FAST
+ 
+ 
++@pytest.mark.parametrize("locks_part", [True, False])
++def test_h3_image_leads_with_the_gguf_where_no_layout_of_its_load_fits_the_ram(pc, locks_part):
++    model = "minimaxai/minimax-h3-image"
++    for gib in (8, 12):
++        assert pc(gib, 16, locks_part)[model] == [GGUF, FAST, FULL]
++        assert pc(gib, 32, locks_part)[model] == [FAST, GGUF, FULL]
++    # The parked layout fits, though the first one does not.
++    assert pc(16, 16, False)[model] == [FAST, GGUF, FULL]
++
++
+ def test_the_order_stays_where_the_ram_or_the_card_holds_the_first_build(pc):
+     plenty = pc(12, 512)
+     assert plenty["qwen/qwen-image-edit-2511"] == [FULL, GGUF]
