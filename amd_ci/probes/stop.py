@@ -85,4 +85,14 @@ for fields in [{"assistant_masks":[0,1,1,0,0]}, {"seq_lengths":[3,2]}, {"labels"
 logs.clear()
 prepare(m,tok,[dict(input_ids=f.ROW,labels=[-100]*6+[42,4,41])])
 obs["answer"] = [msg for msg in logs if "trainable_token_indices" in msg]
+obs["frozen"] = []
+for tied in (True,False):
+    m = f._lora(f._model(tied), trainable_token_indices=[41,42] if tied else {"lm_head":[41,42]}).cuda()
+    delta = m.get_output_embeddings().token_adapter.trainable_tokens_delta["default"]
+    delta.requires_grad_(False)
+    for change in (None,1,0):
+        if change is not None: delta[change,0] += 2-change
+        logs.clear()
+        prepare(m,tok,[dict(input_ids=[3,4,41])])
+        obs["frozen"].append([msg for msg in logs if "trainable_token_indices" in msg])
 args.out.write_text(json.dumps(obs),encoding="utf-8")

@@ -18,6 +18,8 @@ def base_shows_defect(base):
     return all(not c["warnings"] for c in base["cases"].values())
 
 def head_is_fixed(head):
+    for messages,peers in zip(head["frozen"],[23,22,0]*2,strict=True):
+        if not peers and messages or peers and not any(f"same as {peers} others" in m for m in messages): return False
     if not any("'lm_head': [41, 42]" in msg for msg in head["answer"]): return False
     if head["masked"] != [1,1,1]: return False
     if head['prepared'] != [[41,1],[41,1],[5,0],[41,1]]: return False
