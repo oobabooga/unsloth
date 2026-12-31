@@ -1,0 +1,452 @@
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index de614b41..f5bcbd57 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -57,6 +57,7 @@ enum sample_method_t {
+     DPMPP2M_SDE_SAMPLE_METHOD,
+     DPMPP2M_SDE_BT_SAMPLE_METHOD,
+     LMS_SAMPLE_METHOD,
++    UNIPC_SAMPLE_METHOD,
+     SAMPLE_METHOD_COUNT
+ };
+ 
+diff --git a/scripts/unsloth/test-step-number-rows.cpp b/scripts/unsloth/test-step-number-rows.cpp
+new file mode 100644
+index 00000000..9bf30aed
+--- /dev/null
++++ b/scripts/unsloth/test-step-number-rows.cpp
+@@ -0,0 +1,125 @@
++// Wan2.2 TI2V 5B, S2V and LTX clips with a start picture have one step number per latent frame. The modulation of every frame has
++// to be what the same step number gives alone. From nine rows on ggml's Vulkan and Metal kernels sum in 16 bits, and TI2V 5B
++// clips of 33 frames and more came out too bright. Real layer sizes, made-up weights.
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <functional>
++#include <map>
++#include <random>
++#include <string>
++#include <vector>
++#include "model/diffusion/ltxv.hpp"
++#include "model/diffusion/wan.hpp"
++
++struct WanSteps : GGMLBlock {
++    WanSteps() {
++        blocks["time_embedding.0"]  = std::make_shared<Linear>(256, 3072);
++        blocks["time_embedding.2"]  = std::make_shared<Linear>(3072, 3072);
++        blocks["time_projection.1"] = std::make_shared<Linear>(3072, 6 * 3072);
++    }
++    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* steps) {
++        auto layer = [&](const char* name) -> Linear& { return *std::dynamic_pointer_cast<Linear>(blocks[name]); };
++        return WAN::embed_step_numbers(ctx, steps, 256, layer("time_embedding.0"), layer("time_embedding.2"), layer("time_projection.1")).second;
++    }
++};
++
++struct LtxSteps : LTXV::AdaLayerNormSingle {
++    LtxSteps() : LTXV::AdaLayerNormSingle(4096, 9) {}
++    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* steps) { return LTXV::AdaLayerNormSingle::forward(ctx, steps).first; }
++};
++
++template <typename Block>
++static std::vector<float> run(ggml_backend_t backend, ggml_type type, int64_t rows) {
++    Block block;
++    String2TensorStorage storage;
++    ggml_context* weights = ggml_init({64 * ggml_tensor_overhead(), nullptr, true});
++    for (const char* name : {"time_embedding.0.weight", "time_embedding.2.weight", "time_projection.1.weight"}) {
++        const int64_t ne[] = {256, 3072};
++        storage[name]      = TensorStorage(name, type, ne, 2, 0);
++    }
++    block.init(weights, storage);
++    auto steps  = ggml_new_tensor_1d(weights, GGML_TYPE_F32, rows);
++    auto buffer = ggml_backend_alloc_ctx_tensors(weights, backend);
++    const std::vector<float> step(rows, 960.f);
++    ggml_backend_tensor_set(steps, step.data(), 0, ggml_nbytes(steps));
++    std::map<std::string, ggml_tensor*> tensors;
++    block.get_param_tensors(tensors);
++    std::mt19937 rng(1);
++    std::normal_distribution<float> normal(0.5f, 0.1f);
++    for (auto& [name, t] : tensors) {
++        // Every output of a layer is the sum of many small numbers of one sign.
++        std::vector<float> v(ggml_nelements(t), 0.f);
++        for (size_t i = 0; t->ne[1] > 1 && i < v.size(); i++) v[i] = normal(rng) * ((i / t->ne[0]) % 2 ? -4.f : 4.f) / t->ne[0];
++        std::vector<char> data(ggml_nbytes(t));
++        ggml_quantize_chunk(t->type, v.data(), data.data(), 0, t->ne[1], t->ne[0], nullptr);
++        ggml_backend_tensor_set(t, data.data(), 0, data.size());
++    }
++    ggml_context* ctx = ggml_init({256 * ggml_tensor_overhead() + ggml_graph_overhead_custom(256, false), nullptr, true});
++    auto graph        = ggml_new_graph_custom(ctx, 256, false);
++    GGMLRunnerContext runner;
++    runner.backend  = backend;
++    runner.ggml_ctx = ctx;
++    runner.graph    = graph;
++    auto out        = block.forward(&runner, steps);
++    ggml_build_forward_expand(graph, out);
++    auto alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
++    std::vector<float> result;
++    if (ggml_gallocr_alloc_graph(alloc, graph) && ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS) {
++        result.resize(ggml_nelements(out));
++        ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
++    }
++    ggml_gallocr_free(alloc);
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    ggml_free(weights);
++    return result;
++}
++
++template <typename Block>
++static bool check(ggml_backend_t backend, const char* model, ggml_type type) {
++    bool ok          = true;
++    const auto alone = run<Block>(backend, type, 1);
++    for (const int64_t frames : {8, 9, 31}) {
++        const auto rows = run<Block>(backend, type, frames);
++        double worst    = alone.empty() || rows.size() != alone.size() * frames ? INFINITY : 0;
++        for (int64_t f = 0; std::isfinite(worst) && f < frames; f++) {
++            double num = 0, den = 0;
++            for (size_t i = 0; i < alone.size(); i++) {
++                const double d = double(rows[f * alone.size() + i]) - alone[i];
++                num += d * d;
++                den += double(alone[i]) * alone[i];
++            }
++            worst = std::max(worst, std::sqrt(num / den));
++        }
++        const bool pass = worst < 1e-4;
++        ok              = ok && pass;
++        std::printf("RESULT %-9s %-3s %-4s %2d latent frames: difference %.1e %s\n", sd_backend_is_cpu(backend) ? "processor" : "GPU", model, ggml_type_name(type),
++                    static_cast<int>(frames), worst, pass ? "PASS" : "FAIL");
++        std::fflush(stdout);
++    }
++    return ok;
++}
++
++int main(int argc, char** argv) {
++    if (argc > 1) ggml_backend_load_all_from_path(argv[1]);
++    ggml_backend_load_all();
++    auto cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    auto gpu = ggml_backend_init_by_name("Vulkan0", nullptr);
++    if (!gpu) gpu = ggml_backend_init_by_name("MTL0", nullptr);
++    if (gpu) {
++        sd_ggml_register_extensions(gpu);
++        std::printf("RESULT device %s\n", ggml_backend_dev_description(ggml_backend_get_device(gpu)));
++    } else {
++        std::printf("RESULT no Vulkan or Metal device\n");
++    }
++    bool ok = true;
++    for (auto backend : {cpu, gpu}) {
++        if (!backend) continue;
++        for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0}) ok &= check<WanSteps>(backend, "Wan", type);
++        ok &= check<LtxSteps>(backend, "LTX", GGML_TYPE_F32);
++        ggml_backend_free(backend);
++    }
++    std::printf("RESULT all %s\n", ok ? "PASS" : "FAIL");
++    return !ok ? 1 : gpu ? 0 : 3;
++}
+diff --git a/src/model/diffusion/ltxv.hpp b/src/model/diffusion/ltxv.hpp
+index b578b83b..b861d869 100644
+--- a/src/model/diffusion/ltxv.hpp
++++ b/src/model/diffusion/ltxv.hpp
+@@ -602,9 +602,14 @@ namespace LTXV {
+             auto linear_2 = std::dynamic_pointer_cast<Linear>(blocks["linear_2"]);
+ 
+             auto t_emb = ggml_ext_timestep_embedding(ctx, timestep, frequency_embedding_size);
+-            t_emb      = linear_1->forward(ctx, t_emb);
+-            t_emb      = ggml_silu_inplace(ctx->ggml_ctx, t_emb);
+-            t_emb      = linear_2->forward(ctx, t_emb);
++            // A clip with a start picture has one row per latent frame. Each is a matrix of its own: from nine rows on ggml's Metal
++            // kernels sum in 16 bits.
++            if (t_emb->ne[1] > 1 && t_emb->ne[1] <= 1024) {
++                t_emb = ggml_reshape_3d(ctx->ggml_ctx, t_emb, t_emb->ne[0], 1, t_emb->ne[1]);
++            }
++            t_emb = linear_1->forward(ctx, t_emb);
++            t_emb = ggml_silu_inplace(ctx->ggml_ctx, t_emb);
++            t_emb = linear_2->forward(ctx, t_emb);
+             return t_emb;
+         }
+     };
+@@ -631,6 +636,11 @@ namespace LTXV {
+             auto embedded_timestep = timestep_embedder->forward(ctx, timestep);
+             auto hidden            = ggml_silu(ctx->ggml_ctx, embedded_timestep);
+             auto out               = linear->forward(ctx, hidden);
++            if (out->ne[2] > 1) {
++                // Copies, not views: both can end a part of the graph.
++                out               = ggml_cont_2d(ctx->ggml_ctx, out, out->ne[0], out->ne[2]);
++                embedded_timestep = ggml_cont_2d(ctx->ggml_ctx, embedded_timestep, embedded_timestep->ne[0], embedded_timestep->ne[2]);
++            }
+             return {out, embedded_timestep};
+         }
+     };
+diff --git a/src/model/diffusion/wan.hpp b/src/model/diffusion/wan.hpp
+index 5d863669..535a964d 100644
+--- a/src/model/diffusion/wan.hpp
++++ b/src/model/diffusion/wan.hpp
+@@ -546,6 +546,23 @@ namespace WAN {
+         }
+     };
+ 
++    // The step number's embedding [rows, 1, dim] and the modulation of the blocks [rows, 1, 6 * dim]. TI2V 5B and S2V have one step
++    // number per latent frame. Each goes through the layers as a matrix of one row: from nine rows on ggml's Vulkan and Metal
++    // kernels sum in 16 bits, and the modulation came out about 2 % too small.
++    __STATIC_INLINE__ std::pair<ggml_tensor*, ggml_tensor*> embed_step_numbers(GGMLRunnerContext* ctx,
++                                                                               ggml_tensor* timestep,
++                                                                               int freq_dim,
++                                                                               Linear& time_embedding_0,
++                                                                               Linear& time_embedding_2,
++                                                                               Linear& time_projection_1) {
++        auto e = ggml_ext_timestep_embedding(ctx, timestep, freq_dim);
++        e      = ggml_reshape_3d(ctx->ggml_ctx, e, e->ne[0], 1, e->ne[1]);
++        e      = time_embedding_0.forward(ctx, e);
++        e      = ggml_silu_inplace(ctx->ggml_ctx, e);
++        e      = time_embedding_2.forward(ctx, e);
++        return {e, time_projection_1.forward(ctx, ggml_silu(ctx->ggml_ctx, e))};
++    }
++
+     class Wan : public GGMLBlock {
+     protected:
+         WanConfig config;
+@@ -744,19 +761,14 @@ namespace WAN {
+                 }
+             }
+ 
+-            // time_embedding
+-            auto e = ggml_ext_timestep_embedding(ctx, timestep, config.freq_dim);
+-            e      = time_embedding_0->forward(ctx, e);
+-            e      = ggml_silu_inplace(ctx->ggml_ctx, e);
+-            e      = time_embedding_2->forward(ctx, e);  // [N, dim] or [N, T, dim]
+-
+-            // time_projection
+-            auto e0 = ggml_silu(ctx->ggml_ctx, e);
+-            e0      = time_projection_1->forward(ctx, e0);
+-            // Cut e0 before the reshape: a view must not be the cut output.
++            auto step_rows = embed_step_numbers(ctx, timestep, config.freq_dim, *time_embedding_0, *time_embedding_2, *time_projection_1);
++            auto e         = step_rows.first;
++            auto e0        = step_rows.second;
++            // Cut before the reshape: a view must not be the cut output.
+             sd::ggml_graph_cut::mark_graph_cut(e, "wan.prelude", "e");
+             sd::ggml_graph_cut::mark_graph_cut(e0, "wan.prelude", "e0");
+-            e0 = ggml_reshape_4d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[1], e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]
++            e  = ggml_reshape_2d(ctx->ggml_ctx, e, e->ne[0], e->ne[2]);
++            e0 = ggml_reshape_3d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]
+ 
+             context = text_embedding_0->forward(ctx, context);
+             context = ggml_ext_gelu(ctx, context);
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 35106b3f..3e4b3161 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2499,7 +2499,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                                               float frame_rate,
+                                               const sd_cache_params_t* cache_params,
+                                               bool preview_final_step,
+-                                              const sd::Tensor<float>& video_positions) {
++                                              const sd::Tensor<float>& video_positions,
++                                              UniPCHistory* unipc_history) {
+     struct RunnerEndOnExit {
+         GGMLRunner* runner = nullptr;
+         ~RunnerEndOnExit() {
+@@ -3156,7 +3157,7 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+         LOG_DEBUG("sigmas: %s", oss.str().c_str());
+     }
+ 
+-    auto x0_opt = sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser);
++    auto x0_opt = sample_k_diffusion(method, denoise, x_t, sigmas, sampler_rng, eta, is_flow_denoiser, extra_sample_args, denoiser, unipc_history);
+     if (x0_opt.empty()) {
+         LOG_ERROR("Diffusion model sampling failed");
+         if (control_net) {
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index 16e95cbb..88eaa537 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -26,6 +26,7 @@
+ 
+ class RNG;
+ struct Denoiser;
++struct UniPCHistory;
+ struct LoraModel;
+ struct ConditionerParams;
+ class ConditioningCache;
+@@ -520,7 +521,8 @@ public:
+                              float frame_rate,
+                              const sd_cache_params_t* cache_params,
+                              bool preview_final_step,
+-                             const sd::Tensor<float>& video_positions = {});
++                             const sd::Tensor<float>& video_positions = {},
++                             UniPCHistory* unipc_history              = nullptr);
+ 
+     int get_vae_scale_factor();
+ 
+diff --git a/src/pipeline/request.cpp b/src/pipeline/request.cpp
+index e491bb20..c69b9a10 100644
+--- a/src/pipeline/request.cpp
++++ b/src/pipeline/request.cpp
+@@ -37,6 +37,7 @@ namespace sd::pipeline {
+         "DPM++ (2M) SDE",
+         "DPM++ (2M) SDE BT",
+         "LMS",
++        "UniPC",
+     };
+ 
+     static_assert(SAMPLE_METHOD_COUNT == sizeof(sampling_methods_str) / sizeof(sampling_methods_str[0]),
+diff --git a/src/pipeline/video.cpp b/src/pipeline/video.cpp
+index d55ba0f4..60c73e62 100644
+--- a/src/pipeline/video.cpp
++++ b/src/pipeline/video.cpp
+@@ -2002,6 +2002,7 @@ namespace sd::pipeline {
+ 
+         sd::Tensor<float> x_t   = latents.init_latent;
+         sd::Tensor<float> noise = sd::Tensor<float>::randn_like(x_t, sd->rng);
++        UniPCHistory unipc_history;
+ 
+         if (plan.high_noise_sample_steps > 0) {
+             if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
+@@ -2042,7 +2043,8 @@ namespace sd::pipeline {
+                                                        static_cast<float>(request.fps),
+                                                        request.cache_params,
+                                                        true,
+-                                                       latents.video_positions);
++                                                       latents.video_positions,
++                                                       &unipc_history);
+             int64_t sampling_end          = ggml_time_ms();
+             if (x_t_sampled.empty()) {
+                 LOG_ERROR("sampling(high noise) failed after %.2fs", (sampling_end - sampling_start) * 1.0f / 1000);
+@@ -2091,7 +2093,8 @@ namespace sd::pipeline {
+                                                     static_cast<float>(request.fps),
+                                                     request.cache_params,
+                                                     plan.high_noise_sample_steps <= 0,
+-                                                    latents.video_positions);
++                                                    latents.video_positions,
++                                                    &unipc_history);
+         host_release.reset();
+ 
+         int64_t sampling_end = ggml_time_ms();
+diff --git a/src/runtime/denoiser.hpp b/src/runtime/denoiser.hpp
+index b9356073..38755252 100644
+--- a/src/runtime/denoiser.hpp
++++ b/src/runtime/denoiser.hpp
+@@ -3118,6 +3118,96 @@ static std::unique_ptr<NoiseSampler> make_noise_sampler(const sd::Tensor<float>&
+     return std::make_unique<IIDGaussianNoiseSampler>(x, rng);
+ }
+ 
++// What UniPC keeps from step to step. Wan2.2 A14B samples with two experts one after the other: the second one goes on
++// with the history of the first.
++struct UniPCHistory {
++    sd::Tensor<float> x;         // the corrected latent of the last step
++    sd::Tensor<float> x0;        // the prediction of the last step
++    sd::Tensor<float> x0_older;  // and of the one before
++    float sigma       = 0.f;
++    float sigma_older = 0.f;
++    int order         = 0;  // of the last step, 0 = nothing sampled yet
++};
++
++// UniPC (https://arxiv.org/abs/2302.04867) of order 2 with B(h) = e^h - 1 and the corrector, on x0: the solver the makers
++// of Wan ship with their models, as diffusers' UniPCMultistepScheduler computes it ("bh2", lower_order_final). One
++// evaluation of the model per step.
++static sd::Tensor<float> sample_unipc(denoise_cb_t model,
++                                      sd::Tensor<float> x,
++                                      const std::vector<float>& sigmas,
++                                      bool is_flow_denoiser,
++                                      UniPCHistory* history = nullptr) {
++    // Flow models mix (1 - sigma) of the picture with sigma of noise; pure noise has no logarithm, so it is cut there.
++    auto level = [&](float sigma) { return is_flow_denoiser ? std::min(double(sigma), 1.0 - 1e-6) : double(sigma); };
++    auto alpha = [&](float sigma) { return is_flow_denoiser ? 1.0 - level(sigma) : 1.0; };
++    auto lamda = [&](float sigma) { return std::log(alpha(sigma)) - std::log(level(sigma)); };
++
++    // The step from one level to another: x * keep - move * x0 - move * (weighted differences to x0).
++    struct Step {
++        double keep, move, hh, rk;
++    };
++    auto step_to = [&](float from, float to, float older, int order) {
++        const double h = lamda(to) - lamda(from);
++        return Step{level(to) / level(from), alpha(to) * std::expm1(-h), -h, order == 2 ? (lamda(older) - lamda(from)) / h : 1.0};
++    };
++
++    UniPCHistory own;
++    UniPCHistory& last = history != nullptr ? *history : own;
++
++    const int steps = static_cast<int>(sigmas.size()) - 1;
++    for (int i = 0; i < steps; i++) {
++        const float sigma = sigmas[i];
++        if (sigma == sigmas[i + 1]) {
++            continue;
++        }
++        auto denoised_opt = model(x, sigma, i + 1);
++        if (denoised_opt.pred.empty()) {
++            return {};
++        }
++        sd::Tensor<float> x0 = std::move(denoised_opt.pred);
++        if (sigmas[i + 1] == 0.f) {
++            return x0;  // the last step has order 1: it lands on the prediction
++        }
++
++        if (last.order > 0) {
++            // Corrector: take the last step again, now that the prediction at its end is known.
++            const Step s     = step_to(last.sigma, sigma, last.sigma_older, last.order);
++            const double phi = std::expm1(s.hh) / s.hh - 1.0;
++            const double b1  = phi / std::expm1(s.hh);
++            double older     = 0.0;
++            double newest    = 0.5;
++            if (last.order == 2) {
++                const double b2 = (phi / s.hh - 0.5) * 2.0 / std::expm1(s.hh);
++                older           = (b1 - b2) / (1.0 - s.rk);
++                newest          = b1 - older;
++                older /= s.rk;
++            }
++            x = static_cast<float>(s.keep) * last.x - static_cast<float>(s.move * (1.0 - older - newest)) * last.x0 -
++                static_cast<float>(s.move * newest) * x0;
++            if (last.order == 2) {
++                x -= static_cast<float>(s.move * older) * last.x0_older;
++            }
++        }
++
++        const int order  = last.order > 0 ? 2 : 1;
++        last.x0_older    = std::move(last.x0);
++        last.sigma_older = last.sigma;
++        last.x0          = std::move(x0);
++        last.sigma       = sigma;
++        last.order       = order;
++        last.x           = std::move(x);
++
++        // Predictor.
++        const Step s       = step_to(sigma, sigmas[i + 1], last.sigma_older, order);
++        const double older = order == 2 ? 0.5 / s.rk : 0.0;
++        x                  = static_cast<float>(s.keep) * last.x - static_cast<float>(s.move * (1.0 - older)) * last.x0;
++        if (order == 2) {
++            x -= static_cast<float>(s.move * older) * last.x0_older;
++        }
++    }
++    return x;
++}
++
+ // k diffusion reverse ODE: dx = (x - D(x;\sigma)) / \sigma dt; \sigma(t) = t
+ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+                                             denoise_cb_t model,
+@@ -3127,7 +3217,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+                                             float eta,
+                                             bool is_flow_denoiser,
+                                             const char* extra_sample_args,
+-                                            std::shared_ptr<Denoiser> denoiser_for_dispatch = nullptr) {
++                                            std::shared_ptr<Denoiser> denoiser_for_dispatch = nullptr,
++                                            UniPCHistory* unipc_history                     = nullptr) {
+     if (denoiser_for_dispatch) {
+         if (auto sefi = std::dynamic_pointer_cast<SefiFlowDenoiser>(denoiser_for_dispatch)) {
+             return sample_sefi_euler(sefi.get(), model, std::move(x));
+@@ -3177,6 +3268,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
+             return sample_tcd(model, std::move(x), sigmas, *noise_sampler, eta);
+         case LMS_SAMPLE_METHOD:
+             return sample_lms(model, std::move(x), sigmas, extra_args);
++        case UNIPC_SAMPLE_METHOD:
++            return sample_unipc(model, std::move(x), sigmas, is_flow_denoiser, unipc_history);
+         case EULER_CFG_PP_SAMPLE_METHOD:
+             return sample_euler_cfg_pp(model, std::move(x), sigmas);
+         case EULER_A_CFG_PP_SAMPLE_METHOD:
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index 5bd06934..bd3a78b0 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -101,6 +101,7 @@ const char* sample_method_to_str[] = {
+     "dpm++2m_sde",
+     "dpm++2m_sde_bt",
+     "lms",
++    "unipc",
+ };
+ 
+ static_assert(SAMPLE_METHOD_COUNT == sizeof(sample_method_to_str) / sizeof(sample_method_to_str[0]),
