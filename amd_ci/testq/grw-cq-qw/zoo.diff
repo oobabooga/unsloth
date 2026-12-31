@@ -1,0 +1,77 @@
+diff --git a/unsloth_zoo/gradient_checkpointing.py b/unsloth_zoo/gradient_checkpointing.py
+index 12dd6fedc..2da43209b 100644
+--- a/unsloth_zoo/gradient_checkpointing.py
++++ b/unsloth_zoo/gradient_checkpointing.py
+@@ -3490,8 +3490,19 @@ def _routing_checkpoint_function(base):
+ 
+         @staticmethod
+         def backward(ctx, *args):
+-            with _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
+-                return base.backward(ctx, *args)
++            run_function = ctx.run_function
++
++            def replay(*inputs):
++                # Else compiled MoE / packed GGUF layers, which guard on the marker, compile again for the replay.
++                with _gradient_checkpoint_recompute_marker(run_function):
++                    return run_function(*inputs)
++
++            ctx.run_function = replay
++            try:
++                with _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
++                    return base.backward(ctx, *args)
++            finally:
++                ctx.run_function = run_function
+ 
+     UnslothRoutingCheckpointFunction.__qualname__ = UnslothRoutingCheckpointFunction.__name__
+     return UnslothRoutingCheckpointFunction
+diff --git a/unsloth_zoo/temporary_patches/qwen4_exp.py b/unsloth_zoo/temporary_patches/qwen4_exp.py
+index 8529e418c..9fcca8f88 100644
+--- a/unsloth_zoo/temporary_patches/qwen4_exp.py
++++ b/unsloth_zoo/temporary_patches/qwen4_exp.py
+@@ -1105,6 +1105,34 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
+     return torch.cat(out, dim=1)
+ 
+ 
++class _OneLayerCache:
++    """A layer's own part of the cache: `cache.layers[layer_idx]` makes Dynamo guard on the index, so build per layer."""
++
++    def __init__(self, layer):
++        self.layer = layer
++
++    def get_compression_tail(self, layer_idx, name = "indexer"):
++        return self.layer.compression_tails.get(name)
++
++    def update_compressed_states(self, states, layer_idx, *args, **kwargs):
++        return self.layer.update_compressed_states(states, *args, **kwargs)
++
++
++def _one_layer_cache(cache, layer_idx):
++    """The view, or the cache itself when it is not transformers' own or that layer has no compressed states."""
++    try:
++        from transformers.cache_utils import Cache
++        if any(
++            getattr(type(cache), name) is not getattr(Cache, name)
++            for name in ("get_compression_tail", "update_compressed_states")
++        ):
++            return cache
++        layer = cache.layers[layer_idx]
++        return _OneLayerCache(layer) if hasattr(layer, "compression_tails") else cache
++    except (ImportError, AttributeError, IndexError, TypeError):
++        return cache
++
++
+ _TOPK_COMPILED_INDEXER = {}
+ QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
+ 
+@@ -1141,7 +1169,10 @@ def _topk_compiled_indexer(module, reference):
+         compiled = reference
+         if installed:
+             from .utils import torch_compile_with_fallback
+-            compiled = torch_compile_with_fallback(fullgraph = False, dynamic = True, options = options)(reference)
++            for_layer = torch_compile_with_fallback(fullgraph = False, dynamic = True, options = options)(reference)
++
++            def compiled(self, *args, cache = None, **kwargs):
++                return for_layer(self, *args, cache = _one_layer_cache(cache, self.layer_idx), **kwargs)
+         _TOPK_COMPILED_INDEXER[key] = compiled
+     QWEN4_QSA_INDEXER_COMPILE_STATS["eager" if compiled is reference else "compiled"] += 1
+     return compiled
