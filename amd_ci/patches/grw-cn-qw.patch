@@ -1,0 +1,117 @@
+diff --git a/tests/test_block_compile.py b/tests/test_block_compile.py
+index db62d72d63..24e20469c2 100644
+--- a/tests/test_block_compile.py
++++ b/tests/test_block_compile.py
+@@ -1120,6 +1120,49 @@ def test_recompile_limit_reached_mid_step_keeps_the_recompute_on_the_forward_gra
+     assert len(graphs) == 2
+ 
+ 
++def test_the_pieces_of_a_split_block_compile_once_for_all_lengths(monkeypatch):
++    M = _load()
++    real_compile, graphs = torch.compile, []
++
++    def backend(gm, inputs):
++        graphs.append(gm)
++        return gm.forward
++
++    def compile(fn, **kwargs):
++        kept = {k: v for k, v in kwargs.items() if k in ("isolate_recompiles", "recompile_limit")}
++        return real_compile(fn, backend = backend, **kept)
++
++    monkeypatch.setattr(torch, "compile", compile)
++
++    @torch.compiler.disable
++    def mixer(x):
++        return x.cumsum(dim = 1)
++
++    class SplitDecoderLayer(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.up = torch.nn.Linear(8, 8)
++            self.down = torch.nn.Linear(8, 8)
++
++        def forward(self, hidden_states):
++            carried = torch.tanh(self.up(hidden_states))
++            return hidden_states + self.down(mixer(carried) * carried)
++
++    original = SplitDecoderLayer.forward
++    torch._dynamo.reset()
++    M._wrap(SplitDecoderLayer, {})
++    layer = SplitDecoderLayer().train()
++    try:
++        built = []
++        for length in (5, 7, 9):
++            x = torch.randn(2, length, 8, requires_grad = True)
++            torch.testing.assert_close(layer(x), original(layer, x))
++            built.append(len(graphs))
++        assert built[0] >= 2 and built == built[:1] * 3
++    finally:
++        torch._dynamo.reset()
++
++
+ def test_recompile_limit_in_a_frame_inside_the_block_is_counted(capsys):
+     M = _load()
+     M.reset_block_compile_stats()
+diff --git a/unsloth/models/_block_compile.py b/unsloth/models/_block_compile.py
+index 183a7e43d1..1bb67211b4 100644
+--- a/unsloth/models/_block_compile.py
++++ b/unsloth/models/_block_compile.py
+@@ -227,6 +227,8 @@ def _note_recompile_limit(
+ 
+ 
+ _RUNNING_BLOCK = [None]
++# (batch, sequence length) of the block that runs.
++_RUNNING_SIZE = [None]
+ 
+ # Block: codes at the recompile limit. A checkpoint recompute must run each piece the way its forward ran.
+ _FULL_BLOCKS = {}
+@@ -325,6 +327,20 @@ def _forward_ran_compiled(piece):
+     return False
+ 
+ 
++def _mark_piece_dynamic(frame):
++    """A graph break splits a block, and Dynamo compiles each later piece for the first length, then for all.
++
++    Its inputs come out of graphs or eager calls without the marks of the block's own inputs. Runs only when a piece
++    is about to compile."""
++    if _RUNNING_SIZE[0] is None:
++        return
++    try:
++        batch, seq_len = _RUNNING_SIZE[0]
++        _mark_seq_dynamic(seq_len, list(frame.f_locals.values()), batch)
++    except Exception:
++        pass  # the piece compiles as before
++
++
+ def _refuse_at_limit():
+     """At the limit, run one frame and all it calls stock, once; Dynamo's own refusal is final for the code."""
+     try:
+@@ -354,6 +370,7 @@ def _refuse_at_limit():
+ 
+             def at_limit(frame, *args, **kwargs):
+                 if not refused(frame):
++                    _mark_piece_dynamic(frame)
+                     result = callback(frame, *args, **kwargs)
+                     # Compiled, or a frame Dynamo runs stock for a reason of its own, or the first one at the limit.
+                     if result.guarded_code is not None or not refused(frame):
+@@ -7367,8 +7384,10 @@ def _wrap(
+         inline_flag[0] = True
+         _IN_BLOCK[0] = mode
+         _IN_COMPILED_REGION[0] = True
+-        running = _RUNNING_BLOCK[0]
++        running = _RUNNING_BLOCK[0], _RUNNING_SIZE[0]
+         _RUNNING_BLOCK[0] = cls.__name__
++        sized = hidden_states.dim() == 3 and hidden_states.shape[1] > 1
++        _RUNNING_SIZE[0] = tuple(hidden_states.shape[:2]) if sized else None
+         packed_module = sys.modules.get(_PACKED_MODULE)
+         packed = getattr(packed_module, "IN_COMPILED_BLOCK", _NO_PACKED)
+         packed_previous = packed[0]
+@@ -7519,7 +7538,7 @@ def _wrap(
+             inline_flag[0] = previous
+             _IN_BLOCK[0] = _OFF
+             _IN_COMPILED_REGION[0] = False
+-            _RUNNING_BLOCK[0] = running
++            _RUNNING_BLOCK[0], _RUNNING_SIZE[0] = running
+             packed[0] = packed_previous
+ 
+     def _graphs_run(self, hidden_states, args, kwargs):

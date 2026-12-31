@@ -1,0 +1,11 @@
+# Qwen4 (8 layers), random weights, 4 bit, LoRA:, SFT and GRPO with lengths that change by a few tokens: what is compiled again in later steps, and what a second process with other lengths cannot reuse. No times count here
+set -u; here=$(cd "$(dirname "$0")" && pwd); out=${TESTQ_OUT:-$PWD/out}; mkdir -p $out; export TESTQ_OUT=$out HF_HUB_OFFLINE=1 SPY=0; M=$(mktemp -d)
+python -m pip --version > /dev/null 2>&1 && I='python -m pip install -q' || I='uv pip install -q --python '$(which python)
+$I --target $M/site transformers==5.27.1 huggingface_hub tokenizers safetensors > $out/pip.log 2>&1; $I --target $M/site --no-deps trl==1.20.0 peft==0.20.0 accelerate==1.16.0 >> $out/pip.log 2>&1; tail -2 $out/pip.log; export PYTHONPATH=$M/site:${PYTHONPATH:-}
+python -c 'import transformers, trl, peft, torch; print("VERSIONS", transformers.__version__, trl.__version__, peft.__version__, torch.__version__)' 2>&1 | tail -1
+LAYERS=8 EXPERTS=32 python $here/make.py $M/m > $out/make.log 2>&1; grep MADE $out/make.log || { tail -5 $out/make.log; exit 5; }
+r(){ tag=$1; c=$M/$2; shift 2; mkdir -p $c; w=$(mktemp -d); ( cd $w; env NAMES_TAG=$tag TORCHINDUCTOR_CACHE_DIR=$c/ind TRITON_CACHE_DIR=$c/tri UNSLOTH_COMPILE_LOCATION=$c/comp "$@" > $out/$tag.log 2>&1 < /dev/null ); echo "== $tag rc $? at $SECONDS s"; grep -hE "^(FIRST|ALL)|NM \?" $out/$tag.log | sort | uniq -c | cut -c1-700 || tail -8 $out/$tag.log | cut -c1-300; grep -aE "^COMPILED" $out/$tag.log | cut -c1-600; python $here/compile_names_sum.py $out/$tag.log > $out/$tag.sum 2>&1; grep -E "^(LATE|BY STEP|Dynamo|Triton|Inductor)" $out/$tag.sum | cut -c1-330; }
+r sft_cold sft LEN=512 STEPS=5 timeout 9m python -u $here/sft.py $M/m sft_cold attn; r sft_warm sft LEN=300 STEPS=5 timeout 9m python -u $here/sft.py $M/m sft_warm attn
+r grpo_cold grpo NEW=48 PROMPT=100 timeout 9m python -u $here/grpo.py $M/m grpo_cold 0 attn steps=5; r grpo_warm grpo NEW=128 PROMPT=160 timeout 9m python -u $here/grpo.py $M/m grpo_warm 0 attn steps=5
+for p in "sft_cold sft_warm" "grpo_cold grpo_warm"; do set -- $p; python $here/compile_names_sum.py $out/$2.log --graphs $out/graphs_$1 $out/graphs_$2 | sed -n '/^GRAPHS/,$p' > $out/$2.graphs; echo "##### $p"; head -c 4000 $out/$2.graphs; done
+echo CNDONE; exit 0
