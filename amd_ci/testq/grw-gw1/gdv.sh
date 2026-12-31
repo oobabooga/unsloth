@@ -1,0 +1,3 @@
+here=$(cd "$(dirname "$0")" && pwd); M=$(mktemp -d); python -c "import trl.kernels.tree_gated_delta_rule" 2>/dev/null || { python -m pip --version > /dev/null 2>&1 && I='python -m pip install -q' || I='uv pip install -q --python '$(which python); $I --target $M/site transformers==5.27.1 huggingface_hub tokenizers safetensors; $I --target $M/site --no-deps trl==1.20.0 peft==0.20.0 accelerate==1.16.0; export PYTHONPATH=$M/site:${PYTHONPATH:-}; }
+C=$(python -c "import importlib.util as u; print(u.find_spec('unsloth').origin)"); case $C in *states/base*) echo "base arm: nothing to do"; exit 0;; esac
+python $here/gdv.py; exit $?
