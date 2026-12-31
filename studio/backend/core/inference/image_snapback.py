@@ -9,9 +9,11 @@ CHANGE_THRESHOLD = 15.0
 BLUR = 8.0
 FEATHER = 60
 MAX_ASPECT_DRIFT = 0.02
+MARK_DIFFERENCE = 8.0
+MARK_COPIED = 40.0
 
 
-def _same_shape(a: tuple[int, int], b: tuple[int, int]) -> bool:
+def same_shape(a: tuple[int, int], b: tuple[int, int]) -> bool:
     ratio_a, ratio_b = a[0] / float(a[1]), b[0] / float(b[1])
     return abs(ratio_a - ratio_b) <= MAX_ASPECT_DRIFT * ratio_b
 
@@ -78,6 +80,46 @@ def _to_rgb(lab: Any) -> Any:
     )
 
 
+def on_white(picture: Any) -> Any:
+    """RGB with clear areas white, as the image viewer lays a picture out before notes are drawn."""
+    from PIL import Image
+
+    if picture.mode == "RGB":
+        return picture
+    rgba = picture.convert("RGBA")
+    return Image.alpha_composite(Image.new("RGBA", rgba.size, "white"), rgba).convert("RGB")
+
+
+def without_marks(output: Any, marked: Any, clean: Any) -> Any:
+    """`output` with the clean pixels wherever it copied a note drawn on `marked`."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    if clean.size != marked.size or not same_shape(output.size, clean.size):
+        return output
+    if output.size != clean.size:
+        marked, clean = (im.resize(output.size, Image.LANCZOS) for im in (marked, clean))
+    out, noted, own = (np.asarray(on_white(im), np.float32) for im in (output, marked, clean))
+    note = np.abs(noted - own)
+    left = np.abs(out - noted).mean(-1)
+    copied = (
+        (note.max(-1) > MARK_DIFFERENCE)
+        & (_blurred(left, 1.0) < MARK_COPIED)
+        & (left < note.mean(-1))
+    )
+    if not copied.any():
+        return output
+    # Wider than the mark itself: its softened edge is not an exact copy.
+    cover = Image.fromarray((copied * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(9))
+    if output.has_transparency_data:
+        result = output.convert("RGBA")
+        result.paste(clean.convert("RGBA"), mask = cover)
+    else:
+        result = output.convert("RGB")
+        result.paste(on_white(clean), mask = cover)
+    return result
+
+
 def apply(output: Any, reference: Any) -> Any:
     import numpy as np
     from PIL import Image
@@ -85,7 +127,7 @@ def apply(output: Any, reference: Any) -> Any:
     picture = output
     if output.mode == "RGBA" and output.getextrema()[3] == (255, 255):
         picture = output.convert("RGB")
-    if picture.mode != "RGB" or not _same_shape(output.size, reference.size):
+    if picture.mode != "RGB" or not same_shape(output.size, reference.size):
         return output
     reference = reference.convert("RGB")
     if reference.size != output.size:

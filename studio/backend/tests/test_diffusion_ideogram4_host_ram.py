@@ -14,6 +14,8 @@ _GB = 1000.0**3 / (1024.0 * 1024.0)
 # diffusion_auto_policy's ideogram-4 bf16 table, MiB
 _DIT, _TE, _VAE = int(37.2 * _GB), int(16.3 * _GB), int(0.2 * _GB)
 
+_V46, _V4 = "ideogram-ai/Ideogram-4.6-dev-fp8", "ideogram-ai/ideogram-4-fp8"
+
 _TINY = dict(
     adaln_dim = 16,
     attention_head_dim = 8,
@@ -243,11 +245,102 @@ def test_backend_plans_storage_from_the_host_reading(monkeypatch):
     assert not backend._ideogram4_fp8_storage(
         fam, "x", torch.bfloat16, hf_token = None, text_encoder_ready = False, lora_active = False
     )
+    assert backend._ideogram4_fp8_storage(
+        fam,
+        "x",
+        torch.bfloat16,
+        hf_token = None,
+        text_encoder_ready = False,
+        lora_active = False,
+        planned_stored = True,
+    )
     monkeypatch.setattr(mod, "host_ram_mib", lambda: (int(31 * 1024), int(28 * 1024)))
     with pytest.raises(RuntimeError, match = "Not enough system RAM"):
         backend._ideogram4_fp8_storage(
             fam, "x", torch.bfloat16, hf_token = None, text_encoder_ready = False, lora_active = False
         )
+
+
+def test_a_plan_that_counts_the_stored_size_is_kept_by_the_load():
+    storage, refuse, _ = _plan(177.0, 170.0, planned_stored = True)
+    assert storage is True and refuse is None
+    # LoRA adapters need the widened Linears.
+    assert _plan(177.0, 170.0, planned_stored = True, lora_active = True)[0] is False
+    storage, refuse, _ = _plan(31.0, 28.0, planned_stored = True)
+    assert storage is True and "Not enough system RAM" in refuse
+
+
+def _repo_plan(
+    monkeypatch,
+    repo,
+    card_gib,
+    lora = False,
+):
+    import types
+
+    from core.inference import diffusion as mod
+    from core.inference.diffusion_families import detect_family
+    from core.inference.diffusion_memory import DeviceMemory
+
+    total = card_gib * 1024
+    monkeypatch.setattr(
+        mod,
+        "settled_snapshot_device_memory",
+        lambda *a, **k: DeviceMemory("cuda", "cuda", "discrete_vram", total - 500, total),
+    )
+    return mod.DiffusionBackend()._plan_memory(
+        types.SimpleNamespace(device = "cuda", backend = "cuda", supports_model_cpu_offload = True),
+        None,
+        repo,
+        detect_family(repo),
+        None,
+        False,
+        kind = "pipeline",
+        repo_id = repo,
+        lora = lora,
+    )
+
+
+@pytest.mark.parametrize(
+    "repo, card_gib, lora, setting, stored, keeps_denoiser",
+    [
+        (_V46, 80, False, None, False, True),  # everything fits widened
+        (_V46, 48, False, None, True, True),
+        (_V46, 24, False, None, True, True),
+        (_V46, 12, False, None, True, False),
+        (_V46, 24, True, None, False, False),
+        (_V46, 24, False, "0", False, False),
+        (_V4, 80, False, None, False, True),
+        (_V4, 48, False, None, True, True),
+        (_V4, 24, False, None, True, False),
+    ],
+)
+def test_an_ideogram_fp8_denoiser_is_widened_only_if_nothing_leaves_the_card(
+    monkeypatch, repo, card_gib, lora, setting, stored, keeps_denoiser
+):
+    from core.inference import diffusion as mod
+    from core.inference.diffusion_memory import OFFLOAD_NONE, plan_keeps_transformer_resident
+
+    if setting:
+        monkeypatch.setenv(ide.FP8_STORAGE_ENV, setting)
+    plan = _repo_plan(monkeypatch, repo, card_gib, lora)
+    assert bool(plan.estimates.get(mod.DENOISER_FP8_STORED)) is stored
+    assert (plan.offload_policy == OFFLOAD_NONE or plan_keeps_transformer_resident(plan)) is (
+        keeps_denoiser
+    )
+
+
+@pytest.mark.parametrize("card_gib", [48, 24, 12])
+@pytest.mark.parametrize(
+    "repo", ["Qwen/Qwen-Image", "black-forest-labs/FLUX.1-dev", "ideogram-ai/Ideogram-4.6-dev"]
+)
+def test_a_bf16_repository_is_planned_at_its_whole_size(monkeypatch, repo, card_gib):
+    from core.inference import diffusion as mod
+
+    plan = _repo_plan(monkeypatch, repo, card_gib)
+    assert mod.DENOISER_FP8_STORED not in plan.estimates
+    monkeypatch.setattr(mod, "ideogram4_stored_saving_mib", lambda _mib: 0)
+    assert plan == _repo_plan(monkeypatch, repo, card_gib)
 
 
 _FP8, _FP8_46 = "ideogram-ai/ideogram-4-fp8", "ideogram-ai/Ideogram-4.6-dev-fp8"
