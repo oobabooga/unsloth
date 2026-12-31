@@ -1,0 +1,346 @@
+diff --git a/tests/test_decode_fused_rope.py b/tests/test_decode_fused_rope.py
+index 4895ed821c..90753d0813 100644
+--- a/tests/test_decode_fused_rope.py
++++ b/tests/test_decode_fused_rope.py
+@@ -177,8 +177,8 @@ def test_decode_strided_int32_positions():
+     Qu, Ku = _unfused_rope(Q.clone(), K.clone(), cos, sin, pos.long())
+     Qf, Kf = Q.clone(), K.clone()
+     assert RE.decode_rope_inplace(Qf, Kf, cos, sin, pos)
+-    assert torch.allclose(Qf.float(), Qu.float(), atol = 0.05) and torch.allclose(
+-        Kf.float(), Ku.float(), atol = 0.05
++    assert torch.allclose(Qf.float(), Qu.float(), rtol = 2**-7, atol = 0.05) and torch.allclose(
++        Kf.float(), Ku.float(), rtol = 2**-7, atol = 0.05
+     )
+     n = _Norm(d, dtype)
+     Qs, Ks = Q.transpose(1, 2).contiguous(), K.transpose(1, 2).contiguous()
+@@ -191,8 +191,8 @@ def test_decode_strided_int32_positions():
+     )
+     out = QK.decode_qk_norm_rope(n, n, Qs, Ks, cos, sin, pos)
+     assert out is not None
+-    assert torch.allclose(out[0].float(), Qu.float(), atol = 0.05) and torch.allclose(
+-        out[1].float(), Ku.float(), atol = 0.05
++    assert torch.allclose(out[0].float(), Qu.float(), rtol = 2**-7, atol = 0.05) and torch.allclose(
++        out[1].float(), Ku.float(), rtol = 2**-7, atol = 0.05
+     )
+ 
+ 
+diff --git a/tests/test_rope_bf16_fma.py b/tests/test_rope_bf16_fma.py
+index 7d39bb9eb2..1640337433 100644
+--- a/tests/test_rope_bf16_fma.py
++++ b/tests/test_rope_bf16_fma.py
+@@ -109,9 +109,13 @@ def test_xpu_flag_only_touches_all_bf16(q_dtype, cos_dtype, cast):
+     )
+ 
+ 
+-@pytest.mark.parametrize("device_type, expected", [("xpu", True), ("cuda", False)])
+-def test_launch_sets_flag_from_device(device_type, expected, monkeypatch):
++@pytest.mark.parametrize(
++    "device_type, rocm, expected",
++    [("xpu", False, True), ("cuda", False, False), ("cuda", True, True)],
++)
++def test_launch_sets_flag_from_device(device_type, rocm, expected, monkeypatch):
+     seen = {}
++    monkeypatch.setattr(RE, "is_rocm_torch", lambda torch_mod = None: rocm)
+ 
+     class _Launcher:
+         def __getitem__(self, grid):
+@@ -132,3 +136,27 @@ def test_launch_sets_flag_from_device(device_type, expected, monkeypatch):
+     cos = torch.empty(3, 4, dtype = torch.bfloat16)
+     RE._rope_launch(q, q, None, None, cos, cos, None, False, False, False, lambda k: _Launcher())
+     assert seen["BF16_FMA_FP32"] is expected
++
++
++@pytest.mark.skipif("amd" not in backends, reason = "Triton has no AMD backend")
++@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
++@pytest.mark.parametrize(
++    "name",
++    [
++        "_exact_forward",
++        "_exact_backward",
++        "_approx_forward",
++        "_approx_backward",
++        "_fg",
++        "_DWf_DW_dfg",
++    ],
++)
++def test_radeon_does_not_cut_off_the_products_of_the_gated_mlps(name, dtype):
++    from unsloth.kernels import geglu, swiglu
++
++    fn = getattr(geglu if name.endswith("ward") else swiglu, name + "_kernel")
++    names = [p.name for p in fn.params if not p.is_constexpr]
++    signature = {p: "i32" if p == "n_elements" else f"*{dtype}" for p in names}
++    src = ASTSource(fn, signature, dict(BLOCK_SIZE = 1024, LONG_INDEXING = 0))
++    asm = triton_compile(src, target = GPUTarget("hip", "gfx1151", 32)).asm["amdgcn"]
++    assert "v_dot2_bf16" not in asm and "_mul_f32" in asm
+diff --git a/unsloth/kernels/geglu.py b/unsloth/kernels/geglu.py
+index 8dbf185595..8c66de9b7c 100644
+--- a/unsloth/kernels/geglu.py
++++ b/unsloth/kernels/geglu.py
+@@ -6,6 +6,7 @@ import triton.language as tl
+ import torch
+ from .utils import (
+     calculate_settings,
++    rounded_product,
+     triton_tanh,
+     torch_gpu_device,
+ )
+@@ -40,7 +41,7 @@ def _exact_forward_kernel(
+ 
+     f_row = 0.5 * e_row * (tl.math.erf(tl.math.rsqrt(2.0) * e_row) + 1.0)
+     f_row = f_row.to(g_row.dtype)
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+ 
+     tl.store(h + offsets, h_row, mask = mask)
+ 
+@@ -94,15 +95,15 @@ def _exact_backward_kernel(
+ 
+     f_row = f_row.to(DW_row.dtype)
+     # h = f * g
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+     # df = DW * f
+-    df_row = DW_row * f_row
++    df_row = rounded_product(DW_row, f_row)
+     # dg = DW * g
+     if DW.dtype.element_ty == tl.float16:
+         # fp16: DW * g overflows where de is finite; keep dg in fp32.
+         dg_row = DW_row.to(tl.float32) * g_row.to(tl.float32)
+     else:
+-        dg_row = DW_row * g_row
++        dg_row = rounded_product(DW_row, g_row)
+ 
+     # df/de = 1/2 * (1 + erf(1/sqrt(2) * e)) + 1/sqrt(2*pi) * e * exp(-1/2 * e^2).
+     t = 0.3989422804014327
+@@ -167,7 +168,7 @@ def _approx_forward_kernel(
+ 
+     f_row = 0.5 * e_row * (triton_tanh(s * e_row * (1.0 + 0.044715 * e_row * e_row)) + 1.0)
+     f_row = f_row.to(g_row.dtype)  # Exact copy from HF
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+ 
+     tl.store(h + offsets, h_row, mask = mask)
+ 
+@@ -230,15 +231,15 @@ def _approx_backward_kernel(
+     f_row = T2 * e_row
+     f_row = f_row.to(DW_row.dtype)
+     # h = f * g
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+     # df = DW * f
+-    df_row = DW_row * f_row
++    df_row = rounded_product(DW_row, f_row)
+     # dg = DW * g
+     if DW.dtype.element_ty == tl.float16:
+         # fp16: DW * g overflows where de is finite; keep dg in fp32.
+         dg_row = DW_row.to(tl.float32) * g_row.to(tl.float32)
+     else:
+-        dg_row = DW_row * g_row
++        dg_row = rounded_product(DW_row, g_row)
+ 
+     de_row = dg_row.to(tl.float32) * df_de
+     de_row = de_row.to(DW_row.dtype)
+diff --git a/unsloth/kernels/qk_norm_rope.py b/unsloth/kernels/qk_norm_rope.py
+index 14e6033f15..34a6c12712 100644
+--- a/unsloth/kernels/qk_norm_rope.py
++++ b/unsloth/kernels/qk_norm_rope.py
+@@ -16,6 +16,7 @@ from .rms_layernorm import (
+     fast_rms_layernorm,
+ )
+ from .rope_embedding import (
++    bf16_in_fp32,
+     fast_rope_embedding,
+     _check_shared_tables,
+     _batch_position_ids,
+@@ -60,6 +61,7 @@ def _norm_rope_fwd_block(
+     eps,
+     HEAD_DIM: tl.constexpr,  # hd
+     HAS_ROPE_INDICES: tl.constexpr,  # explicit rope position ids
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     HALF = HEAD_DIM // 2
+     RESCALE: tl.constexpr = 2.0**-70
+@@ -85,6 +87,12 @@ def _norm_rope_fwd_block(
+     if not HAS_ROPE_INDICES:
+         y0 = y0.to(cos1.dtype)
+         y1 = y1.to(cos1.dtype)
++    widen: tl.constexpr = BF16_IN_FP32 and y0.dtype == tl.bfloat16
++    if widen:
++        y0 = y0.to(tl.float32)
++        y1 = y1.to(tl.float32)
++        cos1 = cos1.to(tl.float32)
++        sin1 = sin1.to(tl.float32)
+     y_ptr = Y + (row * n_heads + heads[:, None].to(tl.int64)) * HEAD_DIM + cols[None, :]
+     tl.store(y_ptr, y0 * cos1[None, :] - y1 * sin1[None, :], mask = mask)
+     tl.store(y_ptr + HALF, y1 * cos1[None, :] + y0 * sin1[None, :], mask = mask)
+@@ -117,6 +125,7 @@ def _qk_norm_rope_forward(
+     HEAD_DIM: tl.constexpr,  # hd
+     BLOCK_H: tl.constexpr,  # heads per program
+     HAS_ROPE_INDICES: tl.constexpr,  # explicit rope position ids
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     hblock = tl.program_id(1)
+@@ -132,13 +141,13 @@ def _qk_norm_rope_forward(
+         heads = hblock * BLOCK_H + tl.arange(0, BLOCK_H)
+         _norm_rope_fwd_block(
+             Qo, Q, Q_row_stride, Q_head_stride, Wq, rq, row, heads, n_heads_Q,
+-            cos1, sin1, cols, eps_Q, HEAD_DIM, HAS_ROPE_INDICES,
++            cos1, sin1, cols, eps_Q, HEAD_DIM, HAS_ROPE_INDICES, BF16_IN_FP32,
+         )  # fmt: skip
+     else:
+         heads = (hblock - n_blocks_Q) * BLOCK_H + tl.arange(0, BLOCK_H)
+         _norm_rope_fwd_block(
+             Ko, K, K_row_stride, K_head_stride, Wk, rk, row, heads, n_heads_K,
+-            cos1, sin1, cols, eps_K, HEAD_DIM, HAS_ROPE_INDICES,
++            cos1, sin1, cols, eps_K, HEAD_DIM, HAS_ROPE_INDICES, BF16_IN_FP32,
+         )  # fmt: skip
+ 
+ 
+@@ -163,6 +172,7 @@ def _norm_rope_bwd_block(
+     sin1,
+     cols,
+     HEAD_DIM: tl.constexpr,  # hd
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     HALF = HEAD_DIM // 2
+     hmask = heads < n_heads
+@@ -177,6 +187,12 @@ def _norm_rope_bwd_block(
+     )
+     dy0 = tl.load(dy_ptr, mask = mask, other = 0)
+     dy1 = tl.load(dy_ptr + HALF, mask = mask, other = 0)
++    widen: tl.constexpr = BF16_IN_FP32 and dY.dtype.element_ty == tl.bfloat16
++    if widen:
++        dy0 = dy0.to(tl.float32)
++        dy1 = dy1.to(tl.float32)
++        cos1 = cos1.to(tl.float32)
++        sin1 = sin1.to(tl.float32)
+     # Inverse rotation (sin negated), rounded to dY's dtype as the RoPE backward stores it.
+     dn0 = (dy0 * cos1[None, :] + dy1 * sin1[None, :]).to(dY.dtype.element_ty).to(tl.float32)
+     dn1 = (dy1 * cos1[None, :] - dy0 * sin1[None, :]).to(dY.dtype.element_ty).to(tl.float32)
+@@ -232,6 +248,7 @@ def _qk_norm_rope_backward(
+     HEAD_DIM: tl.constexpr,  # hd
+     BLOCK_H: tl.constexpr,  # heads per program
+     HAS_ROPE_INDICES: tl.constexpr,  # explicit rope position ids
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     hblock = tl.program_id(1)
+@@ -250,14 +267,14 @@ def _qk_norm_rope_backward(
+         _norm_rope_bwd_block(
+             dQ, dQo, dQo_batch_stride, dQo_seq_stride, dQo_head_stride, Q, Q_row_stride,
+             Q_head_stride, Wq, rq, row, batch_id, seq_index, heads, n_heads_Q, cos1, sin1, cols,
+-            HEAD_DIM,
++            HEAD_DIM, BF16_IN_FP32,
+         )  # fmt: skip
+     else:
+         heads = (hblock - n_blocks_Q) * BLOCK_H + tl.arange(0, BLOCK_H)
+         _norm_rope_bwd_block(
+             dK, dKo, dKo_batch_stride, dKo_seq_stride, dKo_head_stride, K, K_row_stride,
+             K_head_stride, Wk, rk, row, batch_id, seq_index, heads, n_heads_K, cos1, sin1, cols,
+-            HEAD_DIM,
++            HEAD_DIM, BF16_IN_FP32,
+         )  # fmt: skip
+ 
+ 
+@@ -290,6 +307,7 @@ def _launch_forward(Q, K, Wq, Wk, cos, sin, rope_indices, eps_Q, eps_K, has_indi
+         Ko, K, K.stride(0), K.stride(1), Wk, rk, n_heads_K, eps_K,
+         cos, cos.stride(0), sin, sin.stride(0), rope_indices, seq_len,
+         HEAD_DIM = head_dim, BLOCK_H = BLOCK_H, HAS_ROPE_INDICES = has_indices,
++        BF16_IN_FP32 = bf16_in_fp32(Q.device),
+         num_warps = _num_warps(BLOCK_H, head_dim), enable_fp_fusion = True,
+     )  # fmt: skip
+     return Qo, Ko, rq, rk
+@@ -314,6 +332,7 @@ def _launch_backward(dQo, dKo, Q, K, Wq, Wk, rq, rk, cos, sin, rope_indices, has
+         dK, dKo, dKo.stride(0), dKo.stride(1), dKo.stride(2), K, K.stride(0), K.stride(1), Wk, rk, n_heads_K,
+         cos, cos.stride(0), sin, sin.stride(0), rope_indices, seq_len,
+         HEAD_DIM = head_dim, BLOCK_H = BLOCK_H, HAS_ROPE_INDICES = has_indices,
++        BF16_IN_FP32 = bf16_in_fp32(Q.device),
+         num_warps = _num_warps(BLOCK_H, head_dim), enable_fp_fusion = True,
+     )  # fmt: skip
+     return dQ, dK
+diff --git a/unsloth/kernels/rope_embedding.py b/unsloth/kernels/rope_embedding.py
+index f11ab48907..49e086b1e7 100644
+--- a/unsloth/kernels/rope_embedding.py
++++ b/unsloth/kernels/rope_embedding.py
+@@ -22,6 +22,11 @@ from .rms_layernorm import (
+ from .triton_launch import launch_eager
+ 
+ 
++def bf16_in_fp32(device):
++    """Rotate in fp32: XPU aborts on a bf16 tl.fma, and on Radeon Triton rounds each bf16 product and sum on its own."""
++    return device.type == "xpu" or is_rocm_torch(torch)
++
++
+ @triton.jit
+ def _rope_heads_tile(
+     X,
+@@ -527,7 +532,7 @@ def _rope_launch(Q, Q_out, K, K_out, cos, sin, rope_ptr, has_indices, backward,
+         HEADS_K = HEADS_K,
+         BLOCK_SIZE = BLOCK_SIZE,
+         EVICT_INDICES = _eviction_hints_ok(Q.device) if has_indices else False,
+-        BF16_FMA_FP32 = Q.device.type == "xpu",
++        BF16_FMA_FP32 = bf16_in_fp32(Q.device),
+     )
+     options = dict(num_warps = _rope_num_warps(Q.device), enable_fp_fusion = True)
+     if wrap is _eager_kernel:
+diff --git a/unsloth/kernels/swiglu.py b/unsloth/kernels/swiglu.py
+index abce883a7c..5a4710bcd4 100644
+--- a/unsloth/kernels/swiglu.py
++++ b/unsloth/kernels/swiglu.py
+@@ -5,7 +5,7 @@ import triton
+ import triton.language as tl
+ import torch
+ from .triton_launch import launch_eager
+-from .utils import calculate_settings, torch_gpu_device
++from .utils import calculate_settings, rounded_product, torch_gpu_device
+ 
+ NUM_INT32_ELEMENTS = 2**31
+ SAFE_INT32_BUFFER_MULTIPLIER = 4
+@@ -36,7 +36,7 @@ def _fg_kernel(
+     # f = e * sigmoid(e), h = f * g.
+     f_row = e_row * tl.sigmoid(e_row)
+     f_row = f_row.to(g_row.dtype)  # Exact copy from HF
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+ 
+     tl.store(h + offsets, h_row, mask = mask)
+ 
+@@ -89,13 +89,13 @@ def _DWf_DW_dfg_kernel(
+     se_row = tl.sigmoid(e_row)
+     f_row = se_row * e_row
+     f_row = f_row.to(DW_row.dtype)
+-    h_row = f_row * g_row
+-    df_row = DW_row * f_row
++    h_row = rounded_product(f_row, g_row)
++    df_row = rounded_product(DW_row, f_row)
+     if DW.dtype.element_ty == tl.float16:
+         # fp16: DW * g overflows where de is finite; keep dg in fp32.
+         dg_row = DW_row.to(tl.float32) * g_row.to(tl.float32)
+     else:
+-        dg_row = DW_row * g_row
++        dg_row = rounded_product(DW_row, g_row)
+     de_row = dg_row.to(tl.float32) * se_row * (1.0 + e_row * (1.0 - se_row))
+     de_row = de_row.to(DW_row.dtype)
+ 
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 8b7ed225d2..063e8cdfc4 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -86,6 +86,16 @@ else:
+         return x.to(dtype)
+ 
+ 
++@triton.jit
++def rounded_product(a, b):
++    """a * b. On Radeon gfx11 / gfx12 Triton before 3.9 cuts a bf16 product off instead of rounding it; fp32 does not."""
++    if a.dtype == tl.bfloat16 and b.dtype == tl.bfloat16:
++        product = (a.to(tl.float32) * b.to(tl.float32)).to(tl.bfloat16)
++    else:
++        product = a * b
++    return product
++
++
+ _assume_constant_result = getattr(torch.compiler, "assume_constant_result", None) or getattr(
+     torch._dynamo, "assume_constant_result", lambda fn: fn
+ )
