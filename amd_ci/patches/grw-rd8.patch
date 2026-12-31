@@ -1,0 +1,468 @@
+diff --git a/tests/test_radeon_dual_issue_gpu.py b/tests/test_radeon_dual_issue_gpu.py
+new file mode 100644
+index 0000000000..9f001fc6d8
+--- /dev/null
++++ b/tests/test_radeon_dual_issue_gpu.py
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Radeon gfx11: a dual instruction read an old register, so a kernel of LoRA on experts read and wrote wild addresses."""
++
++import subprocess
++import sys
++
++import pytest
++
++torch = pytest.importorskip("torch")
++
++pytestmark = pytest.mark.gpu
++
++
++def _gfx11():
++    try:
++        return torch.cuda.get_device_properties(0).gcnArchName.startswith(("gfx110", "gfx115"))
++    except Exception:
++        return False
++
++
++# The product that crashed: 131,072 rows, rank 16, 8 experts, tile 32 x 64 x 16, two stages.
++_SCRIPT = """
++import unsloth, torch
++from unsloth_zoo.temporary_patches.moe_grouped_fp16 import grouped_gemm
++E, M, K, N = 8, 131072, 16, 64
++g = torch.Generator().manual_seed(0)
++a = torch.randn(M, K, device = "cuda", dtype = torch.bfloat16)
++b = torch.randn(E, N, K, device = "cuda", dtype = torch.bfloat16)
++for r in range(40):
++    p = torch.softmax(torch.randn(E, generator = g), 0)
++    n = torch.bincount(torch.multinomial(p, M, replacement = True, generator = g), minlength = E)
++    ends = n.cumsum(0).to("cuda", torch.int32)
++    for _ in range(25):
++        out = grouped_gemm(a, b, ends, torch.bfloat16, b_trans = True, num_experts = E, ends = True,
++                           backend = "triton", config = (32, 64, 16, 4, 2, 0))
++    want = torch.cat([x.float() @ b[e].float().T for e, x in enumerate(a.split(n.tolist()))])
++    assert (out.float() - want).abs().max() < 0.05 * want.abs().max(), r
++print("ALL GOOD")
++"""
++
++
++@pytest.mark.skipif(not _gfx11(), reason = "needs a Radeon gfx110x or gfx115x")
++def test_the_grouped_product_of_a_small_lora_survives():
++    # A subprocess: a GPU memory fault can end the whole process.
++    run = subprocess.run(
++        [sys.executable, "-c", _SCRIPT], capture_output = True, text = True, timeout = 900
++    )
++    assert run.returncode == 0 and "ALL GOOD" in run.stdout, run.stdout[-2000:] + run.stderr[-3000:]
+diff --git a/tests/test_triton_dual_issue.py b/tests/test_triton_dual_issue.py
+new file mode 100644
+index 0000000000..e9cef9378d
+--- /dev/null
++++ b/tests/test_triton_dual_issue.py
+@@ -0,0 +1,186 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import importlib.util
++import os
++import types
++
++import pytest
++
++_PATH = os.path.join(os.path.dirname(__file__), "..", "unsloth", "_triton_dual_issue.py")
++_SPEC = importlib.util.spec_from_file_location("_triton_dual_issue_under_test", _PATH)
++D = importlib.util.module_from_spec(_SPEC)
++_SPEC.loader.exec_module(D)
++
++
++@pytest.mark.parametrize(
++    "pair, repaired",
++    [
++        # Different registers of one parity in a slot: two instructions.
++        (
++            "v_dual_mov_b32 v6, v4 :: v_dual_mov_b32 v7, v2",
++            ["v_mov_b32_e32 v6, v4", "v_mov_b32_e32 v7, v2"],
++        ),
++        (
++            "v_dual_add_f32 v1, 1.0, v3 :: v_dual_cndmask_b32 v2, v8, v5",
++            ["v_add_f32_e32 v1, 1.0, v3", "v_cndmask_b32_e32 v2, v8, v5, vcc_lo"],
++        ),
++        # The second operand of fmamk comes after its literal; literals have no _e32 form.
++        (
++            "v_dual_fmamk_f32 v1, 2.0, 0x40000000, v3 :: v_dual_mul_f32 v4, 4.0, v5",
++            ["v_fmamk_f32 v1, 2.0, 0x40000000, v3", "v_mul_f32_e32 v4, 4.0, v5"],
++        ),
++        # Both halves read the old values, so the reader goes first.
++        (
++            "v_dual_mov_b32 v3, v5 :: v_dual_mov_b32 v2, v3",
++            ["v_mov_b32_e32 v2, v3", "v_mov_b32_e32 v3, v5"],
++        ),
++        (
++            "v_dual_mov_b32 v4, v7 :: v_dual_fmac_f32 v9, v3, v4",
++            ["v_fmac_f32_e32 v9, v3, v4", "v_mov_b32_e32 v4, v7"],
++        ),
++    ],
++)
++def test_an_unsafe_pair_becomes_two_instructions(pair, repaired):
++    text, split, waits = D.split_unsafe_pairs(f"\ts_nop 0\n\t{pair}        ; note\n\ts_endpgm")
++    assert text.split("\n") == ["\ts_nop 0", *("\t" + line for line in repaired), "\ts_endpgm"]
++    assert (split, waits) == (1, 0)
++    assert D.split_unsafe_pairs(text) == (text, 0, 0)
++
++
++@pytest.mark.parametrize(
++    "pair",
++    [
++        "v_dual_mov_b32 v6, v4 :: v_dual_mov_b32 v7, v3",  # other parity
++        "v_dual_mov_b32 v6, v4 :: v_dual_mov_b32 v7, v4",  # one register
++        "v_dual_mov_b32 v1, 0 :: v_dual_mov_b32 v2, s4",  # no vector register
++        "v_dual_cndmask_b32 v2, 0, v2 :: v_dual_add_nc_u32 v1, v1, v5",
++        "v_dual_add_f32 v2, v1, v4 :: v_dual_add_f32 v1, v4, v1",  # one parity across slots only
++    ],
++)
++def test_a_safe_pair_stays(pair):
++    assert D.split_unsafe_pairs(f"\t{pair}") == (f"\t{pair}", 0, 0)
++
++
++@pytest.mark.parametrize(
++    "pair",
++    [
++        "v_dual_mov_b32 v2, v5 :: v_dual_add_nc_u32 v5, v7, v2",  # each half reads the other's result
++        "v_dual_new_f32 v2, v5 :: v_dual_mov_b32 v3, v7",  # an instruction this file does not know
++    ],
++)
++def test_a_pair_that_cannot_be_split_gets_a_wait(pair):
++    text = f"\ts_waitcnt_depctr 0xfff\n\t{pair}"
++    assert D.split_unsafe_pairs(f"\t{pair}") == (text, 0, 1)
++
++
++def _backend():
++    class Backend:
++        def __init__(self, arch):
++            self.target = types.SimpleNamespace(arch = arch)
++
++        @staticmethod
++        def make_amdgcn(src, metadata, options):
++            return src
++
++        def hash(self):
++            return self.target.arch
++
++        def add_stages(self, stages, options):
++            stages["amdgcn"] = lambda src, metadata: self.make_amdgcn(src, metadata, options)
++
++    return Backend
++
++
++@pytest.mark.parametrize(
++    "arch, affected",
++    [
++        ("gfx1100", True),
++        ("gfx1151", True),
++        ("gfx1201", False),
++        ("gfx1030", False),
++        ("gfx942", False),
++    ],
++)
++def test_only_affected_chips_change_code_and_cache_key(monkeypatch, arch, affected):
++    monkeypatch.delenv("UNSLOTH_TRITON_DUAL_ISSUE_FIX", raising = False)
++    backend = _backend()
++    assert D.install(backend) and D.install(backend)
++    pair = "\tv_dual_mov_b32 v6, v4 :: v_dual_mov_b32 v7, v2"
++    made = backend(arch).make_amdgcn(pair, {}, types.SimpleNamespace(arch = arch))
++    assert (made != pair) is affected and D.affected_arch(arch + ":xnack-") is affected
++    assert backend(arch).hash() == (arch + "-dual-issue-1" if affected else arch)
++
++
++def test_the_switch_and_an_unknown_backend_leave_everything(monkeypatch):
++    backend = _backend()
++    make = backend.make_amdgcn
++    monkeypatch.setenv("UNSLOTH_TRITON_DUAL_ISSUE_FIX", "0")
++    assert not D.install(backend) and backend.make_amdgcn is make
++    monkeypatch.delenv("UNSLOTH_TRITON_DUAL_ISSUE_FIX")
++    assert not D.install(types.SimpleNamespace())
++
++
++@pytest.mark.parametrize("arch, lines", [("gfx1151", 1), ("gfx1100", 1), ("gfx1201", 0)])
++@pytest.mark.parametrize("change", ["no function", "arguments", "not called", "bytes"])
++def test_a_triton_it_does_not_know_says_so_in_one_line(monkeypatch, capsys, change, arch, lines):
++    import torch
++
++    monkeypatch.delenv("UNSLOTH_TRITON_DUAL_ISSUE_FIX", raising = False)
++    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
++    monkeypatch.setattr(
++        torch.cuda, "get_device_properties", lambda i: types.SimpleNamespace(gcnArchName = arch)
++    )
++    backend = _backend()
++    if change == "no function":
++        del backend.make_amdgcn
++    elif change == "arguments":
++        backend.make_amdgcn = staticmethod(lambda module, options: "")
++    elif change == "not called":
++        backend.add_stages = lambda self, stages, options: None
++    else:
++        backend.make_amdgcn = staticmethod(lambda src, metadata, options: b"")
++    hash = backend.hash
++    assert D.install(backend) is (change == "bytes")
++    if change == "bytes":
++        for _ in range(2):
++            backend(arch).make_amdgcn("", {}, types.SimpleNamespace(arch = arch))
++    else:
++        assert backend.hash is hash
++    said = capsys.readouterr().out
++    assert said.count("Unsloth:") == said.count("\n") == lines
++
++
++def test_the_installed_triton_is_one_it_knows(monkeypatch):
++    pytest.importorskip("triton")
++    from triton.backends import backends
++
++    if "amd" not in backends:
++        pytest.skip("this Triton has no AMD part")
++    real = backends["amd"].compiler
++    backend = type("Backend", (real,), {})
++    monkeypatch.delenv("UNSLOTH_TRITON_DUAL_ISSUE_FIX", raising = False)
++    already = getattr(real.make_amdgcn, "_unsloth_dual_issue", False)
++    assert D.install(backend)
++    assert already or "make_amdgcn" in vars(backend)
++
++
++@pytest.mark.parametrize(
++    "arch, flagged", [("gfx1100", True), ("gfx1151", True), ("gfx1201", False)]
++)
++def test_the_hip_kernels_are_built_without_dual_instructions(monkeypatch, arch, flagged):
++    H = pytest.importorskip("unsloth.kernels.hip_runtime")
++    seen = {}
++
++    class Library:
++        def __getattr__(self, name):
++            return lambda *args: 0
++
++    monkeypatch.delenv("UNSLOTH_TRITON_DUAL_ISSUE_FIX", raising = False)
++    monkeypatch.setattr(H, "library", lambda kind: Library())
++    monkeypatch.setattr(H, "arch", lambda index: arch)
++    monkeypatch.setattr(
++        H, "_build", lambda source, options: seen.setdefault("options", options) and b"code"
++    )
++    H.function({}, "key", 0, "kernel", "source", {"BF16": True})
++    assert ("-amdgpu-enable-vopd=0" in seen["options"]) is flagged
+diff --git a/unsloth/_gpu_init.py b/unsloth/_gpu_init.py
+index 4dd80303ef..9581232a15 100644
+--- a/unsloth/_gpu_init.py
++++ b/unsloth/_gpu_init.py
+@@ -850,6 +850,11 @@ except Exception as _triton_import_exception:
+ else:
+     TRITON_IMPORT_ERROR = None
+     _TRITON_MISSING = False
++    if DEVICE_TYPE == "hip":
++        # Before the first kernel compiles; torch.compile's Triton kernels go through the same backend.
++        from ._triton_dual_issue import install as _repair_dual_instructions
++        _repair_dual_instructions()
++        del _repair_dual_instructions
+ 
+ if TRITON_IMPORT_ERROR is not None and not _TRITON_OFF:
+     if DEVICE_TYPE in ("cuda", "hip") and torch.cuda.is_available():
+diff --git a/unsloth/_triton_dual_issue.py b/unsloth/_triton_dual_issue.py
+new file mode 100644
+index 0000000000..ca2be3dd96
+--- /dev/null
++++ b/unsloth/_triton_dual_issue.py
+@@ -0,0 +1,175 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Radeon gfx110x / gfx115x: a dual instruction can read an old register value, so Triton kernels crash or return wrong numbers.
++
++When the two halves of a v_dual_* instruction read different vector registers of the same parity (both even or both
++odd) in the same operand slot, the chip may not wait for a value that was written just before. Newer LLVM no longer
++forms such pairs. Here the machine code of older ones is repaired: such a pair becomes two instructions.
++UNSLOTH_TRITON_DUAL_ISSUE_FIX=0 turns this off."""
++
++import functools
++import inspect
++import os
++import re
++
++__all__ = ["affected_arch", "enabled", "install", "split_unsafe_pairs"]
++
++_PAIR = re.compile(r"^(\s*)v_dual_(\w+)\s+([^:;]*?)\s*::\s*v_dual_(\w+)\s+([^:;]*?)\s*(;.*)?$")
++_VGPR = re.compile(r"^v(\d+)$")
++# A full wait for all vector register writes: always correct, slower than a split.
++_WAIT = "s_waitcnt_depctr 0xfff"
++_E32 = {
++    "mov_b32",
++    "cndmask_b32",
++    "add_f32",
++    "sub_f32",
++    "subrev_f32",
++    "mul_f32",
++    "mul_dx9_zero_f32",
++    "max_f32",
++    "min_f32",
++    "fmac_f32",
++    "dot2acc_f32_f16",
++    "add_nc_u32",
++    "lshlrev_b32",
++    "and_b32",
++}
++_LITERAL = {"fmaak_f32", "fmamk_f32"}
++_READS_RESULT = {"fmac_f32", "dot2acc_f32_f16"}
++
++
++def enabled():
++    value = os.environ.get("UNSLOTH_TRITON_DUAL_ISSUE_FIX", "1")
++    return value.strip().lower() not in ("0", "false", "off", "no")
++
++
++def affected_arch(arch):
++    return str(arch or "").split(":", 1)[0].strip().lower().startswith(("gfx110", "gfx115"))
++
++
++def _half(name, text):
++    ops = [op.strip() for op in text.split(",")]
++    if name == "fmamk_f32":  # dst, src0, literal, vsrc1
++        slots = (ops[1], ops[3] if len(ops) > 3 else None)
++    else:
++        slots = (ops[1] if len(ops) > 1 else None, ops[2] if len(ops) > 2 else None)
++    return ops, slots
++
++
++def _register(op):
++    match = _VGPR.match(op or "")
++    return int(match.group(1)) if match else None
++
++
++def _unsafe(slots_x, slots_y):
++    for x, y in zip(slots_x, slots_y):
++        x, y = _register(x), _register(y)
++        if x is not None and y is not None and x != y and (x - y) % 2 == 0:
++            return True
++    return False
++
++
++def _single(name, text):
++    if name in _LITERAL:
++        return f"v_{name} {text}"
++    if name not in _E32:
++        return None
++    return f"v_{name}_e32 {text}" + (", vcc_lo" if name == "cndmask_b32" else "")
++
++
++def split_unsafe_pairs(asm):
++    """Returns (assembly, pairs split, pairs that got a wait instead)."""
++    if "v_dual_" not in asm:
++        return asm, 0, 0
++    lines, split, waits = asm.split("\n"), 0, 0
++    for i, line in enumerate(lines):
++        match = _PAIR.match(line) if "v_dual_" in line else None
++        if match is None:
++            continue
++        indent, name_x, text_x, name_y, text_y, _ = match.groups()
++        (ops_x, slots_x), (ops_y, slots_y) = _half(name_x, text_x), _half(name_y, text_y)
++        if not _unsafe(slots_x, slots_y):
++            continue
++        x, y = _single(name_x, text_x), _single(name_y, text_y)
++        reads_x = set(ops_x[1:]) | ({ops_x[0]} if name_x in _READS_RESULT else set())
++        reads_y = set(ops_y[1:]) | ({ops_y[0]} if name_y in _READS_RESULT else set())
++        if x is None or y is None or (ops_x[0] in reads_y and ops_y[0] in reads_x):
++            lines[i] = f"{indent}{_WAIT}\n{line}"
++            waits += 1
++        else:
++            # Both halves read the old values, so the half whose result the other one reads goes last.
++            first, last = (y, x) if ops_x[0] in reads_y else (x, y)
++            lines[i] = f"{indent}{first}\n{indent}{last}"
++            split += 1
++    return "\n".join(lines), split, waits
++
++
++def _names(code):
++    """All names a function uses, also those in its inner functions."""
++    inner = (c for c in code.co_consts if inspect.iscode(c))
++    return set(code.co_names).union(*map(_names, inner))
++
++
++def _say_not_repaired(why):
++    """One line, and only for a computer with an affected card."""
++    try:
++        import torch
++        cards = range(torch.cuda.device_count())
++        archs = [
++            getattr(torch.cuda.get_device_properties(i), "gcnArchName", "gfx110") for i in cards
++        ]
++    except Exception:
++        archs = ["gfx110"]
++    if any(map(affected_arch, archs)):
++        print(
++            f"Unsloth: Triton kernels are not protected against a fault of this Radeon card ({why}): "
++            "they may crash or return wrong numbers. Please update Unsloth or install Triton 3.6."
++        )
++
++
++def install(backend = None):
++    """Patches Triton's AMD backend. Its cache key changes too, so kernels compiled before are not reused."""
++    if not enabled():
++        return False
++    try:
++        if backend is None:
++            from triton.backends import backends
++            backend = backends["amd"].compiler
++        make, key = backend.make_amdgcn, backend.hash
++        if getattr(make, "_unsloth_dual_issue", False):
++            return True
++        known = list(inspect.signature(make).parameters)[:3] == [
++            "src",
++            "metadata",
++            "options",
++        ] and "make_amdgcn" in _names(backend.add_stages.__code__)
++    except Exception:
++        known = False
++    if not known:
++        _say_not_repaired("this Triton version builds its machine code in a new way")
++        return False
++
++    @functools.wraps(make)
++    def make_amdgcn(src, metadata, options, *args, **kwargs):
++        asm = make(src, metadata, options, *args, **kwargs)
++        if affected_arch(getattr(options, "arch", None)):
++            if isinstance(asm, str):
++                return split_unsafe_pairs(asm)[0]
++            if not said:
++                said.append(True)
++                _say_not_repaired("this Triton version returns its machine code in a new form")
++        return asm
++
++    @functools.wraps(key)
++    def hash(self):
++        value = key(self)
++        return (
++            f"{value}-dual-issue-1" if affected_arch(getattr(self.target, "arch", None)) else value
++        )
++
++    said = []
++    make_amdgcn._unsloth_dual_issue = True
++    backend.make_amdgcn = staticmethod(make_amdgcn)
++    backend.hash = hash
++    return True
+diff --git a/unsloth/kernels/hip_runtime.py b/unsloth/kernels/hip_runtime.py
+index 5fc4a9a4a8..bc02017b40 100644
+--- a/unsloth/kernels/hip_runtime.py
++++ b/unsloth/kernels/hip_runtime.py
+@@ -13,6 +13,8 @@ import threading
+ 
+ import torch
+ 
++from .._triton_dual_issue import affected_arch, enabled
++
+ __all__ = ["MATRIX_OPS", "arch", "check", "function", "library"]
+ 
+ MATRIX_OPS = r"""
+@@ -226,6 +228,9 @@ def function(kernels, key, index, name, source, defines):
+                 f"-DGFX={12 if name_of_arch.startswith('gfx12') else 11}",
+                 *(f"-D{macro}={int(value)}" for macro, value in defines.items()),
+             ]
++            if enabled() and affected_arch(name_of_arch):
++                # The chip can read an old register in a dual instruction (see _triton_dual_issue).
++                options += ["-mllvm", "-amdgpu-enable-vopd=0"]
+             data = _build(source, options)
+             module, found = ctypes.c_void_p(), ctypes.c_void_p()
+             check(
