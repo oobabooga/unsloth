@@ -1,0 +1,370 @@
+diff --git a/studio/backend/core/inference/redraws.py b/studio/backend/core/inference/redraws.py
+new file mode 100644
+index 0000000000..f7ee25e368
+--- /dev/null
++++ b/studio/backend/core/inference/redraws.py
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Output of programs that redraw a line, such as progress bars, as a terminal would leave it."""
++
++import re
++
++_MOVES = re.compile(r"(\r+|\n|\x1b\[\d*A)")
++_STYLE = re.compile(r"\x1b\[[\d;?]*[A-Za-z]")
++_WORD = re.compile(r"[^\W\d_]{4,}")
++_PROGRESS = re.compile(r"\d\s*%|(?<![\d/])\d+/\d+(?![\d/])|\[\d+:\d\d|--:--")
++
++
++def _blank(line: str) -> bool:
++    return not _STYLE.sub("", line).strip()
++
++
++def _redraws(new: str, old: str) -> bool:
++    """Only the same line with new numbers: a file may end its lines with a carriage return."""
++    if _blank(old):
++        return True
++    words = _WORD.findall(old)
++    if not words and not _PROGRESS.search(old):
++        return False
++    return _blank(new) or _WORD.findall(new) == words
++
++
++def settled(text: str) -> str:
++    rows, at, over = [""], 0, False
++    for n, piece in enumerate(_MOVES.split(text)):
++        if n % 2 == 0:
++            if not piece:
++                continue
++            if not over:
++                rows[at] += piece
++            elif _redraws(piece, rows[at]):
++                rows[at] = piece
++            else:
++                at += 1
++                rows.insert(at, piece)
++            over = False
++        elif piece[0] == "\x1b":
++            at = max(0, at - int(piece[2:-1] or 1))
++        else:
++            over = True
++            if piece == "\n":
++                at += 1
++                if at == len(rows):
++                    rows.append("")
++    return "\n".join(rows)
+diff --git a/studio/backend/core/inference/tool_tasks.py b/studio/backend/core/inference/tool_tasks.py
+index 5fe108c0a8..dc37963856 100644
+--- a/studio/backend/core/inference/tool_tasks.py
++++ b/studio/backend/core/inference/tool_tasks.py
+@@ -136,7 +136,7 @@ class ToolTask:
+                 self.ring_chars -= len(self.ring.popleft())
+         if forward is not None:
+             try:
+-                forward(text)
++                forward(text.replace("\r", "\n"))
+             except Exception:  # noqa: BLE001 - an observer must never kill the tool
+                 logger.debug("background task forward raised", exc_info = True)
+         elif self.state != "foreground":
+@@ -779,7 +779,7 @@ def _wait_for(
+                 chunk = "".join(reversed(picked))[-fresh:]
+                 streamed += len(chunk)
+                 try:
+-                    output_callback(_ANSI_RE.sub("", chunk))
++                    output_callback(_ANSI_RE.sub("", chunk).replace("\r", "\n"))
+                 except Exception:  # noqa: BLE001
+                     pass
+     return time.monotonic() - start
+diff --git a/studio/backend/core/inference/tools.py b/studio/backend/core/inference/tools.py
+index 0274450bd8..8d06f9ba31 100644
+--- a/studio/backend/core/inference/tools.py
++++ b/studio/backend/core/inference/tools.py
+@@ -25542,6 +25542,7 @@ _SED_READ = re.compile(
+     r"""\s*(sed[ \t]+-n[ \t]+(['"]?))(\d{1,12})(,(?:\d+|\$)p\2[ \t]+[^\s'"|;&<>()$`*?\\\[\]{}#!]+)\s*"""
+ )
+ 
++_OUTPUT_GAP = "\n... [output omitted] ...\n"
+ _FAILURE_LINE = re.compile(r"^(?:fail(?:ed|ure)?|error|fatal|panic)\b", re.I | re.M | re.ASCII)
+ 
+ 
+@@ -25559,6 +25560,7 @@ def _truncate(
+     task = None,
+     failed_command: bool = False,
+     file_read: "re.Match | None" = None,
++    show_end: bool = False,
+ ) -> str:
+     if limit is None:
+         limit = _tool_result_char_budget()
+@@ -25606,10 +25608,10 @@ def _truncate(
+             stub = status.group(0) + stub
+         return (stub if len(stub) < len(text) else text) + hint
+     head, on_boundary = _head_whole_lines(text, limit)
+-    preview = head
++    preview, last = head, ""
+     if failed_command and limit >= 128 and not omitted[0]:
+         prefix, boundary = _head_whole_lines(text, limit // 3)
+-        marker = "\n... [output omitted] ...\n"
++        marker = _OUTPUT_GAP
+         tail_chars = limit - len(prefix) - len(marker)
+         hidden_end = len(text) - tail_chars
+         match = _FAILURE_LINE.search(text, len(prefix), min(hidden_end, 65536))
+@@ -25621,6 +25623,13 @@ def _truncate(
+         split = prefix + marker + text[-tail_chars:]
+         if _dense_char_limit(split, cap, cost) >= len(split):
+             head, on_boundary, preview = prefix, boundary, split
++    elif show_end and file_read is None and limit >= 512:
++        end = text[-(limit // 4) :]
++        end = end[end.find("\n", 0, len(end) // 2) + 1 :]
++        prefix, boundary = _head_whole_lines(text, limit - len(end) - len(_OUTPUT_GAP))
++        split = prefix + _OUTPUT_GAP + end
++        if _dense_char_limit(split, cap, cost) >= len(split):
++            head, on_boundary, preview, last = prefix, boundary, split, end
+     if spill is None:
+         return (
+             preview
+@@ -25639,7 +25648,8 @@ def _truncate(
+         # No +1 when the head ends in a newline, or the hint skips a line.
+         shown = 0 if not head else head.count("\n") + (0 if head.endswith("\n") else 1)
+         total = text.count("\n") + 1 + omitted[1]
+-        resume = f"sed -n '{shown + 1},{shown + max(1, shown)}p' {spill}"
++        page = shown * limit // len(head) if last else shown
++        resume = f"sed -n '{shown + 1},{shown + max(1, page)}p' {spill}"
+         where = f"showing lines 1-{shown} of {total}"
+         if file_read and shown and _posix_tools_available():
+             # Counted in the file, and the saved copy not named: models mix the numbers of one with the other.
+@@ -25654,6 +25664,8 @@ def _truncate(
+         span = len(chunk.encode("utf-8", "surrogatepass"))
+         resume = f"tail -c +{offset + 1} {spill} | head -c {max(1, span)}"
+         where = f"showing the first {len(head)} chars of {size}"
++    if last:
++        where += " and the end"
+     common = (
+         f"\n\n... (truncated to {limit} chars for the model; {where}, {size} chars "
+         f"total. {_capitalise(_spill_phrase(spill, complete))}, and any files the code "
+@@ -27165,6 +27177,7 @@ def _drain_process_output(
+         try:
+             # Sized reads: a newline-free stream would otherwise arrive as one unbounded "line".
+             for line in iter(lambda: proc.stdout.readline(_DRAIN_TAIL_CHARS), ""):
++                line = line.replace("\r\n", "\n")
+                 # Counting chars against a byte cap is safe (UTF-8 bytes >= chars), so the head covers the spill.
+                 if kept <= _SPILL_MAX_BYTES:
+                     chunks.append(line)
+@@ -27183,13 +27196,16 @@ def _drain_process_output(
+                         omitted_lines += gone.count("\n")
+                 if output_callback is not None:
+                     try:
+-                        output_callback(line)
++                        output_callback(line if handoff is not None else line.replace("\r", "\n"))
+                     except Exception:  # noqa: BLE001 - observer must never kill the tool
+                         logger.debug("tool output_callback raised", exc_info = True)
+                 last_read = time.monotonic()
+         except (ValueError, OSError):
+             pass
+ 
++    if isinstance(proc.stdout, io.TextIOWrapper):
++        # Untranslated, or a redrawn line reads as many lines.
++        proc.stdout.reconfigure(newline = "")
+     reader = threading.Thread(target = _reader, daemon = True)
+     reader.start()
+     started_at = time.monotonic()
+@@ -27831,6 +27847,27 @@ def _created_file_sentinels(
+     return out
+ 
+ 
++_MIN_REDRAWN_CHARS = 1000
++
++
++def _without_redraws(
++    output: str, workdir: "str | None", scope: "str | None", omitted: "tuple[int, int]"
++) -> str:
++    if "\r" not in output:
++        return output
++    from . import redraws  # noqa: PLC0415
++
++    plain = output.replace("\r", "\n")
++    if omitted[0]:
++        return plain
++    kept = redraws.settled(output)
++    if len(plain) - len(kept) < _MIN_REDRAWN_CHARS:
++        return plain
++    spill, complete = _spill_full_output(plain, workdir, scope)
++    saved = f"; {_spill_phrase(spill, complete)}, every state on its own line" if spill else ""
++    return f"{kept.rstrip()}\n\n(Each progress bar is shown in its last state only{saved}.)"
++
++
+ def _timed_out_result(
+     output: str | None,
+     timeout: int,
+@@ -28118,6 +28155,7 @@ def _python_exec(
+         output, timed_out, omitted = _drain_process_output(
+             proc, timeout, output_callback, cancel_event, pgid = pgid, handoff = task
+         )
++        output = _without_redraws(output, spill_dir, spill_scope, omitted)
+         if shows_value and proc.returncode == 0 and not timed_out and not output.strip():
+             shown, table = _last_value(tmp_path, written)
+             output = shown or output
+@@ -28178,6 +28216,7 @@ def _python_exec(
+                 omitted = omitted,
+                 task = task,
+                 failed_command = proc.returncode != 0,
++                show_end = True,
+             )
+             if result.strip()
+             else "(no output)" + hint
+@@ -28498,6 +28537,7 @@ def _bash_exec(
+         output, timed_out, omitted = _drain_process_output(
+             proc, timeout, output_callback, cancel_event, pgid = pgid, handoff = task
+         )
++        output = _without_redraws(output, spill_dir, spill_scope, omitted)
+         if gate is not None:
+             output += gate.note()
+         if task is not None:
+@@ -28560,6 +28600,7 @@ def _bash_exec(
+                 task = task,
+                 failed_command = proc.returncode != 0 and not answer,
+                 file_read = file_read,
++                show_end = True,
+             )
+             if result.strip()
+             else "(no output)" + hint
+diff --git a/studio/backend/tests/test_cut_file_read_goes_on_in_the_file.py b/studio/backend/tests/test_cut_file_read_goes_on_in_the_file.py
+index e5330b3c20..a25fd65f6e 100644
+--- a/studio/backend/tests/test_cut_file_read_goes_on_in_the_file.py
++++ b/studio/backend/tests/test_cut_file_read_goes_on_in_the_file.py
+@@ -61,5 +61,5 @@ def test_any_other_command_goes_on_in_the_saved_output(run, command):
+ 
+ 
+ def test_a_file_with_progress_bars_goes_on_in_the_saved_output(run, tmp_path):
+-    (tmp_path / "train.log").write_bytes(b"step 1\rstep 2\rstep 3\n" * 600)
+-    assert tools._SPILL_DIR in _next(run("sed -n '1,500p' train.log"))
++    (tmp_path / "train.log").write_bytes(b"step 1\rstep 2\rstep 3\n" * 6000)
++    assert tools._SPILL_DIR in _next(run("sed -n '1,5000p' train.log"))
+diff --git a/studio/backend/tests/test_tool_output_redraws.py b/studio/backend/tests/test_tool_output_redraws.py
+new file mode 100644
+index 0000000000..73947e00f8
+--- /dev/null
++++ b/studio/backend/tests/test_tool_output_redraws.py
+@@ -0,0 +1,122 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""A result printed after a progress bar must reach the model, and nothing else may change."""
++
++import random
++import re
++import sys
++from pathlib import Path
++
++import pytest
++
++_BACKEND_ROOT = Path(__file__).resolve().parents[1]
++if str(_BACKEND_ROOT) not in sys.path:
++    sys.path.insert(0, str(_BACKEND_ROOT))
++
++from core.inference import tool_tasks, tools  # noqa: E402
++from core.inference.redraws import settled  # noqa: E402
++
++UP = "\x1b[A"
++TRAINING = """
++import sys
++print("rows: 1200")
++for i in range(401):
++    sys.stderr.write(f"\\r{i // 4:3d}%|{'#' * (i // 40):<10}| {i}/400 [00:{i // 10:02d}<00:40, 9.8it/s, loss={9 / (i + 1):.3f}]")
++sys.stderr.write("\\n")
++print("eval_loss = 0.4173")
++"""
++
++
++def _bar(name, done, total = 40):
++    return f"\r{name}: {100 * done // total:3d}%|{'█' * (done // 4):<10}| {done}/{total} [00:0{done // 10}<00:04, 9.9it/s]"
++
++
++@pytest.fixture
++def workdir(tmp_path, monkeypatch):
++    monkeypatch.setattr(tools, "_get_workdir", lambda *_: str(tmp_path))
++    return tmp_path
++
++
++def _python(code, **kwargs):
++    return tools._python_exec(code, None, 60, "redraws", disable_sandbox = True, **kwargs)
++
++
++def test_the_result_after_a_bar_is_shown_and_every_state_is_kept(workdir):
++    result = _python(TRAINING)
++    assert "eval_loss = 0.4173" in result and "400/400" in result
++    assert "rows: 1200" in result and "200/400" not in result and len(result) < 600
++    saved = workdir / re.search(r"full output saved to (\S+?), every state on its own line", result).group(1)
++    assert saved.read_text(encoding = "utf-8").count("it/s, loss=") == 401
++
++
++def test_a_failed_and_a_stopped_command_show_what_came_last(workdir):
++    failed = _python(TRAINING + "raise SystemExit('disk full')")
++    assert failed.startswith("Exit code 1:") and "eval_loss" in failed and "disk full" in failed
++    stopped = tools._python_exec(
++        TRAINING + "import time; time.sleep(60)", None, 4, "redraws", disable_sandbox = True
++    )
++    assert "eval_loss = 0.4173" in stopped and "timed out after 4 seconds" in stopped
++
++
++def test_the_live_view_still_gets_every_state(workdir):
++    seen = []
++    _python(TRAINING, output_callback = seen.append)
++    live = "".join(seen)
++    assert "\r" not in live and live.count("it/s, loss=") == 401
++
++
++def test_a_background_task_shows_the_last_state():
++    seen = []
++    task = tool_tasks.ToolTask("u", "bg-a", "python", "x", "acc", "thread", None)
++    task.forward = seen.append
++    for done in range(41):
++        task.tee(_bar("Epoch 1", done))
++    task.tee("\nsaved\n")
++    rows, total = task.tail(5, 1000)
++    assert [row[:13] for row in rows] == ["Epoch 1: 100%", "saved"] and total == 2
++    assert "\r" not in "".join(seen)
++
++
++def test_short_output_is_unchanged(workdir):
++    # Bytes: Windows adds a carriage return to every printed line end.
++    code = "import sys; sys.stdout.buffer.write(b'\\r0/2\\r1/2\\r2/2\\r\\nend\\n')"
++    assert _python(code) == "\n0/2\n1/2\n2/2\nend\n"
++
++
++def test_nested_bars_and_lines_written_between():
++    text = "".join(
++        [
++            _bar("files", 0),
++            *(f"\n{_bar('part', n)}{UP}" for n in range(41)),
++            f"\n\r{' ' * 40}\r{UP}",
++            _bar("files", 20),
++            f"\r{' ' * 40}\r{{'loss': 0.5}}\n",
++            _bar("files", 20),
++            _bar("files", 40),
++            "\neval_loss = 0.41\n",
++        ]
++    )
++    shown = [line for line in settled(text).split("\n") if line.strip()]
++    assert [line[:11] for line in shown] == ["{'loss': 0.", "files: 100%", "eval_loss ="]
++
++
++@pytest.mark.parametrize(
++    "text",
++    [
++        "name,age\rAlice,30\rRobert,31\rCharlotte,32\r",
++        "1.5,2.5\r3.5,4.5\r5.5,6.5\r",
++        "2024/01/02,3\r2024/01/03,4\r",
++        "first line\rsecond line\rthird line",
++        "Loading weights 5%\rError: out of memory\n",
++    ],
++)
++def test_lines_that_differ_are_all_kept(text):
++    assert settled(text).split() == text.split()
++
++
++def test_text_without_redraws_is_the_same():
++    draw = random.Random(3)
++    for _ in range(300):
++        text = "".join(draw.choice(["a", " ", "\n", "50%", "日本", "\x1b[31m", "word "]) for _ in range(40))
++        assert settled(text) == text
