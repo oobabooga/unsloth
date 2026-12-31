@@ -82,4 +82,7 @@ for fields in [{"assistant_masks":[0,1,1,0,0]}, {"seq_lengths":[3,2]}, {"labels"
     logs.clear()
     prepare(m,tok,[dict(input_ids=[3,4,41,3,5],**fields)])
     obs["masked"].append(sum('trainable_token_indices' in msg for msg in logs))
+logs.clear()
+prepare(m,tok,[dict(input_ids=f.ROW,labels=[-100]*6+[42,4,41])])
+obs["answer"] = [msg for msg in logs if "trainable_token_indices" in msg]
 args.out.write_text(json.dumps(obs),encoding="utf-8")
