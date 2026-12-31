@@ -1,0 +1,5 @@
+# NemoChonk 95B prompts under Windows: where the Vulkan time goes at 7K and 55K, and our ROCm package beside it (public packages, no drafter, default micro-batch)
+G = "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf"; say(G, fetch("https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/main/" + G, os.path.join(W, G))[:16])
+arm("nm_vk_ops", 0, (7500, 57000), {"GGML_VK_PERF_LOGGER": "1"}, write=False, m=G)
+for n, b in (("nm_vk", "vk"), ("nm_roc", "roc")): b in B and arm(n, 0, (7500, 31000, 57000), None, b=b, write=False, m=G)
+arm("nm_vk", 1, (7500, 57000), None, write=False, m=G)
