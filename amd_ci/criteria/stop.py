@@ -18,6 +18,8 @@ def base_shows_defect(base):
     return all(not c["warnings"] for c in base["cases"].values())
 
 def head_is_fixed(head):
+    if not any("'model.embed_tokens': [3]" in w and "'lm_head': [41, 42]" in w for w in head["kept"]):
+        return False
     if head["bias"]["15"] or not any("'embed_out': [41]" in w for w in head["bias"]["-15"]):
         return False
     return all(not c["warnings"] if c["trained"] else len(c["warnings"])==1 and c["advice"] in c["warnings"][0] for c in head["cases"].values())

@@ -55,4 +55,8 @@ for offset in (-15, 15):
     logs.clear()
     tu.fix_untrained_tokens(m, tok, [{"input_ids":ids[0].tolist()}])
     obs["bias"][str(offset)] = [msg for msg in logs if "trainable_token_indices" in msg]
+m = f._lora(f._model(False), trainable_token_indices={"embed_tokens":[3],"lm_head":[42]}).cuda()
+logs.clear()
+tu.fix_untrained_tokens(m, tok, [{"input_ids":ids[0].tolist()}])
+obs["kept"] = [msg for msg in logs if "trainable_token_indices" in msg]
 args.out.write_text(json.dumps(obs),encoding="utf-8")
