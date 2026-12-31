@@ -21,7 +21,7 @@ def gates(obs):
             (f"{name}: torch reports a CUDA NVIDIA card",
              v.get("torch_device") == "cuda" and v.get("is_rocm") is False, str(v.get("is_rocm"))),
             (f"{name}: audio.cpp runs Vulkan on a real AMD row",
-             v.get("backend") == "vulkan" and bool(rows) and "AMD" in rows[0][1].upper(), str(rows)),
+             v.get("backend") == "vulkan" and bool(rows) and any(n in rows[0][1].upper() for n in ("AMD", "RADEON")), str(rows)),
         ]
     return out
 

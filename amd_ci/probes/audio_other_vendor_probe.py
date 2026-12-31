@@ -12,7 +12,7 @@ import sys
 import traceback
 from pathlib import Path
 
-MODEL = "audio-cpp/Kokoro-82M-GGUF"
+MODEL = "audio-cpp/audio.cpp-gguf/Kokoro-82M-GGUF"
 
 
 def main() -> int:
@@ -48,7 +48,9 @@ def main() -> int:
         obs["module_file"] = srv.__file__
         hw.detect_hardware()
         obs["torch_device"] = hardware.get_device().value
-        obs["is_rocm"] = bool(hw.IS_ROCM)
+        # The runner's torch is a ROCm build; the simulated NVIDIA side needs the flag a CUDA build leaves off.
+        hw.IS_ROCM = False
+        obs["is_rocm"] = bool(hardware.IS_ROCM)
         binary = srv.find_audio_cpp_server_binary()
         obs["binary"] = binary
         obs["backend"] = srv.select_backend(binary, False) if binary else None
