@@ -1,0 +1,186 @@
+diff --git a/tests/test_glu_bf16_products_radeon.py b/tests/test_glu_bf16_products_radeon.py
+new file mode 100644
+index 0000000000..bfbd13ac34
+--- /dev/null
++++ b/tests/test_glu_bf16_products_radeon.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++"""Triton before 3.9 cuts bf16 products off on Radeon gfx11 / gfx12: SwiGLU and GEGLU multiply in fp32 and round."""
++
++import pytest
++
++pytest.importorskip("triton")
++
++from triton.backends import backends  # noqa: E402
++from triton.backends.compiler import GPUTarget  # noqa: E402
++from triton.compiler import compile as triton_compile  # noqa: E402
++from triton.compiler.compiler import ASTSource  # noqa: E402
++
++from unsloth.kernels import geglu, swiglu  # noqa: E402
++
++
++@pytest.mark.skipif("amd" not in backends, reason = "Triton has no AMD backend")
++@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
++@pytest.mark.parametrize(
++    "name",
++    [
++        "_exact_forward",
++        "_exact_backward",
++        "_approx_forward",
++        "_approx_backward",
++        "_fg",
++        "_DWf_DW_dfg",
++    ],
++)
++def test_no_product_is_cut_off(name, dtype):
++    fn = getattr(geglu if name.endswith("ward") else swiglu, name + "_kernel")
++    names = [p.name for p in fn.params if not p.is_constexpr]
++    signature = {p: "i32" if p == "n_elements" else f"*{dtype}" for p in names}
++    src = ASTSource(fn, signature, dict(BLOCK_SIZE = 1024, LONG_INDEXING = 0))
++    asm = triton_compile(src, target = GPUTarget("hip", "gfx1151", 32)).asm["amdgcn"]
++    assert "v_dot2_bf16" not in asm and "_mul_f32" in asm
+diff --git a/tests/test_glu_fp16_backward_overflow.py b/tests/test_glu_fp16_backward_overflow.py
+index 533b3a2480..3147253ab8 100644
+--- a/tests/test_glu_fp16_backward_overflow.py
++++ b/tests/test_glu_fp16_backward_overflow.py
+@@ -140,6 +140,11 @@ def test_fp16_traced_swiglu_de_is_finite():
+ @pytest.mark.parametrize("kind", list(KERNELS))
+ @pytest.mark.parametrize("shape", [(3, 1000), (8, 11008)])
+ def test_bf16_is_unchanged(kind, shape):
++    arch = str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", ""))
++    if arch.startswith(("gfx11", "gfx12")):
++        pytest.skip(
++            "the previous kernel's bf16 products may be cut off there: test_glu_bf16_products_radeon.py"
++        )
+     gen = torch.Generator(device = "cuda").manual_seed(1)
+     for scale in (1.0, 64.0):
+         DW = (torch.randn(shape, device = "cuda", generator = gen) * scale).bfloat16()
+diff --git a/unsloth/kernels/geglu.py b/unsloth/kernels/geglu.py
+index 8dbf185595..8c66de9b7c 100644
+--- a/unsloth/kernels/geglu.py
++++ b/unsloth/kernels/geglu.py
+@@ -6,6 +6,7 @@ import triton.language as tl
+ import torch
+ from .utils import (
+     calculate_settings,
++    rounded_product,
+     triton_tanh,
+     torch_gpu_device,
+ )
+@@ -40,7 +41,7 @@ def _exact_forward_kernel(
+ 
+     f_row = 0.5 * e_row * (tl.math.erf(tl.math.rsqrt(2.0) * e_row) + 1.0)
+     f_row = f_row.to(g_row.dtype)
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+ 
+     tl.store(h + offsets, h_row, mask = mask)
+ 
+@@ -94,15 +95,15 @@ def _exact_backward_kernel(
+ 
+     f_row = f_row.to(DW_row.dtype)
+     # h = f * g
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+     # df = DW * f
+-    df_row = DW_row * f_row
++    df_row = rounded_product(DW_row, f_row)
+     # dg = DW * g
+     if DW.dtype.element_ty == tl.float16:
+         # fp16: DW * g overflows where de is finite; keep dg in fp32.
+         dg_row = DW_row.to(tl.float32) * g_row.to(tl.float32)
+     else:
+-        dg_row = DW_row * g_row
++        dg_row = rounded_product(DW_row, g_row)
+ 
+     # df/de = 1/2 * (1 + erf(1/sqrt(2) * e)) + 1/sqrt(2*pi) * e * exp(-1/2 * e^2).
+     t = 0.3989422804014327
+@@ -167,7 +168,7 @@ def _approx_forward_kernel(
+ 
+     f_row = 0.5 * e_row * (triton_tanh(s * e_row * (1.0 + 0.044715 * e_row * e_row)) + 1.0)
+     f_row = f_row.to(g_row.dtype)  # Exact copy from HF
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+ 
+     tl.store(h + offsets, h_row, mask = mask)
+ 
+@@ -230,15 +231,15 @@ def _approx_backward_kernel(
+     f_row = T2 * e_row
+     f_row = f_row.to(DW_row.dtype)
+     # h = f * g
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+     # df = DW * f
+-    df_row = DW_row * f_row
++    df_row = rounded_product(DW_row, f_row)
+     # dg = DW * g
+     if DW.dtype.element_ty == tl.float16:
+         # fp16: DW * g overflows where de is finite; keep dg in fp32.
+         dg_row = DW_row.to(tl.float32) * g_row.to(tl.float32)
+     else:
+-        dg_row = DW_row * g_row
++        dg_row = rounded_product(DW_row, g_row)
+ 
+     de_row = dg_row.to(tl.float32) * df_de
+     de_row = de_row.to(DW_row.dtype)
+diff --git a/unsloth/kernels/swiglu.py b/unsloth/kernels/swiglu.py
+index abce883a7c..5a4710bcd4 100644
+--- a/unsloth/kernels/swiglu.py
++++ b/unsloth/kernels/swiglu.py
+@@ -5,7 +5,7 @@ import triton
+ import triton.language as tl
+ import torch
+ from .triton_launch import launch_eager
+-from .utils import calculate_settings, torch_gpu_device
++from .utils import calculate_settings, rounded_product, torch_gpu_device
+ 
+ NUM_INT32_ELEMENTS = 2**31
+ SAFE_INT32_BUFFER_MULTIPLIER = 4
+@@ -36,7 +36,7 @@ def _fg_kernel(
+     # f = e * sigmoid(e), h = f * g.
+     f_row = e_row * tl.sigmoid(e_row)
+     f_row = f_row.to(g_row.dtype)  # Exact copy from HF
+-    h_row = f_row * g_row
++    h_row = rounded_product(f_row, g_row)
+ 
+     tl.store(h + offsets, h_row, mask = mask)
+ 
+@@ -89,13 +89,13 @@ def _DWf_DW_dfg_kernel(
+     se_row = tl.sigmoid(e_row)
+     f_row = se_row * e_row
+     f_row = f_row.to(DW_row.dtype)
+-    h_row = f_row * g_row
+-    df_row = DW_row * f_row
++    h_row = rounded_product(f_row, g_row)
++    df_row = rounded_product(DW_row, f_row)
+     if DW.dtype.element_ty == tl.float16:
+         # fp16: DW * g overflows where de is finite; keep dg in fp32.
+         dg_row = DW_row.to(tl.float32) * g_row.to(tl.float32)
+     else:
+-        dg_row = DW_row * g_row
++        dg_row = rounded_product(DW_row, g_row)
+     de_row = dg_row.to(tl.float32) * se_row * (1.0 + e_row * (1.0 - se_row))
+     de_row = de_row.to(DW_row.dtype)
+ 
+diff --git a/unsloth/kernels/utils.py b/unsloth/kernels/utils.py
+index 8b7ed225d2..063e8cdfc4 100644
+--- a/unsloth/kernels/utils.py
++++ b/unsloth/kernels/utils.py
+@@ -86,6 +86,16 @@ else:
+         return x.to(dtype)
+ 
+ 
++@triton.jit
++def rounded_product(a, b):
++    """a * b. On Radeon gfx11 / gfx12 Triton before 3.9 cuts a bf16 product off instead of rounding it; fp32 does not."""
++    if a.dtype == tl.bfloat16 and b.dtype == tl.bfloat16:
++        product = (a.to(tl.float32) * b.to(tl.float32)).to(tl.bfloat16)
++    else:
++        product = a * b
++    return product
++
++
+ _assume_constant_result = getattr(torch.compiler, "assume_constant_result", None) or getattr(
+     torch._dynamo, "assume_constant_result", lambda fn: fn
+ )
