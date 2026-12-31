@@ -42,4 +42,17 @@ for tied in (True, False):
         prob = model(input_ids=ids).logits.softmax(-1)[0,-2,f.END].item()
         obs["cases"][str((tied,trained))] = dict(same=same,trained=trained,prob=prob,metrics=metrics,
             advice=str(advice),warnings=[m for m in logs if "trainable_token_indices" in m])
+obs["bias"] = {}
+for offset in (-15, 15):
+    m = f._model(tied=False)
+    m.embed_out = m.lm_head
+    del m.lm_head
+    m.get_output_embeddings = lambda: m.embed_out
+    bias = torch.zeros(f.VOCAB)
+    bias[f.END] = offset
+    m.embed_out.bias = torch.nn.Parameter(bias)
+    m = f._lora(m).cuda()
+    logs.clear()
+    tu.fix_untrained_tokens(m, tok, [{"input_ids":ids[0].tolist()}])
+    obs["bias"][str(offset)] = [msg for msg in logs if "trainable_token_indices" in msg]
 args.out.write_text(json.dumps(obs),encoding="utf-8")
