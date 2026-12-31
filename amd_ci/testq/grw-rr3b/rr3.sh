@@ -1,0 +1,7 @@
+# gfx1151: the tests of the rounded bf16 products, the RoPE kernels and the gemv gate after the last test changes
+set -u; here=$(cd "$(dirname "$0")" && pwd); out=${TESTQ_OUT:-$PWD/out}; mkdir -p $out; M=$(mktemp -d); export HF_HUB_OFFLINE=1 TRITON_CACHE_DIR=$M/tri TORCHINDUCTOR_CACHE_DIR=$M/ind
+CORE=$(python -c "import importlib.util as u, os; print(os.path.dirname(os.path.dirname(u.find_spec('unsloth').origin)))"); echo "CORE $CORE"; cd $M
+mkdir -p $M/pyt; tar xzf $here/pytest.tgz -C $M/pyt; tar xzf $here/slog.tgz -C $M/pyt; export PYTHONPATH=$M/pyt:$here:${PYTHONPATH:-}; python -u $here/mul.py 2>&1 | grep -E '^MUL|Error'
+cp $here/new_gemv.py $CORE/tests/test_new_gemv.py; cd $CORE/tests; timeout 500 python -m pytest -q -o addopts= -p no:cacheprovider test_decode_fused_rope.py test_qk_norm_rope.py test_rope_bf16_fma.py test_triton_dual_issue.py test_radeon_dual_issue_gpu.py test_new_gemv.py $(ls test_rms*norm*.py | head -6) > $out/tests.log 2>&1 < /dev/null; echo "== tests rc $? $(tail -1 $out/tests.log | cut -c1-200)"; grep -E '^FAILED|^ERROR' $out/tests.log | cut -c1-230 | head -40; rm -f $CORE/tests/test_new_gemv.py
+cd $CORE/studio/backend/tests; UNSLOTH_IS_PRESENT=1 PYTHONPATH=$CORE/studio/backend:$PYTHONPATH timeout 300 python -m pytest -q -o addopts= -p no:cacheprovider --noconftest test_triton_guard_radeon_repair.py > $out/studio.log 2>&1 < /dev/null; echo "== studio rc $? $(tail -1 $out/studio.log | cut -c1-200)"; grep -E '^FAILED|^ERROR' $out/studio.log | cut -c1-230
+echo RR3DONE; exit 0
