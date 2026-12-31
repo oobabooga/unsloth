@@ -1,0 +1,171 @@
+diff --git a/unsloth/kernels/nf4_experts_cuda.py b/unsloth/kernels/nf4_experts_cuda.py
+index 3b22035c00..b50c83ae08 100644
+--- a/unsloth/kernels/nf4_experts_cuda.py
++++ b/unsloth/kernels/nf4_experts_cuda.py
+@@ -22,6 +22,7 @@ _ENV = os.environ.get(
+ _CARDS = {86, 89, 120}
+ _KINDS = {torch.float32: 1, torch.bfloat16: 2, torch.float16: 3}
+ _TURN = 8_000, 10_000  # down, gate and up
++READS_SPOTS = True  # tb["stacked"] == 2, which an older unsloth takes for one stack
+ _FAILED = []
+ _KERNELS = {}
+ _READY = {}
+@@ -69,6 +70,11 @@ _BODY = r"""
+ // S slots (token, expert) share a block when they route to the same expert, so its weights are read once. The block of the
+ // first such slot works, the others end at once. A lane owns 16 of K and one row of each of WN groups of 8 rows of N.
+ struct Bits { u32 v[16]; };
++#if STACKED == 2
++#define PLACE(e) (spots[e] * 16)   // the codes of an expert may lie anywhere, its scales are in one stack
++#else
++#define PLACE(e) 0
++#endif
+ 
+ __device__ __forceinline__ float value(const void* p, size_t i, int kind) {
+   if (kind == 1) return ((const float*)p)[i];
+@@ -102,7 +108,7 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_experts(
+     const void* __restrict__ X, const long long* __restrict__ idx, const u8* __restrict__ W, const void* __restrict__ absmax,
+     const void* __restrict__ code2, const void* __restrict__ absmax2, const float* __restrict__ offsets,
+     const float* __restrict__ levels, const void* __restrict__ bias, const void* __restrict__ B, const float* __restrict__ H,
+-    const void* __restrict__ rw, float* __restrict__ Y,
++    const void* __restrict__ rw, float* __restrict__ Y, const long long* __restrict__ spots,
+     float scale, float alpha, float limit, long long be, long long bn, long long br, long long rw_step,
+     int P, int N, int K, int top_k, int R, int bias_kind, int lora_kind, int rw_kind) {
+   __shared__ float2 lut[256];
+@@ -124,7 +130,7 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_experts(
+ #endif
+   const long long e = idx[me];
+ #if STACKED
+-  const u8* w8 = W + (size_t)e * N * (K / 2);
++  const u8* w8 = W + (long long)e * N * (K / 2) + PLACE(e);
+   const size_t block0 = (size_t)e * N * (K / 64);
+   const void *am = absmax, *am2 = absmax2, *c2 = code2;
+ #else
+@@ -268,7 +274,7 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_experts_token(
+     const float* __restrict__ X, const long long* __restrict__ idx, const u8* __restrict__ W, const void* __restrict__ absmax,
+     const float* __restrict__ code2, const float* __restrict__ absmax2, const float* __restrict__ offsets,
+     const float* __restrict__ levels, const void* __restrict__ bias, const void* __restrict__ B, const float* __restrict__ H,
+-    const void* __restrict__ rw, u16* __restrict__ Y,
++    const void* __restrict__ rw, u16* __restrict__ Y, const long long* __restrict__ spots,
+     float scale, float alpha, float limit, long long be, long long bn, long long br, long long rw_step,
+     int P, int N, int K, int top_k, int R, int bias_kind, int lora_kind, int rw_kind) {
+   __shared__ float2 lut[256];
+@@ -299,7 +305,7 @@ extern "C" __global__ void __launch_bounds__(SPLIT * 32) nf4_experts_token(
+ #pragma unroll
+       for (int n = 0; n < WN; n++) {
+         const size_t block = ((size_t)e * N + min(first + 8 * n + g, N - 1)) * units + u;
+-        const uint2 w = *(const uint2*)(W + block * 32 + 8 * t);
++        const uint2 w = *(const uint2*)(W + (long long)block * 32 + PLACE(e) + 8 * t);
+         float sum = 0.0f;
+ #pragma unroll
+         for (int j = 0; j < 8; j++) {
+@@ -379,7 +385,7 @@ class _Arguments:
+                 C.launch_failed(code, self.launch, arguments)
+ 
+ 
+-_MAIN = [ctypes.c_void_p] * 13 + [ctypes.c_float] * 3 + [ctypes.c_longlong] * 4 + [ctypes.c_int] * 8
++_MAIN = [ctypes.c_void_p] * 14 + [ctypes.c_float] * 3 + [ctypes.c_longlong] * 4 + [ctypes.c_int] * 8
+ _SUM = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 4
+ 
+ 
+@@ -491,7 +497,7 @@ def _run(
+     dense_rw,
+     config,
+ ):
+-    P, N, K, stacked = idx.numel(), tb["N"], tb["K"], tb.get("stacked", False)
++    P, N, K, stacked = idx.numel(), tb["N"], tb["K"], int(tb.get("stacked", 0))
+     if gate and x.dtype not in (torch.bfloat16, torch.float16):
+         return False
+     index, tokens = x.device.index, P // top_k
+@@ -544,6 +550,7 @@ def _run(
+                 H,
+                 rw,
+                 slots,
++                tb.get("spots"),
+             ),
+         ),
+         scale,
+diff --git a/unsloth/models/_decode_promote.py b/unsloth/models/_decode_promote.py
+index 6e2ca61d42..ec6ced1df4 100644
+--- a/unsloth/models/_decode_promote.py
++++ b/unsloth/models/_decode_promote.py
+@@ -342,6 +342,7 @@ def _promote(
+     device,
+     need,
+     lift_need = None,
++    lend = False,
+ ):
+     """`lift` may leave only `lift_need` free: before_cache_growth gives layers back when the KV cache grows."""
+     lift_need = need if lift_need is None else min(need, lift_need)
+@@ -378,7 +379,7 @@ def _promote(
+             _demote_on_train(model)
+             _print_host_once(swapper, host, host_bytes, lift_need)
+             return 0, 0, time.perf_counter() - start
+-    layers = _lift_experts(swapper, {device: budget})
++    layers = _lift_experts(swapper, {device: budget}, lend)
+     if layers:
+         _demote_on_train(model)
+         _print_experts_once(swapper, layers)
+@@ -446,9 +447,23 @@ def _expert_cache_on():
+     return sys.platform.startswith("linux") and getattr(torch.version, "hip", None) is None
+ 
+ 
+-def _lift_experts(swapper, budgets):
++def _lift_experts(
++    swapper,
++    budgets,
++    lend = False,
++):
+     lift = getattr(swapper, "lift_experts", None)
+-    return lift(budgets) if lift is not None and _expert_cache_on() else 0
++    if lift is None or not _expert_cache_on():
++        return 0
++    if lend and "lend" in inspect.signature(lift).parameters:
++        return lift(budgets, lend = True)
++    return lift(budgets)
++
++
++def _borrows(rows, new_tokens):
++    """Whether a generate is long enough for the expert cache to also take the memory of layers that stay on the card:
++    their experts are copied back at its end. One or two rows route to few experts, which fit without it."""
++    return rows >= 3 and new_tokens >= 64
+ 
+ 
+ def _park_for_expert_cache(swapper, experts, rows, new_tokens):
+@@ -653,6 +668,8 @@ def generate_with_decode_promote(generate, for_training = None):
+             demote_for_training(self)
+             return generate(self, *args, **kwargs)
+         rows = _rows(self, kwargs, batch)
++        if getattr(swapper, "lent_ram_is_needed", bool)():
++            demote_for_training(self)  # gives the RAM back
+         key = (rows, _bucket(prompt_len))
+         working = _working_set(self, key, _floor_bytes(swapper))
+         # A disk tier keeps its estimate: its layers cannot come back during a generate.
+@@ -669,7 +686,8 @@ def generate_with_decode_promote(generate, for_training = None):
+         swapper.__dict__[_CALL] = (working, kept_rows + all_rows)
+         if _caches_experts(swapper):
+             swapper._experts.prepare(rows * prompt_len)
+-        moved, nbytes, seconds = _promote(self, swapper, device, need, lift_need)
++        lend = _borrows(rows, new_tokens)
++        moved, nbytes, seconds = _promote(self, swapper, device, need, lift_need, lend)
+         returned = swapper.__dict__.get(_RETURN) or {}
+         if "began" in returned:
+             returned["cost"] = time.perf_counter() - returned.pop("began")
+@@ -683,6 +701,8 @@ def generate_with_decode_promote(generate, for_training = None):
+                 "back to disk when training resumes. UNSLOTH_DECODE_PROMOTE = 0 turns this off."
+             )
+         experts = getattr(swapper, "_experts", None)
++        if hasattr(experts, "lending"):
++            experts.lending(lend)
+         if experts is not None:
+             experts.spare = _expert_cache_room(
+                 self, rows, prompt_len, new_tokens, _floor_bytes(swapper)
+@@ -726,6 +746,9 @@ def generate_with_decode_promote(generate, for_training = None):
+             out_of_memory = True
+         finally:
+             hook.remove()
++            if lend and not out_of_memory and hasattr(experts, "rest"):
++                with torch.inference_mode(False):
++                    experts.rest()
+         if out_of_memory:
+             # Outside the handler: its traceback keeps the failed call's frames alive.
+             demote_for_training(self)
