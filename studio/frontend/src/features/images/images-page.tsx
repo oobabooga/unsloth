@@ -208,6 +208,7 @@ import {
   TRAIN_TOOL,
   useTrainBlocked,
   useTrainNeedsPyTorch,
+  useTrainUnchecked,
   PanelCount,
   PanelField,
   PanelGroup,
@@ -1968,8 +1969,9 @@ export function ImagesPage({
   const [snapback, setSnapback, showSnapback] = usePersistedToggle("unsloth_images_snapback");
   const { rootStyle: railRootStyle } = useMediaRailWidth("images");
   const [quant, setQuant] = useState<string | null>(galleryCache.quant);
-  const trainBlocked = useTrainBlocked();
-  const needsPyTorch = useTrainNeedsPyTorch();
+  const trainBlocked = useTrainBlocked("images");
+  const needsPyTorch = useTrainNeedsPyTorch("images");
+  const trainUnchecked = useTrainUnchecked();
   const [prompts, setPrompts] = useState<Record<WorkflowId, string>>(() =>
     Object.fromEntries(
       WORKFLOW_TABS.map(({ id }) => [id, readLastPrompt(`images:${id}`)]),
@@ -7709,11 +7711,12 @@ export function ImagesPage({
   };
   const tools = {
     label: "Tools",
+    page: "/images" as const,
     tools: toolList,
     value: workflow,
     onPick: pickTool,
     fix: { label: "Select model", onClick: () => setSelectorOpen(true) },
-    apart: { ...TRAIN_TOOL, blocked: trainBlocked, needsPyTorch, onOpen: () => setPageMode("train") },
+    apart: { ...TRAIN_TOOL, blocked: trainBlocked, needsPyTorch, unchecked: trainUnchecked, onOpen: () => setPageMode("train") },
   };
   const workOn = (dataUrl: string, galleryId?: string) => {
     handleInitChange(dataUrl, galleryId);
