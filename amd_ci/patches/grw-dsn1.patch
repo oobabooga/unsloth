@@ -1,0 +1,307 @@
+diff --git a/tests/test_block_compile.py b/tests/test_block_compile.py
+index db62d72d63..6ec86e3011 100644
+--- a/tests/test_block_compile.py
++++ b/tests/test_block_compile.py
+@@ -1120,6 +1120,50 @@ def test_recompile_limit_reached_mid_step_keeps_the_recompute_on_the_forward_gra
+     assert len(graphs) == 2
+ 
+ 
++def test_the_pieces_of_a_split_block_compile_once_for_all_sizes(monkeypatch):
++    M = _load()
++    real_compile, graphs = torch.compile, []
++
++    def backend(gm, inputs):
++        graphs.append(gm)
++        return gm.forward
++
++    def compile(fn, **kwargs):
++        kept = {k: v for k, v in kwargs.items() if k in ("isolate_recompiles", "recompile_limit")}
++        return real_compile(fn, backend = backend, **kept)
++
++    monkeypatch.setattr(torch, "compile", compile)
++
++    @torch.compiler.disable
++    def mixer(x):
++        return x.cumsum(dim = 1)
++
++    class SplitDecoderLayer(torch.nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.up = torch.nn.Linear(8, 8)
++            self.down = torch.nn.Linear(8, 8)
++
++        def forward(self, hidden_states):
++            carried = torch.tanh(self.up(hidden_states))
++            mixed = mixer(carried) * carried
++            return hidden_states + self.down(mixer(mixed.flatten(0, 1)).view_as(mixed))
++
++    original = SplitDecoderLayer.forward
++    torch._dynamo.reset()
++    M._wrap(SplitDecoderLayer, {})
++    layer = SplitDecoderLayer().train()
++    try:
++        built = []
++        for batch, length in ((4, 5), (4, 7), (3, 9)):
++            x = torch.randn(batch, length, 8, requires_grad = True)
++            torch.testing.assert_close(layer(x), original(layer, x))
++            built.append(len(graphs))
++        assert built[0] >= 3 and built == built[:1] * 3
++    finally:
++        torch._dynamo.reset()
++
++
+ def test_recompile_limit_in_a_frame_inside_the_block_is_counted(capsys):
+     M = _load()
+     M.reset_block_compile_stats()
+diff --git a/tests/test_prefix_grouper_delta_rule_configs.py b/tests/test_prefix_grouper_delta_rule_configs.py
+new file mode 100644
+index 0000000000..355d33c05e
+--- /dev/null
++++ b/tests/test_prefix_grouper_delta_rule_configs.py
+@@ -0,0 +1,87 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import importlib.util
++import os
++import pathlib
++import sys
++import types
++
++import pytest
++import torch
++
++os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
++
++triton = pytest.importorskip("triton")
++import unsloth  # noqa: E402, F401
++from unsloth.utils.prefix_grouper_hf import use_fla_autotuner  # noqa: E402
++
++
++def _kernel_module():
++    module = types.ModuleType("tree_gated_delta_rule")
++    source = """
++import triton
++import triton.language as tl
++
++@triton.autotune(
++    configs = [triton.Config({}, num_warps = w, num_stages = s) for w in (2, 4, 8) for s in (2, 3, 4)],
++    key = ["K", "V"],
++)
++@triton.jit
++def recompute_w_u_fwd_kernel(x, K: tl.constexpr, V: tl.constexpr):
++    pass
++
++@triton.jit
++def not_tuned(x):
++    pass
++"""
++    # Triton reads a kernel's source from its file.
++    return module, source
++
++
++@pytest.fixture
++def kernels(tmp_path):
++    module, source = _kernel_module()
++    path = tmp_path / "tree_gated_delta_rule.py"
++    path.write_text(source)
++    exec(compile(source, str(path), "exec"), module.__dict__)
++    return module
++
++
++@pytest.fixture
++def fla_cache(monkeypatch):
++    import unsloth_zoo
++
++    path = pathlib.Path(unsloth_zoo.__file__).parent / "_vendored/fla/ops/utils/cache.py"
++    spec = importlib.util.spec_from_file_location("fla.ops.utils.cache", path)
++    cache = importlib.util.module_from_spec(spec)
++    for name in ("fla", "fla.ops", "fla.ops.utils"):
++        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
++    monkeypatch.setitem(sys.modules, "fla.ops.utils.cache", cache)
++    spec.loader.exec_module(cache)
++    return cache
++
++
++@pytest.mark.skipif(torch.version.hip is not None, reason = "the measured configs are NVIDIA's")
++def test_trl_delta_rule_kernels_compile_the_measured_config(kernels, fla_cache, monkeypatch):
++    monkeypatch.delenv("UNSLOTH_FLA_AUTOTUNE_PRUNE", raising = False)
++    monkeypatch.delenv("UNSLOTH_FLA_FULL_AUTOTUNE", raising = False)
++    if not hasattr(fla_cache, "_measured_pick"):
++        pytest.skip("this unsloth_zoo has no measured configs")
++    monkeypatch.setattr(fla_cache, "_operand_device", lambda *a: torch.device("cuda", 0))
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: (8, 6))
++    tuner, plain = kernels.recompute_w_u_fwd_kernel, kernels.not_tuned
++    assert use_fla_autotuner(use_fla_autotuner(kernels)) is kernels
++    assert type(tuner) is fla_cache.CachedAutotuner and kernels.not_tuned is plain
++    tuner.nargs = {}
++    for width, configs in ((128, 1), (64, 9)):
++        kept = tuner.prune_configs({"K": width, "V": width})
++        assert len(kept) == configs
++    assert (tuner.prune_configs({"K": 128, "V": 128})[0].num_warps, len(tuner.configs)) == (4, 9)
++
++
++def test_without_fla_trl_tunes_as_before(kernels, monkeypatch):
++    monkeypatch.setitem(sys.modules, "fla", None)
++    kind = type(kernels.recompute_w_u_fwd_kernel)
++    assert use_fla_autotuner(kernels) is kernels
++    assert type(kernels.recompute_w_u_fwd_kernel) is kind
+diff --git a/unsloth/models/_block_compile.py b/unsloth/models/_block_compile.py
+index 183a7e43d1..840cf6ae41 100644
+--- a/unsloth/models/_block_compile.py
++++ b/unsloth/models/_block_compile.py
+@@ -227,6 +227,8 @@ def _note_recompile_limit(
+ 
+ 
+ _RUNNING_BLOCK = [None]
++# (batch, sequence length) of the block that runs.
++_RUNNING_SIZE = [None]
+ 
+ # Block: codes at the recompile limit. A checkpoint recompute must run each piece the way its forward ran.
+ _FULL_BLOCKS = {}
+@@ -325,6 +327,29 @@ def _forward_ran_compiled(piece):
+     return False
+ 
+ 
++def _mark_piece_dynamic(frame):
++    """A graph break splits a block, and Dynamo compiles each later piece for the first size, then for all.
++
++    Its inputs come out of graphs or eager calls without the marks of the block's own inputs. Runs only when a piece
++    is about to compile."""
++    if _RUNNING_SIZE[0] is None:
++        return
++    try:
++        batch, seq_len = _RUNNING_SIZE[0]
++        named = dict(frame.f_locals)
++        inputs = list(named.values())
++        _mark_seq_dynamic(seq_len, inputs, batch)
++        if _DYNAMIC_BATCH and batch > 1:
++            _mark_batch_dynamic(batch, inputs)
++        _mark_batch_dynamic(
++            batch * seq_len, inputs
++        )  # experts and MLPs work on [batch * length, width]
++        for kwargs in (named, *(v for v in inputs if type(v) is dict)):
++            _mark_packed_dynamic(kwargs, seq_len)
++    except Exception:
++        pass  # the piece compiles as before
++
++
+ def _refuse_at_limit():
+     """At the limit, run one frame and all it calls stock, once; Dynamo's own refusal is final for the code."""
+     try:
+@@ -354,6 +379,7 @@ def _refuse_at_limit():
+ 
+             def at_limit(frame, *args, **kwargs):
+                 if not refused(frame):
++                    _mark_piece_dynamic(frame)
+                     result = callback(frame, *args, **kwargs)
+                     # Compiled, or a frame Dynamo runs stock for a reason of its own, or the first one at the limit.
+                     if result.guarded_code is not None or not refused(frame):
+@@ -7367,8 +7393,10 @@ def _wrap(
+         inline_flag[0] = True
+         _IN_BLOCK[0] = mode
+         _IN_COMPILED_REGION[0] = True
+-        running = _RUNNING_BLOCK[0]
++        running = _RUNNING_BLOCK[0], _RUNNING_SIZE[0]
+         _RUNNING_BLOCK[0] = cls.__name__
++        sized = hidden_states.dim() == 3 and hidden_states.shape[1] > 1
++        _RUNNING_SIZE[0] = tuple(hidden_states.shape[:2]) if sized else None
+         packed_module = sys.modules.get(_PACKED_MODULE)
+         packed = getattr(packed_module, "IN_COMPILED_BLOCK", _NO_PACKED)
+         packed_previous = packed[0]
+@@ -7519,7 +7547,7 @@ def _wrap(
+             inline_flag[0] = previous
+             _IN_BLOCK[0] = _OFF
+             _IN_COMPILED_REGION[0] = False
+-            _RUNNING_BLOCK[0] = running
++            _RUNNING_BLOCK[0], _RUNNING_SIZE[0] = running
+             packed[0] = packed_previous
+ 
+     def _graphs_run(self, hidden_states, args, kwargs):
+diff --git a/unsloth/models/rl.py b/unsloth/models/rl.py
+index 31512b3544..b4e70713b6 100644
+--- a/unsloth/models/rl.py
++++ b/unsloth/models/rl.py
+@@ -7683,6 +7683,8 @@ def _unsloth_patch_tree_gdn(original):
+             return False
+         if not plan:
+             return stock
++        from ..utils.prefix_grouper_hf import use_fla_autotuner
++
+         # TRL >= 1.18 trl.kernels; TRL 1.17 next to its packing module.
+         errors = []
+         for name in (
+@@ -7690,7 +7692,7 @@ def _unsloth_patch_tree_gdn(original):
+             original.__module__.rsplit(".", 1)[0] + ".tree_gated_delta_rule",
+         ):
+             try:
+-                kernels = importlib.import_module(name)
++                kernels = use_fla_autotuner(importlib.import_module(name))
+                 tree_conv = kernels.tree_causal_conv1d
+                 tree_chunk = kernels.tree_chunk_gated_delta_rule
+                 break
+@@ -7772,15 +7774,18 @@ def _unsloth_patch_tree_recurrent(original):
+             return False
+         if not plan:
+             return stock
++        from ..utils.prefix_grouper_hf import use_fla_autotuner
++
+         package = original.__module__.rsplit(".", 1)[0]
+         errors, tree_ops = [], {}
+         for name in dict.fromkeys(name for _, family in plan for name in family):
+             module_name, attr = _TREE_RECURRENT_OPS[name]
+             for prefix in ("trl.kernels", package):
+                 try:
+-                    tree_ops[name] = getattr(
+-                        importlib.import_module(f"{prefix}.{module_name}"), attr
+-                    )
++                    kernels = importlib.import_module(f"{prefix}.{module_name}")
++                    if module_name == "tree_gated_delta_rule":
++                        use_fla_autotuner(kernels)
++                    tree_ops[name] = getattr(kernels, attr)
+                     break
+                 except Exception as error:
+                     errors.append(f"{prefix}.{module_name}.{attr}: {error}")
+diff --git a/unsloth/utils/prefix_grouper_hf.py b/unsloth/utils/prefix_grouper_hf.py
+index 3fe1415857..dd60858485 100644
+--- a/unsloth/utils/prefix_grouper_hf.py
++++ b/unsloth/utils/prefix_grouper_hf.py
+@@ -488,21 +488,38 @@ def torch_tree_chunk_gated_delta_rule(
+     return torch.cat(outs, dim = 1), None
+ 
+ 
++def use_fla_autotuner(kernels):
++    """TRL's gated delta kernels are fla's: under fla's autotuner they take its measured configs, not compile all."""
++    try:
++        from fla.ops.utils.cache import CachedAutotuner
++        plain = CachedAutotuner.__base__
++        for tuner in vars(kernels).values():
++            if type(tuner) is plain and hasattr(tuner, "keys"):
++                tuner.kernel_name = tuner.fn.fn.__name__
++                tuner.__class__ = CachedAutotuner
++    except Exception:
++        pass  # TRL's own autotune
++    return kernels
++
++
+ @functools.lru_cache(maxsize = None)
+ def _trl_tree_ops():
+     try:
+         import inspect
+ 
++        from trl.kernels import tree_gated_delta_rule
+         from trl.kernels.tree_gated_delta_rule import (
+             tree_causal_conv1d,
+             tree_chunk_gated_delta_rule,
+         )
++
+         first = [
+             next(iter(inspect.signature(f).parameters))
+             for f in (tree_causal_conv1d, tree_chunk_gated_delta_rule)
+         ]
+     except Exception:
+         return None
++    use_fla_autotuner(tree_gated_delta_rule)
+     # TRL < 1.19 takes (hidden_states, ..., tree, conv), not the stock op first: use the torch tree there.
+     if first != ["conv", "chunk"]:
+         return None
