@@ -500,7 +500,7 @@ def launch(arm, out, rnd, P, scens, rows_f):
                     if c is not None:
                         row['cached_tokens'] = c
                         print('CACHED PROMPT', arm['name'], s, c, 'of', row['n_prompt'], 'tokens: this cell is void', flush=True)
-                    rows_f.write(json.dumps(dict(base, status='ok' if c is None else 'cached_prompt', scen=s, load_s=round(load_s, 1), **row)) + '\n')
+                    rows_f.write(json.dumps(dict(base, status='empty_reply' if not row.get('n') else 'ok' if c is None else 'cached_prompt', scen=s, load_s=round(load_s, 1), **row)) + '\n')
                     rows_f.flush()
                 if (row.get('wall') or 0) > float(os.environ.get('QB_GIVEUP') or 1000000000.0):
                     rows_f.write(json.dumps(dict(base, status='gave_up', scen=s, wall=row['wall'])) + '\n')

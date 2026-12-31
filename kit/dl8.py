@@ -8,7 +8,7 @@ GOT = [0]
 PS = 1 << 28
 def log(*a):
     with L:
-        open(LG + '/dl8.log', 'a').write(time.strftime('[%T] ', time.gmtime()) + ' '.join(map(str, a)) + '\n')
+        open(LG + '/dl8.log', 'a').write(time.strftime('[%H:%M:%S] ', time.gmtime()) + ' '.join(map(str, a)) + '\n')
 def sha(p):
     h = hashlib.sha256()
     with open(p, 'rb') as f:

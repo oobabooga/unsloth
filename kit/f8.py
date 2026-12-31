@@ -15,10 +15,24 @@ EX = {'chat_template_kwargs': {'enable_thinking': False}}
 MOE = {'q4', 'g26', 'ink', 'nemo', 'qn', 'ds'}
 SIDE = {'q4': (None, 'draft-mtp', '2'), 'mg': ('dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf', 'draft-dflash', '3'), 'ink': ('dspark-Inkling-2-Mini-Q8_0.gguf', 'draft-dspark', '2'), 'g26': ('mtp-gemma-4-26B-A4B-it.gguf', 'draft-mtp', '3'), 'e2b': ('mtp-gemma-4-E2B-it.gguf', 'draft-mtp', '3'), 'nemo': ('mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf', 'draft-mtp', '2'), 'qn': ('mtp-Qwen3.8-Flash-Next-Q8_0.gguf', 'draft-mtp', '2'), 'ds': ('dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf', 'draft-dspark', '2')}
 ENVKEEP = re.compile('^(GGML|LLAMA|GGUF|HSA|HIP|ROCR|ROCBLAS|HIPBLASLT|AMD|GPU_|RADV|MESA|CUDA_)')
+PY, EXE = (F8 + '/venv_cap/bin/python', '')
+LIB = lambda b, e: dict(e, LD_LIBRARY_PATH=F8 + '/bins/' + b)
+SLD = SH + '/.local/state/strata/launch'
+def sterm():
+    t = sorted(glob.glob(SH + '/.local/share/strata/terminal/0.1.*'))[-1]
+    return (t, t + '/python/bin/python3.12')
+def wipe_chats():
+    return ['sh', '-c', 'rm -rf %s/.local/state/strata/conversations' % SH]
+def senv():
+    return dict(HOME=SH)
+def ram():
+    return int(open('/proc/meminfo').read().split()[1]) * 1024
+def read_files(f):
+    subprocess.run(['cat', *f], stdout=subprocess.DEVNULL)
 class Later(Exception):
     pass
 def log(*a):
-    print(time.strftime('[%T]', time.gmtime()), *a, flush=True)
+    print(time.strftime('[%H:%M:%S]', time.gmtime()), *a, flush=True)
 def J(p, d=None):
     return json.load(open(p)) if os.path.exists(p) else d
 def dump(p, x):
@@ -51,7 +65,7 @@ def cap(m, sfx='', extra=(), b='u', senv=None):
     need(150, 'Studio plan')
     out = O + '/cap/%s%s_%s.json' % (m, sfx, com[:8])
     os.makedirs(O + '/cap', exist_ok=True)
-    env = dict(os.environ, LD_LIBRARY_PATH=F8 + '/bins/' + b, **senv or {})
+    env = LIB(b, dict(os.environ, **senv or {}))
     try:
         qa, qb = open('/sys/fs/cgroup/cpu.max').read().split()
         phys = cores()
@@ -61,7 +75,7 @@ def cap(m, sfx='', extra=(), b='u', senv=None):
     except (OSError, ValueError):
         pass
     with open(out[:-5] + '.log', 'w') as f:
-        subprocess.run([F8 + '/venv_cap/bin/python', H + '/studio_argv_real.py', '--studio', F8 + '/unsloth/studio/backend', '--fakebin', F8 + '/bins/%s/llama-server' % b, '--model', MD + '/%s/%s' % (m, FJ[m]['main']), '--ctx', '0', '--label', m + sfx, '--out-json', out, *extra], stdout=f, stderr=subprocess.STDOUT, timeout=1200, env=env)
+        subprocess.run([PY, '-X', 'utf8', H + '/studio_argv_real.py', '--studio', F8 + '/unsloth/studio/backend', '--fakebin', F8 + '/bins/%s/llama-server' % b + EXE, '--model', MD + '/%s/%s' % (m, FJ[m]['main']), '--ctx', '0', '--label', m + sfx, '--out-json', out, *extra], stdout=f, stderr=subprocess.STDOUT, timeout=1200, env=env)
     r = J(out, {})
     if not r.get('argv'):
         log('NO PLAN FROM STUDIO', m, str(r.get('err'))[:300], open(out[:-5] + '.log').read()[-300:])
@@ -162,7 +176,7 @@ def lcand(m):
 def llama(name, b, m, argv, env=None, warm=False):
     if '--threads' not in argv and '-t' not in argv:
         argv = argv + ['--threads', str(nthreads())]
-    return dict(name=name, cmd=[F8 + '/bins/%s/llama-server' % b, '-m', MD + '/%s/%s' % (m, FJ[m]['main']), '--host', '127.0.0.1', '--port', '18431'] + argv, port=18431, ready_s=2400, extra_body=EX, env=dict(env or {}, LD_LIBRARY_PATH=F8 + '/bins/' + b), studio_warm=warm)
+    return dict(name=name, cmd=[F8 + '/bins/%s/llama-server' % b + EXE, '-m', MD + '/%s/%s' % (m, FJ[m]['main']), '--host', '127.0.0.1', '--port', '18431'] + argv, port=18431, ready_s=2400, extra_body=EX, env=LIB(b, env or {}), studio_warm=warm)
 FAM = {'q4': ('qwen4-35b-a3b', 'UD-Q4_K_XL', 'qwen4-35b-a3b'), 'mg': ('glimmer', 'UD-Q4_K_XL', 'glimmer')}
 OWN = {'nemo': ['--family', 'nemochonk', '--model', 'GSQ-RCO-IQ2_XXS'], 'qn': ['--family', 'qwen', '--model', 'IQ2_XS']}
 SCAND = {'q4': {'auto': [], 'mtp': ['--mtp', 'on'], 'dflash2': ['--drafting', 'dflash2']}, 'mg': {'auto': [], 'mtp': ['--mtp', 'on']}, 'ink': {'auto': [], 'dflash2': ['--drafting', 'dflash2']}}
@@ -189,7 +203,7 @@ def slaunch(m, tag, args, env=None):
     if os.path.exists(p) or os.path.exists(bad):
         return os.path.exists(p)
     need(600, 'Strata set-up')
-    L = SH + '/.local/state/strata/launch'
+    L = SLD
     os.makedirs(O + '/strata_saved', exist_ok=True)
     for f in glob.glob(L + '/*.json'):
         shutil.move(f, '%s/strata_saved/%d_%s' % (O, time.time(), os.path.basename(f)))
@@ -230,6 +244,28 @@ def place(m):
                 os.link(MD + '/%s/%s' % (m, f['name']), d + '/' + f['name'])
         return ['--family', FAM[m][0], '--model', FAM[m][1]]
     return ['--model-path', MD + '/%s/%s' % (m, FJ[m]['main'])]
+def fell(d, a='S'):
+    return [r for r in rows(d) if r['arm'][0] == a and r['status'] in ('ok', 'empty_reply') and (not r.get('n'))]
+def q4_copy(d):
+    if os.path.exists(F8 + '/Q4_COPY') or not fell(d):
+        return False
+    v = O + '/void_q4_inplace_%d' % time.time()
+    os.makedirs(v)
+    log("q4: Strata's engine died while serving our file in place; again with its own switch STRATA_QWEN4_DIRECT_GGUF=0. Rows kept in", v)
+    for f in glob.glob(F8 + '/S_q4_*.json') + glob.glob(F8 + '/PICK_q4_*.json'):
+        shutil.move(f, v)
+    for x in glob.glob(O + '/probe_q4_*') + [O + '/main_q4']:
+        if not os.path.exists(x + '/rows.jsonl'):
+            continue
+        shutil.copy(x + '/rows.jsonl', v + '/' + os.path.basename(x) + '.jsonl')
+        k = [l for l in open(x + '/rows.jsonl') if json.loads(l)['arm'][0] != 'S']
+        open(x + '/rows.jsonl', 'w').writelines(k)
+        for f in ('PLAN.json', 'COMPLETE'):
+            if os.path.exists(x + '/' + f):
+                os.remove(x + '/' + f)
+    shutil.rmtree(SH + '/strata/data/packs/qwen4-35b-a3b-ud-q4_k_xl', ignore_errors=True)
+    open(F8 + '/Q4_COPY', 'w').write('1')
+    return True
 def strata(m):
     base = place(m)
     o = ours(m)
@@ -240,7 +276,7 @@ def strata(m):
         if m in OWN and (not SHORT):
             slaunch(m, 'own', OWN[m])
         return
-    if m == 'q4' and (not slaunch(m, 'auto', base)):
+    if m == 'q4' and (os.path.exists(F8 + '/Q4_COPY') or not slaunch(m, 'auto', base)):
         env = {'STRATA_QWEN4_DIRECT_GGUF': '0'}
         shutil.rmtree(SH + '/strata/data/packs/qwen4-35b-a3b-ud-q4_k_xl', ignore_errors=True)
         log('q4: its default set-up did not load, now with its own switch STRATA_QWEN4_DIRECT_GGUF=0')
@@ -271,7 +307,7 @@ def strata(m):
     if m == 'mg' and c and (o['draft'] == 'dflash') and c.get('glimmer_draft') and (not c.get('f8_ourdraft')):
         old = c['glimmer_draft']
         f = MD + '/mg/' + SIDE['mg'][0]
-        c = json.loads(json.dumps(c).replace(old, f))
+        c = json.loads(json.dumps(c).replace(json.dumps(old)[1:-1], f))
         c['f8_ourdraft'] = [old, f]
         dump(q, c)
         shutil.copy(q, O)
@@ -280,8 +316,8 @@ def sarm(name, m, tag):
     c['log'] = '%s/strata_%s_%s.engine.log' % (O, m, name)
     p = F8 + '/cfg_%s_%s.json' % ({'mg': 'mg30'}.get(m, m), name)
     dump(p, c)
-    T = sorted(glob.glob(SH + '/.local/share/strata/terminal/0.1.*'))[-1]
-    return dict(name=name, cmd=[T + '/python/bin/python3.12', '-m', 'serve.server', '--engine', 'strata', '--config', p, '--host', '127.0.0.1', '--port', '8090', '--parallel', str(c.get('parallel') or 1)], cwd=T, port=8090, health_key='loaded', ready_s=2400, extra_body=EX, env=dict(c.get('f8_env') or {}, HOME=SH), pre=['sh', '-c', 'rm -rf %s/.local/state/strata/conversations' % SH])
+    T, spy = sterm()
+    return dict(name=name, cmd=[spy, '-m', 'serve.server', '--engine', 'strata', '--config', p, '--host', '127.0.0.1', '--port', '8090', '--parallel', str(c.get('parallel') or 1)], cwd=T, port=8090, health_key='loaded', ready_s=2400, extra_body=EX, env=dict(c.get('f8_env') or {}, **senv()), pre=wipe_chats())
 P = None
 def prompts():
     global P
@@ -310,9 +346,8 @@ def start(m, arm, d, rnd, scen):
     need(est * 1.15 + 30, 'start of %s %s' % (m, arm['name']))
     f = sorted(glob.glob(MD + '/%s/*.gguf' % m)) if not arm['name'].startswith('S') else [x for x in glob.glob(SH + '/strata/data/**/*', recursive=True) if x in json.dumps(arm) + open(arm['cmd'][arm['cmd'].index('--config') + 1]).read() and os.path.isfile(x)]
     f = [x for x in f if '_Old' not in x and 'mmproj' not in x]
-    ram = int(open('/proc/meminfo').read().split()[1]) * 1024
-    if f and sum(map(os.path.getsize, f)) < 0.6 * ram:
-        subprocess.run(['cat', *f], stdout=subprocess.DEVNULL)
+    if f and sum(map(os.path.getsize, f)) < 0.6 * ram():
+        read_files(f)
     os.makedirs(d, exist_ok=True)
     t = time.time()
     log('start', m, arm['name'], 'round', rnd, ','.join(scen))
@@ -354,21 +389,24 @@ def probe(m):
     os.environ['QB_GIVEUP'] = '300' if m == 'ds' else '60'
     sc = ['pp8k', 'd0', 'chat']
     try:
-        PR = ['cachefit', 'cachefit_nodraft', 'cachefit_ctx64k', 'mib', 'fit', 'fit_nodraft', 'cachefit_share5', 'cachefit_n3', 'fit_n3', 'fit_ub2048', 'cachefit_share0', 'fit_ctx64k']
+        PR = PRI = ['cachefit', 'cachefit_nodraft', 'cachefit_ctx64k', 'mib', 'fit', 'fit_nodraft', 'cachefit_share5', 'cachefit_n3', 'fit_n3', 'fit_ub2048', 'cachefit_share0', 'fit_ctx64k']
         if not (m in MOE and ours(m)['spill']):
-            PR = ['fit', 'fit_nodraft'] + PR
-        l = [('L_' + n, None) for n in sorted(C, key=lambda n: PR.index(n) if n in PR else 99)]
+            PR = PRI = ['fit', 'fit_nodraft'] + PR
+        l = [('L_' + n, None) for n in sorted(C, key=lambda n: (PRI.index(n.split('~')[0]) if n.split('~')[0] in PRI else 99, n))]
         t = [('S_' + x, x) for x in sorted((os.path.basename(x)[len('S_%s_' % m):-5] for x in glob.glob(F8 + '/S_%s_*.json' % m)), key=lambda x: (not x.startswith('auto'), x)) if not x.startswith(('same', 'own', 'ourfile'))]
         Q = [x for i in range(max(len(l), len(t))) for x in l[i:i + 1] + t[i:i + 1]]
         used = lambda: sum((v for k, v in J(F8 + '/secs.json', {}).items() if k.startswith(m + '/') and k.split('/')[1] in {n for n, _ in Q}))
         for i, (n, x) in enumerate(Q):
-            if i > 1 and used() > PROBE_S:
-                log('PROBE', m, 'stopped after %d s, not tried:' % used(), [q for q, _ in Q[i:]])
-                break
+            if i > 1 and used() > PROBE_S and ((n, 0) not in done(d)) and (not (x and os.path.exists(F8 + '/Q4_COPY'))):
+                log('PROBE', m, 'over after %d s, not tried:' % used(), n)
+                continue
             start(m, sarm(n, m, x) if x else llama(n, 'l', m, C[n[2:]]), d, 0, sc)
     finally:
         os.environ['QB_WARM_PP8K'] = '1'
         os.environ.pop('QB_GIVEUP')
+    if m == 'q4' and q4_copy(d):
+        strata(m)
+        return probe(m)
     s = score(d)
     L = {a: v for a, v in s.items() if a[0] == 'L' and v['write']}
     S = {a: v for a, v in s.items() if a[0] == 'S' and v['write']}
@@ -489,6 +527,8 @@ def main(what):
         try:
             cf = O + '/main_%s/COMPLETE' % m
             have = J(cf, []) if os.path.exists(cf) else []
+            if m == 'q4' and q4_copy(O + '/main_q4'):
+                have = []
             if not have or (os.path.exists(F8 + '/U_%s_vk.json' % m) and 'U_vk' not in have) or (os.path.exists(F8 + '/U_%s_new.json' % m) and 'U_new' not in have) or (m == 'e2b' and 'U_free' not in have and (J(F8 + '/U_e2b.json')['env'].get('GGML_CUDA_HOST_SYNC') == 'block')):
                 strata(m)
                 probe(m)
