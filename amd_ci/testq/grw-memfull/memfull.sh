@@ -1,0 +1,7 @@
+# 4-bit Mixture-of-Experts training on a nearly full card: what stays reserved after the kernels were tuned. One process at a time
+set -u; here=$(cd "$(dirname "$0")" && pwd); out=${TESTQ_OUT:-$PWD/out}; mkdir -p $out; export TESTQ_OUT=$out HF_HUB_OFFLINE=1; M=$(mktemp -d)
+python -m pip --version > /dev/null 2>&1 && I='python -m pip install -q' || I='uv pip install -q --python '$(which python)
+$I --target $M/site transformers==5.27.1 huggingface_hub tokenizers safetensors > $out/pip.log 2>&1; $I --target $M/site --no-deps trl==1.20.0 peft==0.20.0 accelerate==1.16.0 >> $out/pip.log 2>&1; tail -2 $out/pip.log; export PYTHONPATH=$M/site:${PYTHONPATH:-}
+MK='{"hidden_size": 2048, "moe_intermediate_size": 832, "num_experts": 128, "num_experts_per_tok": 8, "num_hidden_layers": 2, "num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 128}' CUDA_VISIBLE_DEVICES= python $here/mk.py qwen3_moe $M/big 2>&1 | grep -E "MADE|Error" | tail -1
+for left in 0 4 3; do tag=left$left; c=$M/c_$tag; mkdir -p $c; w=$(mktemp -d); ( cd $w; env HOME=$c TORCHINDUCTOR_CACHE_DIR=$c/ind TRITON_CACHE_DIR=$c/tri UNSLOTH_COMPILE_LOCATION=$c/comp timeout 9m python -u $here/mem.py $M/big $tag $left > $out/$tag.log 2>&1 < /dev/null ); echo "== $tag rc $?"; grep -aoE "(MEM|DONE|RAISED) left.*" $out/$tag.log; grep -aE "auto-tuning failed|OutOfMemory" $out/$tag.log | tail -2 | cut -c1-200; done
+echo MEMDONE; exit 0
