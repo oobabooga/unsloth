@@ -1,0 +1,501 @@
+diff --git a/studio/backend/core/_triton_guard.py b/studio/backend/core/_triton_guard.py
+index 401f8b9476..b0763f85f0 100644
+--- a/studio/backend/core/_triton_guard.py
++++ b/studio/backend/core/_triton_guard.py
+@@ -6,6 +6,7 @@
+ from __future__ import annotations
+ 
+ import atexit
++import contextlib
+ import importlib.metadata
+ import importlib.util
+ import logging
+@@ -33,6 +34,8 @@ _STILL_WORKS = (
+ # torch's inductor refuses older cards (GTX 900 / 10): GPUTooOldForTriton.
+ TRITON_MIN_CAPABILITY = (7, 0)
+ 
++_RADEON_REPAIR = "_studio_triton_dual_issue"
++
+ _LOCK = threading.Lock()
+ _CHECKED = False
+ _OFF_REASON: str | None = None
+@@ -453,6 +456,38 @@ def _give_up(
+     log.debug("Triton could not start", exc_info = exc)
+ 
+ 
++def repair_radeon_kernels(log: logging.Logger | None = None) -> bool:
++    """Triton's kernels can crash or return wrong numbers on Radeon cards: see unsloth/_triton_dual_issue.py."""
++    try:
++        import torch  # noqa: PLC0415
++
++        if torch.version.hip is None:
++            return False
++        archs = []
++        for index in range(torch.cuda.device_count()):
++            with contextlib.suppress(Exception):  # an unreadable card must not hide the others
++                archs.append(getattr(torch.cuda.get_device_properties(index), "gcnArchName", ""))
++        module = sys.modules.get("unsloth._triton_dual_issue") or sys.modules.get(_RADEON_REPAIR)
++        if module is None:
++            # By its path: `import unsloth` would change PyTorch for pictures and videos.
++            root = importlib.util.find_spec("unsloth").submodule_search_locations[0]
++            path = os.path.join(root, "_triton_dual_issue.py")
++            spec = importlib.util.spec_from_file_location(_RADEON_REPAIR, path)
++            module = importlib.util.module_from_spec(spec)
++            spec.loader.exec_module(module)
++            sys.modules[_RADEON_REPAIR] = module
++        repairs = (module.affected_arch, module.cuts_bf16_products)
++        if not any(repair(arch) for repair in repairs for arch in archs) or not module.install():
++            return False
++        module.install_in_torch_compile(archs)
++        return True
++    except Exception as exc:  # noqa: BLE001 - the kernels then run as Triton makes them
++        if _is_out_of_memory(exc):
++            raise
++        (log or logger).warning("Radeon: Triton's kernels run without Unsloth's repair (%r).", exc)
++        return False
++
++
+ def ensure_triton_builds(
+     log: logging.Logger | None = None,
+     ordinal: int | None = None,
+@@ -464,6 +499,7 @@ def ensure_triton_builds(
+     if _OFF_REASON is not None:
+         return False
+     if not _enabled():
++        repair_radeon_kernels(log)
+         return True
+     with _LOCK:
+         if _OFF_REASON is not None:
+@@ -513,6 +549,7 @@ def ensure_triton_builds(
+             _CHECKED = True
+             return True
+         _load_triton_compiler()
++        repair_radeon_kernels(log)
+         from utils.torch_native_fallback import triton_without_compiler  # noqa: PLC0415
+ 
+         triton_without_compiler()  # first: it would drop a compiler that is still to be downloaded
+diff --git a/studio/backend/tests/test_triton_guard_radeon_repair.py b/studio/backend/tests/test_triton_guard_radeon_repair.py
+new file mode 100644
+index 0000000000..eadea9070b
+--- /dev/null
++++ b/studio/backend/tests/test_triton_guard_radeon_repair.py
+@@ -0,0 +1,81 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Pictures and videos run without `import unsloth`: the guard has to bring Unsloth's repair for Radeon kernels."""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++pytest.importorskip("triton.backends.amd.compiler")
++
++_BACKEND = Path(__file__).resolve().parents[1]
++
++_SCRIPT = """
++import json, sys, types
++sys.path[:0] = [{backend!r}, {root!r}]
++import torch
++import triton
++from triton.backends import backends
++torch.cuda.is_available = lambda: True
++torch.cuda.device_count = lambda: 2
++torch.cuda.get_device_properties = lambda i: types.SimpleNamespace(gcnArchName = ["gfx1201", {arch!r}][i])
++torch.version.hip = {hip!r}
++from core import _triton_guard as guard
++guard._off_for_the_card = lambda *args: False
++guard._build_driver = lambda: None
++import torch.compiler.config as config
++from torch._inductor import async_compile
++for _ in range(2):
++    builds = guard.ensure_triton_builds()
++print("RESULT " + json.dumps(dict(
++    builds = builds,
++    kernels = getattr(backends["amd"].compiler.make_amdgcn, "_unsloth_dual_issue", False),
++    compiled = type(async_compile._worker_compile_triton).__name__,
++    tag = config.cache_key_tag,
++    unsloth = [name for name in ("unsloth", "unsloth_zoo") if name in sys.modules],
++)))
++"""
++
++
++def _run(
++    arch,
++    hip = "7.2",
++    **env,
++):
++    script = _SCRIPT.format(
++        backend = str(_BACKEND), root = str(_BACKEND.parents[1]), arch = arch, hip = hip
++    )
++    env = {k: v for k, v in os.environ.items() if k != "TORCH_COMPILE_CACHE_KEY_TAG"} | env
++    done = subprocess.run(
++        [sys.executable, "-c", script], capture_output = True, text = True, env = env, timeout = 300
++    )
++    found = [line for line in done.stdout.splitlines() if line.startswith("RESULT ")]
++    assert found, done.stderr[-3000:]
++    return json.loads(found[-1][7:])
++
++
++@pytest.mark.parametrize("guard", ["1", "0"])
++@pytest.mark.parametrize("arch", ["gfx1100", "gfx1151"])
++def test_an_affected_card_gets_the_repair(arch, guard):
++    pytest.importorskip("unsloth_zoo.torch_config")
++    assert _run(arch, UNSLOTH_TRITON_GUARD = guard) == dict(
++        builds = True,
++        kernels = True,
++        compiled = "_RepairedTask",
++        tag = "unsloth/dual-issue-1",
++        unsloth = [],
++    )
++
++
++@pytest.mark.parametrize("arch, hip", [("gfx1201", "7.2"), ("gfx942", "7.2"), ("gfx1151", None)])
++def test_other_cards_keep_triton_as_it_is(arch, hip):
++    out = _run(arch, hip)
++    assert out["builds"] and not out["kernels"] and not out["unsloth"]
++    assert out["compiled"] == "function" and out["tag"] == ""
+diff --git a/unsloth/_triton_dual_issue.py b/unsloth/_triton_dual_issue.py
+index a360f43052..5013c97693 100644
+--- a/unsloth/_triton_dual_issue.py
++++ b/unsloth/_triton_dual_issue.py
+@@ -1,19 +1,33 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+ 
+-"""Radeon gfx110x / gfx115x: a v_dual_* pair can read a stale register, so Triton kernels crash or return wrong numbers.
++"""Repairs of the code Triton builds for Radeon cards.
+ 
+-Unsafe: both halves read different vector registers of one parity in the same operand slot. Newer LLVM does not form
+-such pairs; here each becomes two instructions. UNSLOTH_TRITON_DUAL_ISSUE_FIX=0 turns this off."""
++gfx110x / gfx115x: a v_dual_* pair can read a stale register, so kernels crash or return wrong numbers. Unsafe: both
++halves read different vector registers of one parity in the same operand slot. Newer LLVM does not form such pairs;
++here each becomes two instructions. UNSLOTH_TRITON_DUAL_ISSUE_FIX=0 turns this off.
++
++gfx11 / gfx12: Triton before 3.9 multiplies two bf16 numbers with v_dot2_bf16_bf16, which cuts the product off instead
++of rounding it: twice the error, always toward zero. Here it becomes a float32 product, rounded to nearest.
++UNSLOTH_TRITON_BF16_PRODUCT_FIX=0 turns this off."""
+ 
+ import functools
++import importlib.util
+ import inspect
+ import operator
+ import os
+ import re
+ import runpy
++import sys
+ 
+-__all__ = ["affected_arch", "enabled", "install", "install_in_torch_compile", "split_unsafe_pairs"]
++__all__ = [
++    "affected_arch",
++    "enabled",
++    "install",
++    "install_in_torch_compile",
++    "round_bf16_products",
++    "split_unsafe_pairs",
++]
+ 
+ _PAIR = re.compile(r"^(\s*)v_dual_(\w+)\s+([^:;]*?)\s*::\s*v_dual_(\w+)\s+([^:;]*?)\s*(;.*)?$")
+ _VGPR = re.compile(r"^v(\d+)$")
+@@ -48,6 +62,44 @@ def affected_arch(arch):
+     return str(arch or "").split(":", 1)[0].strip().lower().startswith(("gfx110", "gfx115"))
+ 
+ 
++# Triton calls the dot product with one pair of numbers; the second pair and the summand are zero.
++_BF16_PRODUCT = re.compile(
++    r"^(\s*%\S+ = )[^@]*@llvm\.amdgcn\.fdot2\.bf16\.bf16\(<2 x bfloat> (.+), <2 x bfloat> (.+), bfloat [^,]+\)(.*)$"
++)
++
++
++def cuts_bf16_products(arch):
++    value = os.environ.get("UNSLOTH_TRITON_BF16_PRODUCT_FIX", "1").strip().lower()
++    if value in ("0", "false", "off", "no"):
++        return False
++    return str(arch or "").strip().lower().startswith(("gfx11", "gfx12"))
++
++
++def round_bf16_products(llvm_ir):
++    """(LLVM IR with rounded products, how many there are)."""
++    if "@llvm.amdgcn.fdot2.bf16.bf16(" not in llvm_ir:
++        return llvm_ir, 0
++    lines, count = llvm_ir.split("\n"), 0
++    for i, line in enumerate(lines):
++        match = _BF16_PRODUCT.match(line)
++        if match is None:
++            continue
++        result, a, b, debug = match.groups()
++        name = f"%unsloth.{i}."
++        lines[i] = "\n".join(
++            (
++                f"  {name}a = extractelement <2 x bfloat> {a}, i64 0",
++                f"  {name}b = extractelement <2 x bfloat> {b}, i64 0",
++                f"  {name}x = fpext bfloat {name}a to float",
++                f"  {name}y = fpext bfloat {name}b to float",
++                f"  {name}product = fmul float {name}x, {name}y",
++                f"{result}fptrunc float {name}product to bfloat{debug}",
++            )
++        )
++        count += 1
++    return "\n".join(lines), count
++
++
+ def _half(name, text):
+     ops = [op.strip() for op in text.split(",")]
+     if name == "fmamk_f32":  # dst, src0, literal, vsrc1
+@@ -127,7 +179,7 @@ def _say_not_repaired(why):
+ 
+ def install(backend = None):
+     """On affected chips the cache key changes too, so kernels compiled before are not reused."""
+-    if not enabled():
++    if not enabled() and not cuts_bf16_products("gfx11"):
+         return False
+     try:
+         if backend is None:
+@@ -149,8 +201,11 @@ def install(backend = None):
+ 
+     @functools.wraps(make)
+     def make_amdgcn(src, metadata, options, *args, **kwargs):
++        arch = getattr(options, "arch", None)
++        if cuts_bf16_products(arch) and isinstance(src, str):
++            src = round_bf16_products(src)[0]
+         asm = make(src, metadata, options, *args, **kwargs)
+-        if affected_arch(getattr(options, "arch", None)):
++        if enabled() and affected_arch(arch):
+             if isinstance(asm, str):
+                 return split_unsafe_pairs(asm)[0]
+             if not said:
+@@ -160,10 +215,10 @@ def install(backend = None):
+ 
+     @functools.wraps(key)
+     def hash(self):
+-        value = key(self)
+-        return (
+-            f"{value}-dual-issue-1" if affected_arch(getattr(self.target, "arch", None)) else value
+-        )
++        value, arch = key(self), getattr(self.target, "arch", None)
++        if enabled() and affected_arch(arch):
++            value += "-dual-issue-1"
++        return f"{value}-bf16-products-1" if cuts_bf16_products(arch) else value
+ 
+     said = []
+     make_amdgcn._unsloth_dual_issue = True
+@@ -202,19 +257,28 @@ def _run_repaired(task, *args, **kwargs):
+     return task(*args, **kwargs)
+ 
+ 
++def _cache_tagger():
++    if "unsloth_zoo" in sys.modules:
++        from unsloth_zoo.torch_config import tag_inductor_cache
++        return tag_inductor_cache
++    # Studio's pictures run without Unsloth: importing unsloth_zoo would change PyTorch for them.
++    folder = importlib.util.find_spec("unsloth_zoo").submodule_search_locations[0]
++    return runpy.run_path(os.path.join(folder, "torch_config.py"))["tag_inductor_cache"]
++
++
+ def install_in_torch_compile(archs):
+     if not enabled() or not any(map(affected_arch, archs)):
+         return False
+     try:
+         from torch._inductor import async_compile
+-        from unsloth_zoo.torch_config import tag_inductor_cache
+ 
+-        # torch keeps finished kernels in its own cache, whose key does not see the repair.
+-        tag_inductor_cache("unsloth/dual-issue-1")
+         task = async_compile._worker_compile_triton
++        if isinstance(task, _RepairedTask):
++            return True
++        # torch keeps finished kernels in its own cache, whose key does not see the repair.
++        _cache_tagger()("unsloth/dual-issue-1")
+     except Exception:
+         _say_not_repaired("this PyTorch version compiles its kernels in a new way")
+         return False
+-    if not isinstance(task, _RepairedTask):
+-        async_compile._worker_compile_triton = _RepairedTask(task)
++    async_compile._worker_compile_triton = _RepairedTask(task)
+     return True
+diff --git a/unsloth/kernels/qk_norm_rope.py b/unsloth/kernels/qk_norm_rope.py
+index 14e6033f15..34a6c12712 100644
+--- a/unsloth/kernels/qk_norm_rope.py
++++ b/unsloth/kernels/qk_norm_rope.py
+@@ -16,6 +16,7 @@ from .rms_layernorm import (
+     fast_rms_layernorm,
+ )
+ from .rope_embedding import (
++    bf16_in_fp32,
+     fast_rope_embedding,
+     _check_shared_tables,
+     _batch_position_ids,
+@@ -60,6 +61,7 @@ def _norm_rope_fwd_block(
+     eps,
+     HEAD_DIM: tl.constexpr,  # hd
+     HAS_ROPE_INDICES: tl.constexpr,  # explicit rope position ids
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     HALF = HEAD_DIM // 2
+     RESCALE: tl.constexpr = 2.0**-70
+@@ -85,6 +87,12 @@ def _norm_rope_fwd_block(
+     if not HAS_ROPE_INDICES:
+         y0 = y0.to(cos1.dtype)
+         y1 = y1.to(cos1.dtype)
++    widen: tl.constexpr = BF16_IN_FP32 and y0.dtype == tl.bfloat16
++    if widen:
++        y0 = y0.to(tl.float32)
++        y1 = y1.to(tl.float32)
++        cos1 = cos1.to(tl.float32)
++        sin1 = sin1.to(tl.float32)
+     y_ptr = Y + (row * n_heads + heads[:, None].to(tl.int64)) * HEAD_DIM + cols[None, :]
+     tl.store(y_ptr, y0 * cos1[None, :] - y1 * sin1[None, :], mask = mask)
+     tl.store(y_ptr + HALF, y1 * cos1[None, :] + y0 * sin1[None, :], mask = mask)
+@@ -117,6 +125,7 @@ def _qk_norm_rope_forward(
+     HEAD_DIM: tl.constexpr,  # hd
+     BLOCK_H: tl.constexpr,  # heads per program
+     HAS_ROPE_INDICES: tl.constexpr,  # explicit rope position ids
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     hblock = tl.program_id(1)
+@@ -132,13 +141,13 @@ def _qk_norm_rope_forward(
+         heads = hblock * BLOCK_H + tl.arange(0, BLOCK_H)
+         _norm_rope_fwd_block(
+             Qo, Q, Q_row_stride, Q_head_stride, Wq, rq, row, heads, n_heads_Q,
+-            cos1, sin1, cols, eps_Q, HEAD_DIM, HAS_ROPE_INDICES,
++            cos1, sin1, cols, eps_Q, HEAD_DIM, HAS_ROPE_INDICES, BF16_IN_FP32,
+         )  # fmt: skip
+     else:
+         heads = (hblock - n_blocks_Q) * BLOCK_H + tl.arange(0, BLOCK_H)
+         _norm_rope_fwd_block(
+             Ko, K, K_row_stride, K_head_stride, Wk, rk, row, heads, n_heads_K,
+-            cos1, sin1, cols, eps_K, HEAD_DIM, HAS_ROPE_INDICES,
++            cos1, sin1, cols, eps_K, HEAD_DIM, HAS_ROPE_INDICES, BF16_IN_FP32,
+         )  # fmt: skip
+ 
+ 
+@@ -163,6 +172,7 @@ def _norm_rope_bwd_block(
+     sin1,
+     cols,
+     HEAD_DIM: tl.constexpr,  # hd
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     HALF = HEAD_DIM // 2
+     hmask = heads < n_heads
+@@ -177,6 +187,12 @@ def _norm_rope_bwd_block(
+     )
+     dy0 = tl.load(dy_ptr, mask = mask, other = 0)
+     dy1 = tl.load(dy_ptr + HALF, mask = mask, other = 0)
++    widen: tl.constexpr = BF16_IN_FP32 and dY.dtype.element_ty == tl.bfloat16
++    if widen:
++        dy0 = dy0.to(tl.float32)
++        dy1 = dy1.to(tl.float32)
++        cos1 = cos1.to(tl.float32)
++        sin1 = sin1.to(tl.float32)
+     # Inverse rotation (sin negated), rounded to dY's dtype as the RoPE backward stores it.
+     dn0 = (dy0 * cos1[None, :] + dy1 * sin1[None, :]).to(dY.dtype.element_ty).to(tl.float32)
+     dn1 = (dy1 * cos1[None, :] - dy0 * sin1[None, :]).to(dY.dtype.element_ty).to(tl.float32)
+@@ -232,6 +248,7 @@ def _qk_norm_rope_backward(
+     HEAD_DIM: tl.constexpr,  # hd
+     BLOCK_H: tl.constexpr,  # heads per program
+     HAS_ROPE_INDICES: tl.constexpr,  # explicit rope position ids
++    BF16_IN_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     hblock = tl.program_id(1)
+@@ -250,14 +267,14 @@ def _qk_norm_rope_backward(
+         _norm_rope_bwd_block(
+             dQ, dQo, dQo_batch_stride, dQo_seq_stride, dQo_head_stride, Q, Q_row_stride,
+             Q_head_stride, Wq, rq, row, batch_id, seq_index, heads, n_heads_Q, cos1, sin1, cols,
+-            HEAD_DIM,
++            HEAD_DIM, BF16_IN_FP32,
+         )  # fmt: skip
+     else:
+         heads = (hblock - n_blocks_Q) * BLOCK_H + tl.arange(0, BLOCK_H)
+         _norm_rope_bwd_block(
+             dK, dKo, dKo_batch_stride, dKo_seq_stride, dKo_head_stride, K, K_row_stride,
+             K_head_stride, Wk, rk, row, batch_id, seq_index, heads, n_heads_K, cos1, sin1, cols,
+-            HEAD_DIM,
++            HEAD_DIM, BF16_IN_FP32,
+         )  # fmt: skip
+ 
+ 
+@@ -290,6 +307,7 @@ def _launch_forward(Q, K, Wq, Wk, cos, sin, rope_indices, eps_Q, eps_K, has_indi
+         Ko, K, K.stride(0), K.stride(1), Wk, rk, n_heads_K, eps_K,
+         cos, cos.stride(0), sin, sin.stride(0), rope_indices, seq_len,
+         HEAD_DIM = head_dim, BLOCK_H = BLOCK_H, HAS_ROPE_INDICES = has_indices,
++        BF16_IN_FP32 = bf16_in_fp32(Q.device),
+         num_warps = _num_warps(BLOCK_H, head_dim), enable_fp_fusion = True,
+     )  # fmt: skip
+     return Qo, Ko, rq, rk
+@@ -314,6 +332,7 @@ def _launch_backward(dQo, dKo, Q, K, Wq, Wk, rq, rk, cos, sin, rope_indices, has
+         dK, dKo, dKo.stride(0), dKo.stride(1), dKo.stride(2), K, K.stride(0), K.stride(1), Wk, rk, n_heads_K,
+         cos, cos.stride(0), sin, sin.stride(0), rope_indices, seq_len,
+         HEAD_DIM = head_dim, BLOCK_H = BLOCK_H, HAS_ROPE_INDICES = has_indices,
++        BF16_IN_FP32 = bf16_in_fp32(Q.device),
+         num_warps = _num_warps(BLOCK_H, head_dim), enable_fp_fusion = True,
+     )  # fmt: skip
+     return dQ, dK
+diff --git a/unsloth/kernels/rope_embedding.py b/unsloth/kernels/rope_embedding.py
+index f11ab48907..ff8cd0d51a 100644
+--- a/unsloth/kernels/rope_embedding.py
++++ b/unsloth/kernels/rope_embedding.py
+@@ -22,6 +22,11 @@ from .rms_layernorm import (
+ from .triton_launch import launch_eager
+ 
+ 
++def bf16_in_fp32(device):
++    """Compute the rotation in fp32: XPU aborts on a bf16 tl.fma, and Triton rounds every bf16 product on Radeon."""
++    return device.type == "xpu" or is_rocm_torch(torch)
++
++
+ @triton.jit
+ def _rope_heads_tile(
+     X,
+@@ -46,7 +51,7 @@ def _rope_heads_tile(
+     CAST_TO_SIN: tl.constexpr,  # compute in sin dtype (fp32 gemma)
+     LONG_INDEXING: tl.constexpr,  # int64 offsets past 2**31
+     BACKWARD_PASS: tl.constexpr,  # backward (negated sin)
+-    BF16_FMA_FP32: tl.constexpr,  # bf16 fma in fp32 (XPU aborts on bf16 tl.fma); fixed per device, one variant
++    BF16_FMA_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     # Rotates HEADS heads of one (batch, seq) row from X into OUT (OUT may be X: each element is
+     # read before it is written by the same program).
+@@ -138,7 +143,7 @@ def _rope_qk_program(
+     HEADS_K: tl.constexpr,  # key heads per program
+     BLOCK_SIZE: tl.constexpr,  # hd // 2 next pow2
+     EVICT_INDICES: tl.constexpr,  # evict-first hint on position ids
+-    BF16_FMA_FP32: tl.constexpr,  # bf16 fma in fp32 (XPU aborts on bf16 tl.fma); fixed per device, one variant
++    BF16_FMA_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     """Q * cos + rotate_half(Q) * sin (-sin backward); one program does one (batch, seq) row of a head group."""
+     row_position = tl.program_id(0)
+@@ -265,7 +270,7 @@ def _rope_embedding_QK(
+     HEADS_K: tl.constexpr,  # key heads per program
+     BLOCK_SIZE: tl.constexpr,  # next pow2 of head_dim // 2
+     EVICT_INDICES: tl.constexpr,  # evict-first hint on position ids
+-    BF16_FMA_FP32: tl.constexpr,  # bf16 fma in fp32 (XPU aborts on bf16 tl.fma); fixed per device, one variant
++    BF16_FMA_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     """Layout strides as constexprs (fixed per model)."""
+     _rope_qk_program(
+@@ -350,7 +355,7 @@ def _rope_embedding_QK_strided(
+     HEADS_K: tl.constexpr,  # key heads per program
+     BLOCK_SIZE: tl.constexpr,  # next pow2 of head_dim // 2
+     EVICT_INDICES: tl.constexpr,  # evict-first hint on position ids
+-    BF16_FMA_FP32: tl.constexpr,  # bf16 fma in fp32 (XPU aborts on bf16 tl.fma); fixed per device, one variant
++    BF16_FMA_FP32: tl.constexpr,  # bf16_in_fp32
+ ):
+     """Runtime layout strides, for strides that depend on seq_len (dK as [b, h, d, s])."""
+     _rope_qk_program(
+@@ -527,7 +532,7 @@ def _rope_launch(Q, Q_out, K, K_out, cos, sin, rope_ptr, has_indices, backward,
+         HEADS_K = HEADS_K,
+         BLOCK_SIZE = BLOCK_SIZE,
+         EVICT_INDICES = _eviction_hints_ok(Q.device) if has_indices else False,
+-        BF16_FMA_FP32 = Q.device.type == "xpu",
++        BF16_FMA_FP32 = bf16_in_fp32(Q.device),
+     )
+     options = dict(num_warps = _rope_num_warps(Q.device), enable_fp_fusion = True)
+     if wrap is _eager_kernel:
