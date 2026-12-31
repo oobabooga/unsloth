@@ -56,8 +56,8 @@ jobs:
           while kill -0 "$(cat $W/download.pid)" 2>/dev/null; do sleep 30; du -sh "$W/hf" | cut -f1; done
           tail -n 3 "$W/logs/download.log"; grep -q '/snapshots/' "$W/logs/download.log"
 
-      - name: Notebook (Liquid_LFM2.5_(24B_A2B)-Conversational.py, 60 steps, experts off)
-        timeout-minutes: 50
+      - name: Memory trace (2 steps) and L4 cap (22.5 GiB, 10 steps), experts on as shipped
+        timeout-minutes: 60
         run: |
           set +e
           W="$RUNNER_TEMP/w"; . "$W/env.sh"; . "$W/venv/bin/activate"
@@ -65,47 +65,76 @@ jobs:
           HEAD_SHA=$(git -C nb rev-parse HEAD); echo "notebooks HEAD $HEAD_SHA"
           case "$HEAD_SHA" in $NB_SHA*) ;; *) echo "HEAD mismatch, expected $NB_SHA"; exit 1;; esac
           mkdir -p "$W/a" && cd "$W/a"
-          cat > probe.py <<'PY'
-          import torch, resource
-          def peft(model):
-              a = [n for n, _ in model.named_modules() if n.endswith("lora_A")]
-              ex = [n for n in a if "expert" in n]
-              print(f"PROBE lora_A total={len(a)} experts={len(ex)}")
-              print("PROBE samples:", a[:6], ex[:4])
-              ep = [n for n, p in model.named_parameters() if p.requires_grad and "expert" in n]
-              print(f"PROBE trainable expert params tensors={len(ep)} samples={ep[:4]}")
-              t = sum(p.numel() for p in model.parameters() if p.requires_grad); tot = sum(p.numel() for p in model.parameters())
-              print(f"PROBE trainable={t} total={tot} pct={100*t/tot:.4f}")
-              print(f"PROBE after_peft alloc_GiB={torch.cuda.memory_allocated()/2**30:.2f} reserved_GiB={torch.cuda.memory_reserved()/2**30:.2f}")
-          def after(model, trainer):
-              lb = [(n, p.detach().float().norm().item()) for n, p in model.named_parameters() if "lora_B" in n]
-              ex = [x for x in lb if "expert" in x[0]]
-              print(f"PROBE lora_B nonzero={sum(1 for x in lb if x[1] > 0)}/{len(lb)} experts_nonzero={sum(1 for x in ex if x[1] > 0)}/{len(ex)}")
+          cat > probe.py <<'PY2'
+          import os, sys, torch, pickle
+          def cap():
+              gib = float(os.environ.get("NB_CAP_GIB", "0"))
+              if gib:
+                  total = torch.cuda.get_device_properties(0).total_memory
+                  torch.cuda.set_per_process_memory_fraction(gib * 2**30 / total, 0)
+                  print(f"PROBE cap set {gib} GiB of {total/2**30:.1f} GiB")
+          def start():
+              print(f"PROBE before_train alloc_GiB={torch.cuda.memory_allocated()/2**30:.2f}")
+              if os.environ.get("NB_TRACE") == "1":
+                  torch.cuda.memory._record_memory_history(max_entries=400000, stacks="python")
+          def end(trainer):
               print("PROBE losses:", [round(h["loss"], 4) for h in trainer.state.log_history if "loss" in h])
-              print(f"PROBE peak_vram_reserved_GiB={torch.cuda.max_memory_reserved()/2**30:.2f} peak_vram_alloc_GiB={torch.cuda.max_memory_allocated()/2**30:.2f} peak_host_rss_GiB={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/2**20:.2f}")
-          PY
-          python - "$W/nb/python_scripts/Liquid_LFM2.5_(24B_A2B)-Conversational.py" > run_nb.py <<'PY'
+              print(f"PROBE peak_alloc_GiB={torch.cuda.max_memory_allocated()/2**30:.2f} peak_reserved_GiB={torch.cuda.max_memory_reserved()/2**30:.2f}")
+              if os.environ.get("NB_TRACE") == "1":
+                  snap = torch.cuda.memory._snapshot()
+                  with open("snap.pickle", "wb") as f: pickle.dump(snap, f)
+                  torch.cuda.memory._record_memory_history(enabled=None)
+              sys.stdout.flush(); os._exit(0)
+          PY2
+          cat > analyze.py <<'PY2'
+          import pickle, collections, sys
+          snap = pickle.load(open(sys.argv[1], "rb"))
+          ev = [e for t in snap["device_traces"] for e in t]
+          live, cur, peak, at = {}, 0, 0, None
+          for e in ev:
+              a = e["action"]
+              if a == "alloc":
+                  live[e["addr"]] = e; cur += e["size"]
+                  if cur > peak: peak, at = cur, dict(live)
+              elif a == "free_completed" and e["addr"] in live:
+                  cur -= live.pop(e["addr"])["size"]
+          print(f"TRACE events={len(ev)} traced_peak_GiB={peak/2**30:.2f} live_at_peak={len(at)}")
+          def site(e):
+              fr = [f for f in e.get("frames", []) if any(k in f["filename"] for k in ("unsloth", "transformers", "peft", "trl", "bitsandbytes", "torch/utils/checkpoint", "torch/autograd"))]
+              return " <- ".join(f'{f["filename"].split("site-packages/")[-1]}:{f["line"]} {f["name"]}' for f in fr[:4]) or "?"
+          g = collections.defaultdict(lambda: [0, 0])
+          for e in at.values():
+              k = site(e); g[k][0] += e["size"]; g[k][1] += 1
+          for k, (b, n) in sorted(g.items(), key=lambda x: -x[1][0])[:25]:
+              print(f"TRACE {b/2**30:7.2f} GiB  n={n:5d}  {k}")
+          sz = collections.Counter(e["size"] for e in at.values())
+          print("TRACE top sizes (MiB x count):", [(round(s/2**20,1), c) for s, c in sz.most_common(10)])
+          PY2
+          python - "$W/nb/python_scripts/Liquid_LFM2.5_(24B_A2B)-Conversational.py" > run_nb.py <<'PY2'
           import sys
           s = open(sys.argv[1]).read()
           hooks = [
-              ('# <a name="Data"></a>', 'import probe; probe.peft(model)\n# <a name="Data"></a>'),
-              ('    finetune_mlp_modules       = True,  # Also trains the routed experts\n', '    finetune_mlp_modules       = True,\n    target_modules = ["q_proj", "k_proj", "v_proj", "out_proj", "in_proj", "w1", "w2", "w3"],  # experts off\n'),
-              ('model = FastModel.get_peft_model(', 'import torch; print(f"PROBE after_load alloc_GiB={torch.cuda.memory_allocated()/2**30:.2f}")\nmodel = FastModel.get_peft_model('),
-              ('trainer_stats = trainer.train()', 'trainer_stats = trainer.train()\nprobe.after(model, trainer)'),
+              ('from unsloth import FastModel\n', 'import probe; probe.cap()\nfrom unsloth import FastModel\n'),
+              ('        max_steps = 60,', '        max_steps = int(__import__("os").environ["NB_STEPS"]),'),
+              ('trainer_stats = trainer.train()', 'probe.start()\ntrainer_stats = trainer.train()\nprobe.end(trainer)'),
           ]
           for a, b in hooks:
               assert s.count(a) == 1, a
               s = s.replace(a, b)
           print(s)
-          PY
-          python run_nb.py > "$W/logs/nb.log" 2>&1 &
-          pid=$!
-          while kill -0 $pid 2>/dev/null; do
-            sleep 30
-            [ $(( $(date +%s) - $(stat -c %Y "$W/logs/nb.log") )) -gt 1200 ] && { echo "STALL: no output for 20 min, killing"; kill $pid; sleep 5; kill -9 $pid 2>/dev/null; }
-          done
-          wait $pid; rc=$?
-          grep -vE '^\s*[0-9]+%\|' "$W/logs/nb.log" | tail -n 200
-          echo "NB exit=$rc"
-          grep -E "^PROBE|Peak|seconds used|OutOfMemory|Traceback" "$W/logs/nb.log"
-          exit $rc
+          PY2
+          run() {
+            python run_nb.py > "$W/logs/$1.log" 2>&1 &
+            pid=$!
+            while kill -0 $pid 2>/dev/null; do
+              sleep 30
+              [ $(( $(date +%s) - $(stat -c %Y "$W/logs/$1.log") )) -gt 1200 ] && { echo "STALL $1"; kill $pid; sleep 5; kill -9 $pid 2>/dev/null; }
+            done
+            wait $pid; echo "ARM $1 exit=$?"
+            grep -E "^PROBE|MoE expert cache|OutOfMemory|out of memory|Traceback|Error" "$W/logs/$1.log" | head -20
+          }
+          NB_TRACE=1 NB_STEPS=2 run trace
+          python analyze.py snap.pickle
+          NB_CAP_GIB=22.5 NB_STEPS=10 run cap
+          tail -n 40 "$W/logs/cap.log" | grep -vE '^\s*[0-9]+%\|'
+          exit 0
