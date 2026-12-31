@@ -77,4 +77,9 @@ for row, eos, zero in [({'text':'hi yes'},True,False),({'prompt':'hi ','completi
     logs.clear()
     out = prepare(m,tok,[row])
     obs['prepared'].append([out[0]['input_ids'][-1],sum('trainable_token_indices' in msg for msg in logs)])
+obs["masked"] = []
+for fields in [{"assistant_masks":[0,1,1,0,0]}, {"seq_lengths":[3,2]}]:
+    logs.clear()
+    prepare(m,tok,[dict(input_ids=[3,4,41,3,5],**fields)])
+    obs["masked"].append(sum('trainable_token_indices' in msg for msg in logs))
 args.out.write_text(json.dumps(obs),encoding="utf-8")
