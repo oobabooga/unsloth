@@ -1,0 +1,134 @@
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 35106b3f..1b01f8ca 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -62,6 +62,91 @@
+ 
+ #include <atomic>
+ 
++#include <cstdio>
++#include <cstring>
++#include <set>
++#include <string>
++#include <vector>
++// Test build only: writes tensors as raw f32, the shape is in the file name (fastest axis first).
++static void dump_tensor_f32(const std::string& name, const sd::Tensor<float>& t) {
++    const char* dir = getenv("SD_DUMP_DIR");
++    if (dir == nullptr || dir[0] == 0 || t.empty()) {
++        return;
++    }
++    std::string path = std::string(dir) + "/" + name;
++    for (int64_t d : t.shape()) {
++        path += "_" + std::to_string(d);
++    }
++    FILE* f = fopen((path + ".f32").c_str(), "wb");
++    if (f != nullptr) {
++        fwrite(t.data(), sizeof(float), static_cast<size_t>(t.numel()), f);
++        fclose(f);
++    }
++}
++
++
++// Test build only: the inputs and the output of single operations of one model pass.
++struct OpDump {
++    std::string dir;
++    int pass = 0, attention = 0, files = 0;
++    std::set<const ggml_tensor*> wanted;
++};
++static bool dump_in(const char* list, int value) {
++    return list != nullptr && ("," + std::string(list) + ",").find("," + std::to_string(value) + ",") != std::string::npos;
++}
++static std::string dump_op_tensor(OpDump* d, const ggml_tensor* t) {
++    if (!ggml_is_contiguous(t)) {
++        return "{\"name\": \"not contiguous\"}";
++    }
++    std::vector<uint8_t> raw(ggml_nbytes(t));
++    ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
++    std::string type = ggml_type_name(t->type);
++    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
++        std::vector<float> plain(ggml_nelements(t));
++        ggml_get_type_traits(t->type)->to_float(raw.data(), plain.data(), ggml_nelements(t));
++        raw.assign((const uint8_t*)plain.data(), (const uint8_t*)(plain.data() + plain.size()));
++    }
++    std::string file = "op" + std::to_string(d->files++) + ".bin";
++    FILE* f          = fopen((d->dir + "/" + file).c_str(), "wb");
++    fwrite(raw.data(), 1, raw.size(), f);
++    fclose(f);
++    return "{\"file\": \"" + file + "\", \"type\": \"" + type + "\", \"ne\": [" + std::to_string(t->ne[0]) + ", " + std::to_string(t->ne[1]) + ", " +
++           std::to_string(t->ne[2]) + ", " + std::to_string(t->ne[3]) + "]}";
++}
++static bool dump_ops(ggml_tensor* t, bool ask, void* data) {
++    auto d = (OpDump*)data;
++    if (ask) {
++        bool want = strstr(t->name, "wan.prelude|") != nullptr || strstr(t->name, "wan.blocks.") != nullptr;
++        if (t->op == GGML_OP_FLASH_ATTN_EXT) {
++            want = want || dump_in(getenv("SD_DUMP_BLOCKS"), d->attention++ / 2);
++        }
++        if (t->op == GGML_OP_MUL_MAT) {
++            const char* at = strstr(t->src[0]->name, "blocks.");
++            want           = want || (at != nullptr && dump_in(getenv("SD_DUMP_MATMUL_BLOCKS"), atoi(at + 7)));
++        }
++        if (want) {
++            d->wanted.insert(t);
++        }
++        return want;
++    }
++    if (d->wanted.count(t) == 0) {
++        return true;
++    }
++    float scale = 0;
++    memcpy(&scale, t->op_params, sizeof(scale));
++    std::string line = "{\"pass\": " + std::to_string(d->pass) + ", \"op\": \"" + ggml_op_name(t->op) + "\", \"name\": \"" + t->name + "\", \"scale\": " + std::to_string(scale) +
++                       ", \"weight\": \"" + (t->op == GGML_OP_MUL_MAT ? t->src[0]->name : "") + "\", \"out\": " + dump_op_tensor(d, t) + ", \"in\": [";
++    if (t->op == GGML_OP_FLASH_ATTN_EXT || t->op == GGML_OP_MUL_MAT) {
++        for (int i = 0; i < (t->op == GGML_OP_MUL_MAT ? 2 : 3); i++) {
++            line += (i ? ", " : "") + dump_op_tensor(d, t->src[i]);
++        }
++    }
++    FILE* f = fopen((d->dir + "/ops.jsonl").c_str(), "a");
++    fprintf(f, "%s]}\n", line.c_str());
++    fclose(f);
++    return true;
++}
++
+ void calculate_alphas_cumprod(float* alphas_cumprod,
+                               float linear_start = 0.00085f,
+                               float linear_end   = 0.0120f,
+@@ -2905,13 +2990,29 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                     }
+                 }
+             }
++            static int op_pass = 0;
++            OpDump op_dump;
++            op_dump.pass = op_pass++;
++            op_dump.dir  = getenv("SD_DUMP_DIR") != nullptr ? getenv("SD_DUMP_DIR") : "";
++            if (dump_in(getenv("SD_DUMP_PASSES"), op_dump.pass)) {
++                sd_set_backend_eval_callback(dump_ops, &op_dump);
++            }
+             auto output_opt = work_diffusion_model->compute(n_threads, diffusion_params);
++            sd_set_backend_eval_callback(nullptr, nullptr);
+             if (output_opt.empty()) {
+                 LOG_ERROR("diffusion model compute failed");
+                 return sd::Tensor<float>();
+             }
+ 
+             step_cache.after_condition(&condition, noised_input, output_opt);
++            {
++                static int calls      = 0;
++                const std::string tag = "call" + std::to_string(calls++);
++                dump_tensor_f32(tag + "-x", *diffusion_params.x);
++                dump_tensor_f32(tag + "-t", *diffusion_params.timesteps);
++                dump_tensor_f32(tag + "-c", condition.c_crossattn);
++                dump_tensor_f32(tag + "-o", output_opt);
++            }
+             return output_opt;
+         };
+ 
+@@ -3369,6 +3470,7 @@ sd::Tensor<float> StableDiffusionGGML::encode_first_stage(const sd::Tensor<float
+ 
+ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float>& x, bool decode_video) {
+     generation_progress.report("vae_decode");
++    dump_tensor_f32("latent", x);
+     if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
+         return sd::ops::clamp((x + 1.f) * 0.5f, 0.0f, 1.0f);
+     }
