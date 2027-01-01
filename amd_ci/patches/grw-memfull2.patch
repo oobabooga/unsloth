@@ -1,0 +1,267 @@
+diff --git a/tests/test_moe_triton_config_cache_dtype.py b/tests/test_moe_triton_config_cache_dtype.py
+index 0012be12f..3c7ae4852 100644
+--- a/tests/test_moe_triton_config_cache_dtype.py
++++ b/tests/test_moe_triton_config_cache_dtype.py
+@@ -107,18 +107,24 @@ def _selection_prefix():
+     fn.body = body + ast.parse("return gemm_hidden_states * 2").body
+     fn.decorator_list = []
+     ast.fix_missing_locations(fn)
+-    calls = []
++    calls, traced_calls = [], []
+ 
+     @torch.compiler.disable
+     def tuner(**kwargs):
+         calls.append(kwargs["dtype"])
+         return (None, None, None)
+ 
++    @moe_utils._assume_constant_result
++    def traced(num_experts, hidden_dim, intermediate_dim, top_k, dtype, *rest):
++        traced_calls.append(dtype)
++        return (intermediate_dim, (None, None, None), (None, None, None))
++
+     # Real module globals let new helpers in the prefix resolve; the stubs win.
+     ns = {
+         **vars(moe_utils),
+         "torch": torch,
+         "get_or_autotune_moe_kernels": tuner,
++        "_traced_triton_moe_configs": traced,
+         "_triton_grouped_gemm_dims_supported": lambda *a: True,
+         "_should_use_separated_lora": lambda: False,
+         "take_moe_lora_stash": lambda *a: None,
+@@ -127,14 +133,14 @@ def _selection_prefix():
+         "_moe_weight_dtype_kwargs": lambda *a: {},
+     }
+     exec(compile(ast.Module(body = [fn], type_ignores = []), "<prefix>", "exec"), ns)
+-    return ns[fn.name], calls
++    return ns[fn.name], calls, traced_calls
+ 
+ 
+-def test_dtype_change_never_reselects_inside_compiled_forward(monkeypatch):
++def test_compiled_forward_follows_a_dtype_change_without_a_graph_break(monkeypatch):
+     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+     torch._dynamo.reset()
+     torch._dynamo.utils.counters.clear()
+-    forward, calls = _selection_prefix()
++    forward, calls, traced_calls = _selection_prefix()
+     experts = _experts(E = 2, H = 32, I = 32)
+     idx = torch.zeros(4, 1, dtype = torch.long)
+     forward(experts, torch.ones(4, 32), idx, torch.ones(4, 1))
+@@ -145,6 +151,7 @@ def test_dtype_change_never_reselects_inside_compiled_forward(monkeypatch):
+     x = torch.ones(6, 32, dtype = torch.bfloat16, requires_grad = True)
+     compiled(experts, x, torch.zeros(6, 1, dtype = torch.long), torch.ones(6, 1, dtype = torch.bfloat16)).sum().backward()
+     assert dict(torch._dynamo.utils.counters["graph_break"]) == {}
++    assert set(traced_calls) == {torch.float32, torch.bfloat16}
+     assert calls == [torch.float32, torch.float32]
+     forward(experts, torch.ones(4, 32, dtype = torch.bfloat16), idx, torch.ones(4, 1, dtype = torch.bfloat16))
+     assert calls == [torch.float32, torch.float32, torch.bfloat16, torch.bfloat16]
+diff --git a/tests/test_moe_triton_settings_one_graph.py b/tests/test_moe_triton_settings_one_graph.py
+new file mode 100644
+index 000000000..14d52c42b
+--- /dev/null
++++ b/tests/test_moe_triton_settings_one_graph.py
+@@ -0,0 +1,110 @@
++# SPDX-License-Identifier: AGPL-3.0-or-later
++# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
++"""MoE layers on the Triton kernels: one graph for every layer and pass, whoever set the kernel settings."""
++
++import pytest
++import torch
++import torch.nn as nn
++from torch.utils.checkpoint import checkpoint
++
++from unsloth_zoo.temporary_patches import moe_utils
++
++pytestmark = pytest.mark.usefixtures("triton_moe_on_cpu", "compile_enabled")
++
++E, H, I, TOP_K = 4, 64, 32, 2
++
++
++def _sort(top_k_index, num_experts):
++    flat = top_k_index.reshape(-1)
++    counts = torch.zeros(num_experts, dtype = torch.int32).index_add(0, flat, torch.ones_like(flat, dtype = torch.int32))
++    return counts, flat.argsort(stable = True), torch.cumsum(counts, 0, dtype = torch.int32)
++
++
++def _grouped_gemm(X, W, m_sizes, gather_indices, topk, permute_x, permute_y, kernel_config_fwd, **kwargs):
++    assert kernel_config_fwd == ("tuned for", X.shape[-1])
++    slots = torch.arange(gather_indices.shape[0])
++    experts = (slots[:, None] >= torch.cumsum(m_sizes, 0)[None]).sum(1)
++    rows = X[gather_indices // topk] if permute_x else X
++    out = torch.einsum("nk,nok->no", rows, W[experts])
++    return torch.empty_like(out).index_copy(0, gather_indices, out) if permute_y else out
++
++
++@pytest.fixture
++def tuner_calls(monkeypatch):
++    cache = pytest.importorskip("unsloth.kernels.moe.autotune_cache")
++    interface = pytest.importorskip("unsloth.kernels.moe.grouped_gemm.interface")
++    calls = []
++
++    @torch.compiler.disable
++    def tune(num_experts, hidden_dim, intermediate_dim, top_k, dtype, weight_dtype = None, device = None):
++        calls.append((num_experts, hidden_dim, intermediate_dim, top_k, dtype, weight_dtype))
++        return ("tuned for", hidden_dim), None, None
++
++    monkeypatch.setattr(cache, "get_or_autotune_moe_kernels", tune)
++    monkeypatch.setattr(interface, "grouped_gemm", _grouped_gemm)
++    monkeypatch.setattr(moe_utils, "moe_routing_sort", _sort)
++    monkeypatch.setattr(moe_utils, "_should_use_separated_lora", lambda: False)
++    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
++    torch._dynamo.reset()
++    yield calls
++    torch._dynamo.reset()
++
++
++class _Experts(nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.num_experts, self.hidden_dim, self.intermediate_dim = E, H, I
++        self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, H).bfloat16() * 0.05, requires_grad = False)
++        self.down_proj = nn.Parameter(torch.randn(E, H, I).bfloat16() * 0.05, requires_grad = False)
++
++
++class _MoE(nn.Module):
++    def __init__(self, packed):
++        super().__init__()
++        self.packed, self.gate, self.experts = packed, nn.Linear(H, E, bias = False, dtype = torch.bfloat16), _Experts()
++        if packed:  # the bytes stand for a 4-bit stack
++            for name in ("gate_up_proj", "down_proj"):
++                bits = getattr(self.experts, name).detach().view(torch.uint8)
++                setattr(self.experts, name, nn.Parameter(bits, requires_grad = False))
++
++    def forward(self, x):
++        flat = x.view(-1, x.shape[-1])
++        weights, index = torch.topk(self.gate(flat).float().softmax(-1), TOP_K, dim = -1)
++        args = self.experts, flat, index, weights.to(flat.dtype)
++        if not self.packed:
++            return x + moe_utils.forward_triton_grouped_gemm(*args).view(x.shape)
++        dense = {name: getattr(self.experts, name).view(torch.bfloat16) for name in ("gate_up_proj", "down_proj")}
++        out = moe_utils.swap_moe_weights_for_call(
++            self.experts, *dense.values(), moe_utils.forward_triton_grouped_gemm, *args[1:],
++        )
++        return x + out.view(x.shape)
++
++
++def _step(layers, forward, kept, reentrant):
++    x = torch.randn(2, 8, H, generator = torch.Generator().manual_seed(0)).bfloat16().requires_grad_()
++    h = x
++    for i, layer in enumerate(layers):
++        h = forward(layer, h) if i < kept else checkpoint(forward, layer, h, use_reentrant = reentrant)
++    h.float().square().mean().backward()
++    return h.detach(), x.grad
++
++
++@pytest.mark.parametrize("packed", [False, True])
++@pytest.mark.parametrize("kept", [0, 1, 3])
++@pytest.mark.parametrize("reentrant", [False, True])
++def test_layers_and_passes_share_one_graph(tuner_calls, packed, kept, reentrant):
++    torch.manual_seed(0)
++    layers = nn.ModuleList([_MoE(packed) for _ in range(3)])
++    want = _step(layers, _MoE.forward, kept, reentrant)
++    for layer in layers:  # as they are before the first training step
++        vars(layer.experts).pop("_unsloth_moe_configs"), vars(layer.experts).pop("_unsloth_moe_configs_key")
++    tuner_calls.clear()
++    counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
++    compiled = torch.compile(_MoE.forward, backend = counter, dynamic = True)
++    for _ in range(2):
++        got = _step(layers, compiled, kept, reentrant)
++        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
++    # The reentrant checkpoint runs its forward without gradients, which is a second graph.
++    assert counter.frame_count == (2 if reentrant and kept < 3 else 1)
++    assert set(tuner_calls) == {(E, H, I, TOP_K, torch.bfloat16, None), (E, I, H // 2, TOP_K, torch.bfloat16, None)}
++    assert not any(hasattr(layer.experts, "_unsloth_moe_configs") for layer in layers)
+diff --git a/unsloth_zoo/temporary_patches/moe_utils.py b/unsloth_zoo/temporary_patches/moe_utils.py
+index 57ef30bc4..d0392e799 100644
+--- a/unsloth_zoo/temporary_patches/moe_utils.py
++++ b/unsloth_zoo/temporary_patches/moe_utils.py
+@@ -6,6 +6,7 @@ import contextlib
+ import inspect
+ import json
+ import math
++import operator
+ import os
+ import shutil
+ import stat
+@@ -13,6 +14,7 @@ import tempfile
+ import sys
+ import threading
+ import time
++import types
+ import warnings
+ import importlib
+ import importlib.util
+@@ -7312,6 +7314,25 @@ def _triton_grouped_gemm_dims_supported(module, hidden_dim) -> bool:
+     return hidden_dim % m == 0 and intermediate_dim % m == 0
+ 
+ 
++@_assume_constant_result
++def _traced_triton_moe_configs(num_experts, hidden_dim, intermediate_dim, top_k, dtype, gate_up_dtype, down_dtype, device):
++    """What an eager forward_triton_grouped_gemm keeps in _unsloth_moe_configs; tuned while the first layer is traced."""
++    from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
++
++    weights = types.SimpleNamespace(
++        gate_up_proj = types.SimpleNamespace(dtype = gate_up_dtype), down_proj = types.SimpleNamespace(dtype = down_dtype),
++    )
++    second_dim = hidden_dim // 2 if hidden_dim % 2 == 0 else hidden_dim
++    configs = tuple(
++        get_or_autotune_moe_kernels(
++            num_experts = num_experts, hidden_dim = k, intermediate_dim = n, top_k = top_k, dtype = dtype,
++            **_moe_weight_dtype_kwargs(get_or_autotune_moe_kernels, weights, name, dtype, device),
++        )
++        for name, k, n in (("gate_up_proj", hidden_dim, intermediate_dim), ("down_proj", intermediate_dim, second_dim))
++    )
++    return (intermediate_dim, *configs)
++
++
+ def _triton_moe_tensors_on_gpu(module, hidden_states) -> bool:
+     """The backend is chosen once per process, but a call's tensors can still live off the GPU."""
+     if hidden_states.device.type != "cuda":
+@@ -7421,7 +7442,8 @@ def forward_triton_grouped_gemm(
+     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
+     from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_expert_bank
+ 
+-    if not hasattr(self, "_unsloth_moe_configs"):
++    traced = torch.compiler.is_compiling()
++    if not traced and not hasattr(self, "_unsloth_moe_configs"):
+         self._unsloth_moe_configs = None
+ 
+     use_separated_lora = _should_use_separated_lora()
+@@ -7456,17 +7478,26 @@ def forward_triton_grouped_gemm(
+     # A float32 X would run the GEMM in float32, whose default tile does not fit L4 shared memory.
+     gemm_hidden_states = hidden_states if hidden_states.dtype == compute_dtype else hidden_states.to(compute_dtype)
+ 
+-    # Re-select configs when dtypes or device change; a traced call keeps the last ones (tuner is not compiled).
++    # Re-select configs when dtypes or device change.
+     configs_key = (
+         compute_dtype,
+         getattr(self.gate_up_proj, "dtype", None),
+         getattr(self.down_proj, "dtype", None),
+         hidden_states.device,
+     )
+-    if getattr(self, "_unsloth_moe_configs_key", configs_key) != configs_key and not torch.compiler.is_compiling():
++    if not traced and getattr(self, "_unsloth_moe_configs_key", configs_key) != configs_key:
+         self._unsloth_moe_configs = None
+ 
+-    if self._unsloth_moe_configs is None:
++    if traced:
++        # Reading or setting them on self would give a layer's first call another graph than its later ones,
++        # and a checkpointed layer would then be recomputed with a graph that saves other tensors.
++        input_major = _experts_are_input_major(self, "gate_up_proj", hidden_dim)
++        moe_configs = _traced_triton_moe_configs(
++            # index() settles a traced size: only plain numbers reach a function whose result is baked in.
++            operator.index(self.num_experts), operator.index(hidden_dim),
++            operator.index(self.gate_up_proj.shape[-1 if input_major else 1] // 2), operator.index(top_k), *configs_key,
++        )
++    elif self._unsloth_moe_configs is None:
+         if _experts_are_input_major(self, "gate_up_proj", hidden_dim):
+             intermediate_dim = self.gate_up_proj.shape[-1] // 2
+         else:
+@@ -7500,7 +7531,7 @@ def forward_triton_grouped_gemm(
+         self._unsloth_moe_configs_key = configs_key
+         torch.cuda.empty_cache()
+ 
+-    intermediate_dim, gemm1_configs, gemm2_configs = self._unsloth_moe_configs
++    intermediate_dim, gemm1_configs, gemm2_configs = moe_configs if traced else self._unsloth_moe_configs
+     fwd_config_1, bwd_dX_config_1, bwd_dW_config_1 = gemm1_configs
+     fwd_config_2, bwd_dX_config_2, bwd_dW_config_2 = gemm2_configs
+ 
