@@ -40,6 +40,10 @@ if part in ("pcpu", "pvk"):
     run("whole", V, be, C, **T)
     for lab, c, o in (("o8", 192, 8), ("o16", 192, 16), ("o40", 192, 40), ("c250", 250, 8)): run(lab, "new", be, C, D % ("chunk", c), D % ("overlap", o), **T); cmp("whole", lab)
     cmp("o8", "o16"); cmp("o16", "o40")
+if part in ("mcpu", "pvk"):   # PocketTTS: whole clip, blocks of 125 frames, blocks of one frame, in both builds
+    be = "cpu" if part == "mcpu" else "vulkan"; T = {"TURNS": "1"}; C = "pocket:10,pocket:20,pocket:30"
+    for lab, pkg in (("mbase", V), ("mnew", "new")): run(lab, pkg, be, C, **T); run(lab + "1", pkg, be, C, "pocket_tts.use_full_mimi=false", **T)
+    for a, b in (("mbase1", "mnew1"), ("mbase", "mbase1"), ("mnew", "mnew1"), ("mbase", "mnew")): cmp(a, b)
 if part == "cpu":
     C = "pocket:5,pocket:10,pocket:20,pocket:60,irodori:5,irodori:20,clone:5:20"
     run("pbase", V, "cpu", C); run("pnew", "new", "cpu", C); cmp("pbase", "pnew")
