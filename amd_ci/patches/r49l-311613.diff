@@ -1,0 +1,315 @@
+diff --git a/studio/backend/core/inference/diffusion.py b/studio/backend/core/inference/diffusion.py
+index 9f0313995e..30944f9715 100644
+--- a/studio/backend/core/inference/diffusion.py
++++ b/studio/backend/core/inference/diffusion.py
+@@ -1422,7 +1422,7 @@ _DYNAMO_PARTIAL_RE = re.compile(
+ 
+ 
+ def dynamo_partial_init_message(exc: BaseException) -> Optional[str]:
+-    """Retrying in-process never recovers from a partial torch._dynamo import, so the remedy is a restart."""
++    """Each load tries to repair a partial torch._dynamo import first, so this one could not be repaired."""
+     seen: set[int] = set()
+     while exc is not None and id(exc) not in seen:
+         seen.add(id(exc))
+@@ -1430,7 +1430,7 @@ def dynamo_partial_init_message(exc: BaseException) -> Optional[str]:
+             return (
+                 "PyTorch's compiler module (torch._dynamo) ended up half-initialised in this "
+                 "process, so the image model could not finish loading. Restart Unsloth and load "
+-                "it again; this state does not clear on its own."
++                "it again."
+             )
+         # Stops at `raise ... from None`: the hidden inner error is unrelated.
+         exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+diff --git a/studio/backend/core/inference/diffusion_rocm_compile.py b/studio/backend/core/inference/diffusion_rocm_compile.py
+index ffc28243db..8301cc2bc5 100644
+--- a/studio/backend/core/inference/diffusion_rocm_compile.py
++++ b/studio/backend/core/inference/diffusion_rocm_compile.py
+@@ -29,7 +29,7 @@ ENV = "UNSLOTH_DIFFUSION_ROCM_COMPILE"
+ 
+ _lock = threading.Lock()
+ _lock_idle = threading.Lock()
+-# Never holds an OOM: that says the card was busy, not that the compiler is broken.
++# Never holds an OOM or a half-finished import: neither says that the compiler is broken.
+ _result: dict[Any, tuple[bool, str]] = {}
+ _SOURCES = ("diffusion_rocm_compile.py",)
+ _STORE: list = []
+@@ -183,12 +183,13 @@ def rocm_block_compile_probe(device: Any = None) -> tuple[bool, str]:
+             )
+             _result[index] = (ok, why)
+             return ok, why
++        _finish_compiler_import()
+         ok, why = _probe(torch, index)
+         (logger.info if ok else logger.warning)(
+             f"diffusion.speed: ROCm regional compile probe on cuda:{index}: "
+             f"{'ok' if ok else 'failed, staying eager'} ({why})"
+         )
+-        if not ok and "OutOfMemoryError" in why:
++        if not ok and ("OutOfMemoryError" in why or _half_imported(why)):
+             if memo is not None:
+                 memo[index] = (ok, why)
+         else:
+@@ -198,6 +199,23 @@ def rocm_block_compile_probe(device: Any = None) -> tuple[bool, str]:
+         return ok, why
+ 
+ 
++def _finish_compiler_import() -> None:
++    """The block reaches torch._inductor first, which breaks a torch._dynamo import on another thread."""
++    try:
++        from utils.torch_warmup import gate_torch_stack_import
++        gate_torch_stack_import("ROCm compile probe", logger)
++    except Exception as exc:  # noqa: BLE001 - the probe reports what is broken
++        logger.debug(f"diffusion.speed: dynamo import gate skipped: {exc}")
++
++
++def _half_imported(why: str) -> bool:
++    try:
++        from utils.torch_warmup import is_half_imported
++        return is_half_imported(why)
++    except Exception:  # noqa: BLE001
++        return False
++
++
+ def _namespace() -> Any:
+     if not _STORE:
+         try:
+diff --git a/studio/backend/tests/test_dynamo_import_race.py b/studio/backend/tests/test_dynamo_import_race.py
+index ac3fe7079f..fa8877ebfc 100644
+--- a/studio/backend/tests/test_dynamo_import_race.py
++++ b/studio/backend/tests/test_dynamo_import_race.py
+@@ -77,9 +77,25 @@ _CHILD = textwrap.dedent(
+     def warm():
+         result["warm"] = torch_warmup.ensure_dynamo_imported()
+ 
++    def rocm_probe():
++        from core.inference import diffusion_rocm_compile, rocm_bf16
++
++        rocm_bf16.is_rocm_torch = lambda _torch: True
++        probe = diffusion_rocm_compile._probe
++        diffusion_rocm_compile._probe = lambda torch, index: probe(torch, 0, torch.device("cpu"))
++        diffusion_rocm_compile._slot = lambda *_args: None
++        why = diffusion_rocm_compile.rocm_block_compile_probe(0)[1]
++        return "ok" if "torch._" not in why else why
++
++    def ungated():
++        import torch._inductor.utils
++        return True
++
++    readers = {"download": hf_xet_fallback._load_shared, "probe": rocm_probe, "ungated": ungated}
++
+     def download():
+         try:
+-            result["download"] = hf_xet_fallback._load_shared()
++            result["download"] = readers[sys.argv[3]]()
+         except BaseException as exc:
+             result["download"] = repr(exc)
+         result["download_error"] = repr(hf_xet_fallback._shared_import_error)
+@@ -95,6 +111,7 @@ _CHILD = textwrap.dedent(
+     r.join(300)
+ 
+     # What the next image load would see: the process is either whole or poisoned.
++    result["load_gate"] = torch_warmup.gate_torch_stack_import("image load")
+     try:
+         import torch._dynamo.utils
+         import torch._inductor.utils
+@@ -108,7 +125,11 @@ _CHILD = textwrap.dedent(
+ )
+ 
+ 
+-def _run(tmp_path: Path, extra_env: dict | None = None) -> dict:
++def _run(
++    tmp_path: Path,
++    extra_env: dict | None = None,
++    reader: str = "download",
++) -> dict:
+     fake = tmp_path / "fake_site"
+     (fake / "unsloth_zoo").mkdir(parents = True)
+     (fake / "unsloth_zoo" / "__init__.py").write_text("")
+@@ -121,7 +142,7 @@ def _run(tmp_path: Path, extra_env: dict | None = None) -> dict:
+     env.pop("UNSLOTH_STUDIO_DISABLE_DYNAMO_IMPORT_GATE", None)
+     env.update(extra_env or {})
+     proc = subprocess.run(
+-        [sys.executable, str(script), str(_BACKEND), str(fake)],
++        [sys.executable, str(script), str(_BACKEND), str(fake), reader],
+         capture_output = True,
+         text = True,
+         timeout = 900,
+@@ -139,10 +160,45 @@ def test_download_racing_the_warm_dynamo_import_leaves_torch_whole(tmp_path):
+         "warm": True,
+         "download": True,
+         "download_error": "None",
++        "load_gate": True,
+         "after": True,
+     }, result
+ 
+ 
++def test_the_rocm_compile_probe_racing_the_page_leaves_torch_whole(tmp_path):
++    result = _run(tmp_path, reader = "probe")
++    assert result["warm"] is True, result
++    assert result["download"] == "ok", result
++    assert result["load_gate"] is True and result["after"] is True, result
++
++
++def test_a_load_repairs_what_an_ungated_import_broke(tmp_path):
++    result = _run(tmp_path, reader = "ungated")
++    assert result["load_gate"] is True and result["after"] is True, result
++
++
++def test_a_probe_that_met_a_half_finished_import_is_asked_again(monkeypatch):
++    from core.inference import diffusion_rocm_compile as rocm_compile, rocm_bf16
++    from utils import torch_warmup
++
++    half = (
++        "AttributeError: partially initialized module 'torch._dynamo' has no attribute 'utils' "
++        "(most likely due to a circular import)"
++    )
++    answers = [(False, half), (True, "0.1 s")]
++    monkeypatch.setattr(rocm_bf16, "is_rocm_torch", lambda _torch: True)
++    monkeypatch.setattr(torch_warmup, "gate_torch_stack_import", lambda *_args: True)
++    monkeypatch.setattr(rocm_compile, "_result", {})
++    monkeypatch.setattr(rocm_compile, "_slot", lambda *_args: None)
++    monkeypatch.setattr(rocm_compile, "_probe", lambda *_args: answers.pop(0))
++    monkeypatch.delenv(rocm_compile.ENV, raising = False)
++    with rocm_compile.load_scope():
++        assert rocm_compile.rocm_block_compile_probe(0) == (False, half)
++        assert rocm_compile.rocm_block_compile_probe(0) == (False, half)  # once per load
++    assert rocm_compile.rocm_block_compile_probe(0) == (True, "0.1 s")
++    assert rocm_compile.rocm_block_compile_known(0) is True
++
++
+ def test_kill_switch_restores_the_ungated_download(tmp_path, monkeypatch):
+     from utils import torch_warmup
+ 
+diff --git a/studio/backend/tests/test_dynamo_import_window.py b/studio/backend/tests/test_dynamo_import_window.py
+index 3211af3d51..c1267a708d 100644
+--- a/studio/backend/tests/test_dynamo_import_window.py
++++ b/studio/backend/tests/test_dynamo_import_window.py
+@@ -36,10 +36,11 @@ def _fake_torch(monkeypatch, *, bind_utils: bool):
+     return torch
+ 
+ 
+-def test_reports_false_when_utils_is_not_bound_on_the_parent(warm, monkeypatch):
++def test_binds_utils_when_a_repeated_import_left_it_off_the_parent(warm, monkeypatch):
+     """An import probe would falsely pass; only an attribute read shows it."""
+-    _fake_torch(monkeypatch, bind_utils = False)
+-    assert warm.ensure_dynamo_imported() is False
++    torch = _fake_torch(monkeypatch, bind_utils = False)
++    assert warm.ensure_dynamo_imported() is True
++    assert torch._dynamo.utils is sys.modules["torch._dynamo.utils"]
+ 
+ 
+ def test_reports_true_and_latches_once_dynamo_is_whole(warm, monkeypatch):
+diff --git a/studio/backend/utils/torch_warmup.py b/studio/backend/utils/torch_warmup.py
+index 2bb716b106..f2a2357c91 100644
+--- a/studio/backend/utils/torch_warmup.py
++++ b/studio/backend/utils/torch_warmup.py
+@@ -10,6 +10,7 @@ import importlib
+ import importlib.machinery
+ import importlib.util
+ import os
++import re
+ import sys
+ import threading
+ import time
+@@ -271,6 +272,84 @@ def _prime_cuda_driver() -> None:
+         logger.debug("cuda driver prime skipped: %r", exc)
+ 
+ 
++_COMPILER_PACKAGES = ("torch._dynamo", "torch._inductor")
++_COMPILER_IMPORT_TRIES = 5
++_HALF_IMPORTED = re.compile(
++    r"partially initialized module 'torch\.|deadlock detected by _ModuleLock|"
++    r"cannot import name .* from 'torch\._(dynamo|inductor)|KeyError: 'torch\._(dynamo|inductor)|"
++    r"module 'torch\._dynamo' has no attribute 'utils'"
++)
++
++
++def is_half_imported(error: str) -> bool:
++    """Two threads imported torch's compiler at once; a later try can work."""
++    return bool(_HALF_IMPORTED.search(error))
++
++
++def _bind_compiler_submodules() -> None:
++    """A repeated import takes submodules from sys.modules without setting them on the new parent."""
++    for name, module in list(sys.modules.items()):
++        parent, _, child = name.rpartition(".")
++        if module is None or not name.startswith(tuple(f"{p}." for p in _COMPILER_PACKAGES)):
++            continue
++        package = sys.modules.get(parent)
++        if package is not None and child not in vars(package):
++            setattr(package, child, module)
++
++
++class _RebindingLoader(importlib.machinery.SourceFileLoader):
++    def exec_module(self, module) -> None:
++        _bind_compiler_submodules()  # the new, still empty package is in sys.modules by now
++        super().exec_module(module)
++
++
++class _RebindingFinder:
++    def find_spec(
++        self,
++        name,
++        path = None,
++        target = None,
++    ):
++        if not name.startswith(_COMPILER_PACKAGES):
++            return None
++        spec = importlib.machinery.PathFinder.find_spec(name, path, target)
++        if (
++            spec is None
++            or spec.submodule_search_locations is None
++            or type(spec.loader) is not importlib.machinery.SourceFileLoader
++        ):
++            return None
++        spec.loader = _RebindingLoader(spec.loader.name, spec.loader.path)
++        return spec
++
++
++def _import_dynamo() -> None:
++    import torch._dynamo  # noqa: PLC0415
++    import torch._dynamo.utils  # noqa: F401, PLC0415
++
++
++def _import_dynamo_again(log) -> None:
++    finder = _RebindingFinder()
++    sys.meta_path.insert(0, finder)
++    try:
++        for attempt in range(1, _COMPILER_IMPORT_TRIES + 1):
++            try:
++                _import_dynamo()
++                break
++            except Exception:  # noqa: BLE001
++                if attempt == _COMPILER_IMPORT_TRIES:
++                    raise
++                time.sleep(0.05 * 2**attempt)  # the other thread's import has to end first
++        try:
++            import torch._inductor  # noqa: F401, PLC0415
++        except Exception as exc:  # noqa: BLE001 -- only compiling needs it
++            log.debug("torch._inductor import failed: %r", exc)
++    finally:
++        sys.meta_path.remove(finder)
++    _bind_compiler_submodules()
++    log.info("torch._dynamo: repaired after two threads imported it at once")
++
++
+ def ensure_dynamo_imported(
+     log = None,
+     reason: Optional[str] = None,
+@@ -310,8 +389,15 @@ def ensure_dynamo_imported(
+             from utils.large_file_maps import install as _open_files_larger_than_ram  # noqa: PLC0415
+ 
+             _open_files_larger_than_ram(log)
+-            import torch._dynamo  # noqa: PLC0415
+-            import torch._dynamo.utils  # noqa: F401, PLC0415
++            try:
++                _import_dynamo()
++                repair = getattr(torch._dynamo, "utils", None) is None
++            except Exception:  # noqa: BLE001
++                if not any(name.startswith("torch._dynamo.") for name in list(sys.modules)):
++                    raise
++                repair = True
++            if repair:
++                _import_dynamo_again(log or logger)
+ 
+             from utils.torch_native_fallback import install as _keep_torch_bmm_working  # noqa: PLC0415
+ 
