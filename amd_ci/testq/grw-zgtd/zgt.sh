@@ -1,0 +1,1 @@
+here=$(cd "$(dirname "$0")" && pwd); out=${TESTQ_OUT:-$PWD/out}; mkdir -p $out; [ -f $here/env_amd.sh ] && . $here/env_amd.sh; python -u $here/zgt.py 2>&1 | tee $out/zgt.log | grep -E "^(TREE|ROW|DONE)|Error"; grep -q ^DONE $out/zgt.log
