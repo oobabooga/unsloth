@@ -1,0 +1,500 @@
+diff --git a/studio/backend/core/library.py b/studio/backend/core/library.py
+index 9fa331636cb..191f053a98d 100644
+--- a/studio/backend/core/library.py
++++ b/studio/backend/core/library.py
+@@ -557,11 +557,18 @@ def _listed_file(gallery: _Gallery, root: Path, record_id: str) -> Optional[Path
+ _MEDIA_PROMPT_CHARS = 500
+ 
+ 
++def prompt_key(line: str) -> dict:
++    if len(line) < _MEDIA_PROMPT_CHARS:
++        return {}
++    return {"promptKey": hashlib.sha256(line.encode("utf-8", "surrogatepass")).hexdigest()}
++
++
+ def _media_details(record: dict) -> dict:
+     from core.inference import image_sources
+ 
+     full = str(record.get("prompt") or record.get("text") or "").strip()
+-    prompt = " ".join(full.split())[:_MEDIA_PROMPT_CHARS]
++    line = " ".join(full.split())
++    prompt = line[:_MEDIA_PROMPT_CHARS]
+     source = image_sources.entry(record.get("sources"), "init")
+     return {
+         "width": record.get("width"),
+@@ -569,6 +576,7 @@ def _media_details(record: dict) -> dict:
+         "durationS": record.get("duration_s"),
+         "prompt": prompt,
+         "promptCut": prompt != full,
++        **prompt_key(line),
+         "draft": bool(record.get("draft")),
+         "orderAt": record.get("order_at"),
+         "edited": source is not None,
+diff --git a/studio/backend/routes/prompts.py b/studio/backend/routes/prompts.py
+index 374dfaba643..1fc24fcdc04 100644
+--- a/studio/backend/routes/prompts.py
++++ b/studio/backend/routes/prompts.py
+@@ -53,9 +53,14 @@ class BulkListsRequest(BaseModel):
+     lists: list[PromptList]
+ 
+ 
++def _listed_entry(entry: dict) -> dict:
++    from core.library import prompt_key
++    return {**entry, **prompt_key(" ".join(entry["text"].split()))}
++
++
+ @router.get("/entries")
+ def get_entries(current_subject: str = Depends(get_current_subject)):
+-    return {"entries": list_prompt_entries()}
++    return {"entries": [_listed_entry(entry) for entry in list_prompt_entries()]}
+ 
+ 
+ @router.put("/entries/{entry_id}")
+@@ -66,7 +71,7 @@ def put_entry(
+ ):
+     if entry.id != entry_id:
+         raise HTTPException(status_code = 400, detail = "ID mismatch")
+-    return upsert_prompt_entry(entry.model_dump())
++    return _listed_entry(upsert_prompt_entry(entry.model_dump()))
+ 
+ 
+ @router.delete("/entries/{entry_id}", status_code = 204)
+diff --git a/studio/backend/tests/test_library_routes.py b/studio/backend/tests/test_library_routes.py
+index 4bd00ae4dd0..41dcb9820f2 100644
+--- a/studio/backend/tests/test_library_routes.py
++++ b/studio/backend/tests/test_library_routes.py
+@@ -748,6 +748,45 @@ def test_a_prompt_the_listing_shortens_is_there_in_full(client, monkeypatch):
+         assert client.get(url, params = {"id": missing}).status_code == 404
+ 
+ 
++def test_shortened_prompts_are_keyed_by_the_whole_text(client, monkeypatch):
++    monkeypatch.setattr(library, "_SOURCES", (library._image_items,))
++    start = "word " * 100
++    prompts = [start + "red", start + "blue", "  " + start + "blue\n", start + "yellow"]
++    ids = [_gallery_image(prompt) for prompt in prompts]
++    items = _items(client)[0]
++    media = [items[f"image:{id}"]["media"] for id in ids]
++    assert all(row["prompt"] == start and row["promptCut"] for row in media)
++    red, blue, repeat, yellow = [row["promptKey"] for row in media]
++    assert blue == repeat and len({red, blue, yellow}) == 3
++
++
++@pytest.mark.parametrize("length, keyed", [(499, False), (500, True)])
++def test_a_prompt_as_long_as_the_cut_is_keyed(length, keyed):
++    assert ("promptKey" in library._media_details({"prompt": "x" * length})) is keyed
++
++
++def test_half_an_emoji_does_not_hide_the_gallery():
++    assert library._media_details({"prompt": "x" * 500 + "\ud83d"})["promptKey"]
++
++
++def test_bookmarks_match_whole_prompts_with_spacing_collapsed(client, monkeypatch):
++    from routes import prompts
++
++    client.app.include_router(prompts.router, prefix = "/api/prompts")
++    monkeypatch.setattr(library, "_SOURCES", (library._image_items,))
++    line = "word " * 100 + "blue"
++    multi = line.replace(" ", "\n", 1)
++    first, second = _gallery_image(line), _gallery_image(multi)
++    items = _items(client)[0]
++    plain, wrapped = [items[f"image:{id}"]["media"] for id in (first, second)]
++    assert plain["promptKey"] == wrapped["promptKey"]
++    url = "/api/prompts/entries"
++    entry = {"id": "p", "name": "Blue", "text": multi, "createdAt": 1, "updatedAt": 1}
++    saved = client.put(f"{url}/p", json = entry).json()
++    assert saved["promptKey"] == plain["promptKey"]
++    assert client.get(url).json()["entries"] == [saved]
++
++
+ def test_generated_audio_and_video_are_listed_and_deleted(client, monkeypatch):
+     import routes.video as video_routes
+     from core.inference import audio_gallery, video_gallery
+diff --git a/studio/frontend/src/features/chat/api/prompts-api.ts b/studio/frontend/src/features/chat/api/prompts-api.ts
+index 5b28c66a19e..b1bab1626c1 100644
+--- a/studio/frontend/src/features/chat/api/prompts-api.ts
++++ b/studio/frontend/src/features/chat/api/prompts-api.ts
+@@ -14,6 +14,7 @@ export interface PromptEntry {
+   updatedAt: number;
+   kind?: PromptKind | null;
+   itemId?: string | null;
++  promptKey?: string;
+ }
+ 
+ export interface PromptListEntry {
+diff --git a/studio/frontend/src/features/create/ideas.tsx b/studio/frontend/src/features/create/ideas.tsx
+index 5660160fb15..819d2c49fb6 100644
+--- a/studio/frontend/src/features/create/ideas.tsx
++++ b/studio/frontend/src/features/create/ideas.tsx
+@@ -552,12 +552,14 @@ function PromptRow({
+   text,
+   name,
+   item,
++  past,
+   kind,
+   onPick,
+ }: {
+   text: string;
+   name?: string;
+   item?: LibraryItem;
++  past?: boolean;
+   kind: PromptKind;
+   onPick: (text: string) => void;
+ }) {
+@@ -599,7 +601,7 @@ function PromptRow({
+           </span>
+         </span>
+       </button>
+-      <SavePromptButton text={text} kind={kind} itemId={item?.id} />
++      <SavePromptButton text={text} kind={kind} item={past ? item : undefined} />
+     </div>
+   );
+ }
+@@ -680,6 +682,7 @@ function PastPrompts({
+           <PromptRow
+             key={item.id}
+             text={wallPrompt(item).trim()}
++            past
+             item={item}
+             kind={kind}
+             onPick={() => onPick(item)}
+diff --git a/studio/frontend/src/features/create/save-prompt.tsx b/studio/frontend/src/features/create/save-prompt.tsx
+index 3278db5c741..5e869eb9ab9 100644
+--- a/studio/frontend/src/features/create/save-prompt.tsx
++++ b/studio/frontend/src/features/create/save-prompt.tsx
+@@ -25,10 +25,10 @@ import {
+ export function SavePromptButton({
+   text,
+   kind,
+-  itemId,
++  item,
+   className,
+-}: { text: string; kind: PromptKind; itemId?: string; className?: string }) {
+-  const { saved, toggle } = useSavedPrompt(text);
++}: { text: string; kind: PromptKind; item?: LibraryItem; className?: string }) {
++  const { saved, toggle } = useSavedPrompt(text, item);
+   const loaded = useSavedPrompts((s) => s.loaded);
+   useEffect(() => {
+     if (!loaded) void useSavedPrompts.getState().load();
+@@ -41,7 +41,7 @@ export function SavePromptButton({
+           type="button"
+           aria-label={label}
+           data-saved={saved || undefined}
+-          onClick={() => void toggle(kind, itemId)}
++          onClick={() => void toggle(kind)}
+           className={cn(
+             "grid size-8 shrink-0 cursor-pointer place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-wash-8 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-saved:text-control-accent",
+             className,
+diff --git a/studio/frontend/src/features/create/saved-prompt-list.ts b/studio/frontend/src/features/create/saved-prompt-list.ts
+index 06b52e9a930..49f97c8cb1a 100644
+--- a/studio/frontend/src/features/create/saved-prompt-list.ts
++++ b/studio/frontend/src/features/create/saved-prompt-list.ts
+@@ -5,6 +5,8 @@ import type { PromptEntry, PromptKind } from "@/features/chat/api/prompts-api";
+ import type { LibraryItem } from "@/features/library";
+ import { matchesSearch, searchTerms } from "@/lib/search-match";
+ 
++import { promptIdentity } from "./wall-items";
++
+ const NAME_LENGTH = 60;
+ 
+ export function nameFor(text: string): string {
+@@ -15,19 +17,12 @@ export function nameFor(text: string): string {
+   return `${space > NAME_LENGTH / 2 ? cut.slice(0, space) : cut}…`;
+ }
+ 
+-const TILE_LENGTH = 500;
+ const inOneLine = (text: string) => text.trim().split(/\s+/).join(" ");
+-const asListed = (text: string) =>
+-  [...inOneLine(text)].slice(0, TILE_LENGTH).join("").trimEnd();
+ 
+-export const savedAs = (entries: readonly PromptEntry[], text: string) => {
+-  const wanted = inOneLine(text);
++export const savedAs = (entries: readonly PromptEntry[], text: string, item?: LibraryItem) => {
++  const wanted = item ? promptIdentity(item) : inOneLine(text);
+   if (!wanted) return undefined;
+-  const same = entries.find((entry) => inOneLine(entry.text) === wanted);
+-  // Only a text as long as a tile's (one less where the cut fell on a space) may be a shortened one.
+-  const length = [...wanted].length;
+-  if (same || length < TILE_LENGTH - 1 || length > TILE_LENGTH) return same;
+-  return entries.find((entry) => asListed(entry.text) === wanted);
++  return entries.find((entry) => entry.promptKey === wanted || inOneLine(entry.text) === wanted);
+ };
+ 
+ export function savedFor(
+@@ -51,8 +46,8 @@ export function pictureOf(
+ ): LibraryItem | undefined {
+   const own = items.find(({ id }) => id === entry.itemId);
+   if (own) return own;
+-  const text = asListed(entry.text);
++  const wanted = entry.promptKey ?? inOneLine(entry.text);
+   return items
+-    .filter((item) => !item.archived && item.media?.prompt?.trim() === text)
++    .filter((item) => !item.archived && promptIdentity(item) === wanted)
+     .sort((a, b) => b.createdAt - a.createdAt)[0];
+ }
+diff --git a/studio/frontend/src/features/create/saved-prompts.ts b/studio/frontend/src/features/create/saved-prompts.ts
+index 1e5c6bbe63c..9b5d61c1279 100644
+--- a/studio/frontend/src/features/create/saved-prompts.ts
++++ b/studio/frontend/src/features/create/saved-prompts.ts
+@@ -14,7 +14,6 @@ import {
+ import type { LibraryItem } from "@/features/library";
+ import { fullPrompt } from "@/features/library/api";
+ import { audioWorkflow } from "@/features/library/audio-items";
+-import { useLibraryStore } from "@/features/library/store";
+ import { toast } from "@/lib/toast";
+ 
+ import { nameFor, savedAs } from "./saved-prompt-list";
+@@ -24,7 +23,7 @@ interface SavedPrompts {
+   entries: readonly PromptEntry[];
+   loaded: boolean;
+   load: () => Promise<void>;
+-  save: (text: string, kind: PromptKind, source?: string | LibraryItem) => Promise<boolean>;
++  save: (text: string, kind: PromptKind, item?: LibraryItem) => Promise<boolean>;
+   remove: (entry: PromptEntry) => Promise<void>;
+ }
+ 
+@@ -50,8 +49,11 @@ export const useSavedPrompts = create<SavedPrompts>((set, get) => {
+     const asked = session;
+     set({ entries: [entry, ...get().entries] });
+     try {
+-      await write(() => savePromptEntry(entry));
+-      return asked === session;
++      const saved = await write(() => savePromptEntry(entry));
++      if (asked !== session) return false;
++      if (saved.promptKey)
++        set({ entries: get().entries.map((row) => row === entry ? saved : row) });
++      return true;
+     } catch (error) {
+       if (asked !== session) return false;
+       set({ entries: get().entries.filter(({ id }) => id !== entry.id) });
+@@ -77,11 +79,8 @@ export const useSavedPrompts = create<SavedPrompts>((set, get) => {
+       } catch {
+       }
+     },
+-    save: async (listed, kind, source) => {
++    save: async (listed, kind, item) => {
+       const asked = session;
+-      const item = typeof source === "string"
+-        ? useLibraryStore.getState().items.find(({ id }) => id === source)
+-        : source;
+       let text = listed;
+       try {
+         if (item?.media?.promptCut) text = await fullPrompt(item);
+@@ -90,7 +89,7 @@ export const useSavedPrompts = create<SavedPrompts>((set, get) => {
+         return false;
+       }
+       if (asked !== session) return false;
+-      if (typeof source === "object" && savedAs(get().entries, text)) {
++      if (item && savedAs(get().entries, text)) {
+         toast("Already in your saved prompts");
+         return false;
+       }
+@@ -102,7 +101,8 @@ export const useSavedPrompts = create<SavedPrompts>((set, get) => {
+         createdAt: now,
+         updatedAt: now,
+         kind,
+-        itemId: typeof source === "string" ? source : source?.id ?? null,
++        itemId: item?.id ?? null,
++        promptKey: item?.media?.promptKey,
+       });
+     },
+     remove: async (entry) => {
+@@ -130,14 +130,14 @@ if (typeof window !== "undefined")
+     useSavedPrompts.setState({ entries: [], loaded: false });
+   });
+ 
+-export function useSavedPrompt(text: string) {
+-  const entry = useSavedPrompts((s) => savedAs(s.entries, text));
++export function useSavedPrompt(text: string, item?: LibraryItem) {
++  const entry = useSavedPrompts((s) => savedAs(s.entries, text, item));
+   return {
+     saved: entry !== undefined,
+-    toggle: (kind: PromptKind, itemId?: string) =>
++    toggle: (kind: PromptKind) =>
+       entry
+         ? useSavedPrompts.getState().remove(entry)
+-        : useSavedPrompts.getState().save(text, kind, itemId),
++        : useSavedPrompts.getState().save(text, kind, item),
+   };
+ }
+ 
+diff --git a/studio/frontend/src/features/create/wall-items.ts b/studio/frontend/src/features/create/wall-items.ts
+index 355132dcfc9..4b355e4c81f 100644
+--- a/studio/frontend/src/features/create/wall-items.ts
++++ b/studio/frontend/src/features/create/wall-items.ts
+@@ -59,6 +59,15 @@ const withoutExtension = (name: string) =>
+ export const wallPrompt = (item: LibraryItem): string =>
+   item.media?.prompt || withoutExtension(item.fileName ?? item.name);
+ 
++const CUT_LENGTH = 500;
++
++// A cut prompt without a key must not match another.
++export function promptIdentity({ media }: LibraryItem): string | undefined {
++  if (media?.promptKey) return media.promptKey;
++  if (media?.promptCut && [...media.prompt].length >= CUT_LENGTH) return undefined;
++  return media?.prompt?.trim() || undefined;
++}
++
+ export function wallName(item: LibraryItem): string {
+   const own = item.fileName ?? item.name;
+   if (item.name === own) return wallPrompt(item);
+@@ -91,7 +100,8 @@ export function pastPromptItems(
+     )
+     .sort((a, b) => b.createdAt - a.createdAt)
+     .filter((item) => {
+-      const prompt = wallPrompt(item).trim();
++      const prompt = promptIdentity(item);
++      if (!prompt) return true;
+       if (seen.has(prompt)) return false;
+       seen.add(prompt);
+       return true;
+diff --git a/studio/frontend/src/features/library/api.ts b/studio/frontend/src/features/library/api.ts
+index 068213f238a..6f9dfa53891 100644
+--- a/studio/frontend/src/features/library/api.ts
++++ b/studio/frontend/src/features/library/api.ts
+@@ -48,6 +48,7 @@ export interface LibraryMedia {
+   durationS: number | null;
+   prompt: string;
+   promptCut?: boolean;
++  promptKey?: string;
+   draft?: boolean;
+   orderAt?: number | null;
+   edited?: boolean;
+diff --git a/studio/frontend/tests/create-saved-prompts.test.ts b/studio/frontend/tests/create-saved-prompts.test.ts
+index ad554bef6f2..ec9229c1101 100644
+--- a/studio/frontend/tests/create-saved-prompts.test.ts
++++ b/studio/frontend/tests/create-saved-prompts.test.ts
+@@ -38,14 +38,24 @@ test("a prompt is saved once, whatever space is around it", () => {
+   assert.equal(savedAs([entry("b", { text: "" })], "  "), undefined);
+ });
+ 
+-test("a long prompt saved whole is known by its shortened tile", () => {
++test("a shortened tile and its picture match the whole saved prompt", () => {
+   const whole = `Line one.\n\n${"word ".repeat(200)}`;
+-  const listed = [...whole.trim().split(/\s+/).join(" ")]
+-    .slice(0, 500)
+-    .join("");
+-  const saved = entry("long", { text: whole });
+-  assert.equal(savedAs([saved], listed)?.id, "long");
+-  assert.equal(pictureOf(saved, [item("image:a", listed)])?.id, "image:a");
++  const listed = whole.trim().replace(/\s+/g, " ").slice(0, 500);
++  const saved = entry("long", { text: whole, promptKey: "red" });
++  const tile = (id: string, createdAt: number, promptKey?: string) =>
++    item(id, listed, {
++      createdAt,
++      media: { prompt: listed, promptCut: true, promptKey } as LibraryItem["media"],
++    });
++  const red = tile("image:a", 1, "red");
++  const yellow = tile("image:b", 2, "yellow");
++  const unknown = tile("image:c", 3);
++  assert.equal(savedAs([saved], listed, red), saved);
++  assert.equal(savedAs([saved], listed, yellow), undefined);
++  assert.equal(savedAs([saved], listed, unknown), undefined);
++  assert.equal(savedAs([saved], listed), undefined);
++  assert.equal(savedAs([saved], whole.replace(/\s+/g, " ")), saved);
++  assert.equal(pictureOf(saved, [red, yellow, unknown]), red);
+ });
+ 
+ test("a saved prompt shows the picture it came from, or the latest made with it", () => {
+@@ -69,3 +79,12 @@ test("long prompts that only start the same are two prompts", () => {
+   assert.equal(savedAs(entries, `${start}two`), undefined);
+   assert.equal(savedAs(entries, `${start}one`)?.id, "one");
+ });
++
++test("a complete 499 or 500 character prompt never removes a longer bookmark", () => {
++  for (const prefix of ["x".repeat(499), "x".repeat(500)]) {
++    const saved = entry("long", { text: `${prefix} red` });
++    assert.equal(savedAs([saved], prefix), undefined);
++    assert.equal(savedAs([saved], `${prefix} blue`), undefined);
++    assert.equal(savedAs([saved], `${prefix} red`), saved);
++  }
++});
+diff --git a/studio/frontend/tests/create-wall.test.ts b/studio/frontend/tests/create-wall.test.ts
+index 3a922440310..a9f72ee0803 100644
+--- a/studio/frontend/tests/create-wall.test.ts
++++ b/studio/frontend/tests/create-wall.test.ts
+@@ -155,6 +155,25 @@ test("up in an empty prompt walks back through what was made, each prompt once",
+   );
+ });
+ 
++test("history keeps distinct endings but only the latest copy of a whole prompt", () => {
++  const prompt = "x".repeat(500);
++  const cut = (id: string, createdAt: number, promptKey?: string) =>
++    item(`image:${id}`, { createdAt, ...media({ prompt, promptCut: true, promptKey }) });
++  const library = [
++    item("image:exact", media({ prompt })),
++    cut("red", 1, "red"),
++    cut("blue", 2, "blue"),
++    cut("new-blue", 3, "blue"),
++    cut("yellow", 4, "yellow"),
++    cut("unknown", 5),
++    item("image:lines", { createdAt: 6, ...media({ prompt: "a fox", promptCut: true }) }),
++    item("image:line", { createdAt: 0, ...media({ prompt: "a fox" }) }),
++  ];
++  assert.deepEqual(ids(pastPromptItems(library, "image")), [
++    "image:lines", "image:unknown", "image:yellow", "image:new-blue", "image:red", "image:exact",
++  ]);
++});
++
+ test("a run opened large turns into its own picture, not one that was there, archived or of another kind", () => {
+   const items = [
+     item("image:old", { createdAt: 9 }),
+diff --git a/studio/frontend/tests/saved-prompts-refresh.test.ts b/studio/frontend/tests/saved-prompts-refresh.test.ts
+index 0191de14d1e..55537fbf032 100644
+--- a/studio/frontend/tests/saved-prompts-refresh.test.ts
++++ b/studio/frontend/tests/saved-prompts-refresh.test.ts
+@@ -33,11 +33,11 @@ test("a list read around a save never drops the prompt being saved", async () =>
+         savePromptEntry: async (entry: PromptEntry) => {
+           await new Promise<void>((resolve) => (finishSave = resolve));
+           server.unshift(entry);
++          return entry;
+         },
+       },
+       "@/features/library/api": {},
+       "@/features/library/audio-items": {},
+-      "@/features/library/store": { useLibraryStore: { getState: () => ({ items: [] }) } },
+       "@/lib/toast": { toast: { error: () => undefined } },
+       "./saved-prompt-list": { nameFor: (text: string) => text },
+       "./wall-items": {},
+@@ -69,19 +69,27 @@ test("loading a full prompt reads it once and discards a save after sign-out", a
+       "@/features/auth": { AUTH_SESSION_CLEARED_EVENT: "signed-out" },
+       "@/features/chat/api/prompts-api": {
+         listPromptEntries: async () => [],
+-        savePromptEntry: async (entry: PromptEntry) => writes.push(entry.text),
++        savePromptEntry: async (entry: PromptEntry) => {
++          writes.push(entry.text);
++          return { ...entry, promptKey: "full" };
++        },
++      },
++      "@/features/library/api": {
++        fullPrompt: async ({ id }: typeof item) => {
++          reads++;
++          if (id !== item.id) throw new Error("Item not found");
++          return "a fox in snow";
++        },
+       },
+-      "@/features/library/api": { fullPrompt: async () => { reads++; return "a fox in snow"; } },
+       "@/features/library/audio-items": {},
+-      "@/features/library/store": { useLibraryStore: { getState: () => ({ items: [item] }) } },
+-      "@/lib/toast": { toast: () => {} },
++      "@/lib/toast": { toast: Object.assign(() => {}, { error: () => {} }) },
+       "./saved-prompt-list": { nameFor: String, savedAs: () => undefined },
+       "./wall-items": { wallMedia: () => "image" },
+     },
+   );
+   const { save, load } = useSavedPrompts.getState();
+   await load();
+-  const pending = [save("a fox", "image", item.id), savePromptOf(item)];
++  const pending = [save("a fox", "image", item), savePromptOf(item)];
+   fireWindowEvent("signed-out", {});
+   await Promise.all(pending);
+   assert.deepEqual(writes, []);
+@@ -90,4 +98,9 @@ test("loading a full prompt reads it once and discards a save after sign-out", a
+   await savePromptOf(item);
+   assert.equal(reads, 1);
+   assert.deepEqual(writes, ["a fox in snow"]);
++  const saved = useSavedPrompts.getState().entries;
++  assert.equal(saved[0].promptKey, "full");
++  assert.equal(await save("a fox", "image", { ...item, id: "image:gone" }), false);
++  assert.deepEqual(useSavedPrompts.getState().entries, saved);
++  assert.deepEqual(writes, ["a fox in snow"]);
+ });
