@@ -1,0 +1,713 @@
+diff --git a/studio/backend/core/inference/diffusion_engine_router.py b/studio/backend/core/inference/diffusion_engine_router.py
+index 7c2b4e848c2..f3831b0ee73 100644
+--- a/studio/backend/core/inference/diffusion_engine_router.py
++++ b/studio/backend/core/inference/diffusion_engine_router.py
+@@ -1140,6 +1140,8 @@ def select_and_activate_engine(
+         # Before lora_guard, so a CPU-only GGUF gets the actionable reason.
+         raise ValueError(cpu_gguf_refusal(reason))
+     lora_guard(choice)
++    # On an NVIDIA card PyTorch may still draw, and refuses by itself where it was seen to fail.
++    outgrows_torch = outgrows_torch and backend != "cuda"
+     if requested == ENGINE_SD_CPP or outgrows_torch or native_gguf_only(fam, model_kind):
+         # Refuse before anything unloads rather than silently fall back to diffusers.
+         failure = None if binary or server_binary else last_native_start_failure()
+@@ -1504,7 +1506,9 @@ def predict_engine(
+             )
+         )
+     if choice != ENGINE_SD_CPP and (
+-        requested == ENGINE_SD_CPP or outgrows_torch or native_gguf_only(fam, model_kind)
++        requested == ENGINE_SD_CPP
++        or (outgrows_torch and backend != "cuda")
++        or native_gguf_only(fam, model_kind)
+     ):
+         if package_refusal is not None:
+             raise NativePackageMissing(package_refusal)
+diff --git a/studio/backend/core/inference/diffusion_windows_room.py b/studio/backend/core/inference/diffusion_windows_room.py
+index 2bffabd67cf..43935cb0e29 100644
+--- a/studio/backend/core/inference/diffusion_windows_room.py
++++ b/studio/backend/core/inference/diffusion_windows_room.py
+@@ -12,6 +12,7 @@ import time
+ from typing import Any, NamedTuple, Optional
+ 
+ _CARD_12_GB = 12_800
++_CARD_16_GB = 16_400
+ 
+ 
+ class _Measured(NamedTuple):
+@@ -55,6 +56,16 @@ _SMALLER = {
+ _WINDOWS_MIB = 3_072
+ 
+ 
++# Q4_K_M in PyTorch: (card up to, highest limit at which no picture came out). With Speed set to Off klein drew with less.
++_NO_PICTURE = {
++    "flux.2-klein-4b": ((_CARD_16_GB, 20_914),),
++    "z-image-turbo": ((11_264, 17_600), (_CARD_16_GB, 19_091)),
++}
++_NO_PICTURE_SPEED_OFF = {"flux.2-klein-4b": 18_914}
++# The engine without PyTorch drew both of them at this limit.
++_ENGINE_DRAWS_MIB = 8_900
++
++
+ def _leaf(repo: Any) -> str:
+     from .media_offers import _leaf as leaf
+     return leaf(str(repo or ""))
+@@ -64,7 +75,7 @@ def asked_about(kind: str, asked: dict) -> bool:
+     """A measured model on Windows with the settings of the measurement."""
+     if sys.platform != "win32" or _leaf(asked.get("repo_id")) not in _MODELS:
+         return False
+-    if kind == "gguf" and not re.search(r"q4_k_m\.gguf$", str(asked.get("gguf_filename")), re.I):
++    if kind == "gguf" and not _is_q4_k_m(asked.get("gguf_filename")):
+         return False
+     from .diffusion_memory import MEMORY_MODE_AUTO, normalize_memory_mode
+     from .diffusion_precision import normalize_te_quant
+@@ -81,6 +92,33 @@ def asked_about(kind: str, asked: dict) -> bool:
+     )
+ 
+ 
++def _is_q4_k_m(filename: Any) -> bool:
++    return re.search(r"q4_k_m\.gguf$", str(filename), re.I) is not None
++
++
++def _engine_is_there() -> bool:
++    from .mac_native_route import windows_engine_allowed
++    return windows_engine_allowed()
++
++
++def engine_instead(
++    repo_id: str,
++    gguf_filename: str,
++    card_mib: Optional[int],
++    speed_off: bool = False,
++) -> bool:
++    """This GGUF draws nothing in PyTorch with the memory that is free now, and the engine without PyTorch does."""
++    leaf = _leaf(repo_id)
++    fails = next((mib for card, mib in _NO_PICTURE.get(leaf, ()) if (card_mib or 0) <= card), None)
++    if fails is None or not card_mib or not _is_q4_k_m(gguf_filename):
++        return False
++    if speed_off:
++        fails = _NO_PICTURE_SPEED_OFF.get(leaf, fails)
++    if (limit := _limit_mib()) is None:
++        return False
++    return _ENGINE_DRAWS_MIB <= limit[2] + _own_mib() <= fails
++
++
+ def _is_auto(quant: Any) -> bool:
+     return str(quant or "").strip().lower() in ("", "auto", "off", "none")
+ 
+@@ -156,6 +194,9 @@ def answer(
+     lacks = row.draws + (others if now else _WINDOWS_MIB) - total
+     close = "Close other programs, or enlarge" if now else "Enlarge"
+     smaller, needs = _SMALLER.get((leaf, build), ("", 0))
++    gguf = next((mib for card, mib in _NO_PICTURE[leaf] if card_mib <= card), 0)
++    if build == "int8" and room <= gguf and _engine_is_there():
++        smaller, needs = "pick the GGUF build Q4_K_M", _ENGINE_DRAWS_MIB
+     smaller = f", or {smaller}" if smaller and needs <= room < total else ""
+     why = (
+         f"it needs about {_gb(row.draws)} of RAM plus page file, which on Windows also back the memory of the graphics "
+diff --git a/studio/backend/core/inference/gpu_residency.py b/studio/backend/core/inference/gpu_residency.py
+index ad61e1dc31b..73a2efa2966 100644
+--- a/studio/backend/core/inference/gpu_residency.py
++++ b/studio/backend/core/inference/gpu_residency.py
+@@ -857,7 +857,7 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple]:
+         file_size_mib,
+     )
+     from core.inference.diffusion_own_files import own_file_for, own_file_load
+-    from core.inference.mac_native_route import gguf_outgrows_torch
++    from core.inference.mac_native_route import gguf_outgrows_torch, memory_is_picked
+     from core.inference.sd_cpp_engine import ENGINE_DIFFUSERS, ENGINE_MLX, ENGINE_SD_CPP
+     from core.inference.torch_free import torch_absent
+ 
+@@ -892,6 +892,8 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple]:
+         allow_oversized = bool(getattr(request, "allow_oversized_load", False)),
+         allow_network = False,
+         gpu_ordinal = gpu_ordinal,
++        memory_picked = memory_is_picked(request),
++        speed_mode = getattr(request, "speed_mode", None),
+     )
+     engine = predict_engine(
+         fam,
+diff --git a/studio/backend/core/inference/mac_native_route.py b/studio/backend/core/inference/mac_native_route.py
+index 199b6825014..5bb9269bf5d 100644
+--- a/studio/backend/core/inference/mac_native_route.py
++++ b/studio/backend/core/inference/mac_native_route.py
+@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
+ 
+ MAC_NATIVE_WHEN_SHORT_ENV = "UNSLOTH_DIFFUSION_MAC_NATIVE_WHEN_SHORT"
+ APU_NATIVE_WHEN_SHORT_ENV = "UNSLOTH_DIFFUSION_APU_NATIVE_WHEN_SHORT"
++WINDOWS_NATIVE_WHEN_SHORT_ENV = "UNSLOTH_DIFFUSION_WINDOWS_NATIVE_WHEN_SHORT"
+ 
+ # Mirrors sd.cpp's auto-fit (src/core/backend_fit.cpp).
+ _ENGINE_COMPUTE_MIB = 2048
+@@ -190,6 +191,43 @@ def _published_base(fam: DiffusionFamily, base_repo: str) -> bool:
+     return base in {k.lower() for k in known}
+ 
+ 
++def memory_is_picked(request: Any) -> bool:
++    from core.inference.diffusion_memory import MEMORY_MODE_AUTO, normalize_memory_mode
++    mode = normalize_memory_mode(getattr(request, "memory_mode", None))
++    return mode not in (None, MEMORY_MODE_AUTO) or bool(getattr(request, "cpu_offload", False))
++
++
++def windows_engine_allowed() -> bool:
++    """A GGUF that PyTorch cannot hold on Windows goes to the native engine: it is there, or Studio may fetch it."""
++    from core.inference import diffusion_engine_router as router
++
++    if os.environ.get(WINDOWS_NATIVE_WHEN_SHORT_ENV, "").strip().lower() in (
++        "0",
++        "false",
++        "no",
++        "off",
++    ):
++        return False
++    return _native_engine_allowed() and (
++        router._install_allowed() or router.native_binary_installed()
++    )
++
++
++def _windows_engine_instead(
++    repo_id: str, gguf_filename: str, gpu_ordinal: Optional[int], speed_mode: Optional[str]
++) -> bool:
++    from core.inference.diffusion_memory import snapshot_device_memory
++    from core.inference.diffusion_windows_room import engine_instead
++
++    memory = snapshot_device_memory(resolve_diffusion_device_target(ordinal = gpu_ordinal))
++    return memory.memory_kind == "discrete_vram" and engine_instead(
++        repo_id,
++        gguf_filename,
++        memory.total_mib,
++        speed_off = str(speed_mode or "").strip().lower() == "off",
++    )
++
++
+ def gguf_outgrows_torch(
+     fam: Optional[DiffusionFamily],
+     repo_id: str,
+@@ -203,6 +241,8 @@ def gguf_outgrows_torch(
+     allow_oversized: bool = False,
+     allow_network: bool = True,
+     gpu_ordinal: Optional[int] = None,
++    memory_picked: bool = False,
++    speed_mode: Optional[str] = None,
+ ) -> bool:
+     """load_blocker names an option only PyTorch honours; allow_oversized is the user's Load anyway."""
+     from core.inference.diffusion_memory import _unified_oversize_env, apu_memory_at_best
+@@ -213,9 +253,11 @@ def gguf_outgrows_torch(
+         return False
+     try:
+         target = resolve_diffusion_device_target()
+-        switch = {"mps": MAC_NATIVE_WHEN_SHORT_ENV, "rocm": APU_NATIVE_WHEN_SHORT_ENV}.get(
+-            target.backend
+-        )
++        switch = {
++            "mps": MAC_NATIVE_WHEN_SHORT_ENV,
++            "rocm": APU_NATIVE_WHEN_SHORT_ENV,
++            "cuda": WINDOWS_NATIVE_WHEN_SHORT_ENV if sys.platform == "win32" else None,
++        }.get(target.backend)
+         if switch is None or not family_sd_cpp_supported(fam):
+             return False
+         if os.environ.get(switch, "").strip().lower() in ("0", "false", "no", "off"):
+@@ -230,6 +272,10 @@ def gguf_outgrows_torch(
+                 engine = "sd_cpp", family = fam.name, model_kind = "gguf", transformer_quant = None
+             ):
+                 return False
++        if target.backend == "cuda":
++            return not memory_picked and _windows_engine_instead(
++                repo_id, gguf_filename, gpu_ordinal, speed_mode
++            )
+         size = _gguf_bytes(repo_id, gguf_filename, hf_token, allow_network)
+         base = resolve_base_repo(fam, base_repo or named_variant_base(fam, repo_id, gguf_filename))
+         if not (base_repo or "").strip():
+diff --git a/studio/backend/core/inference/sd_cpp_backend.py b/studio/backend/core/inference/sd_cpp_backend.py
+index 7915c8fbc15..d49d6ff01ca 100644
+--- a/studio/backend/core/inference/sd_cpp_backend.py
++++ b/studio/backend/core/inference/sd_cpp_backend.py
+@@ -4397,6 +4397,67 @@ def _vulkan_chip_flags(
+     return flags + (sd_cpp_args_mod.LEGACY_DIFFUSION_FA,) + tile
+ 
+ 
++def _commit_saving_flags(
++    flags: tuple[str, ...],
++    files: Any,
++    binary: Optional[str],
++    cancel_event: threading.Event,
++    family: Optional[str] = None,
++    ordinal: Optional[int] = None,
++) -> tuple[str, ...]:
++    """Flags for a Windows PC whose RAM plus page file cannot back this load on an NVIDIA card; () keeps ``flags``."""
++    from . import sd_cpp_windows_room as windows_room
++    from .diffusion_memory import _windows_commit_room_for_blocks_mib
++    from .diffusion_small_host import host_ram_mib
++    from utils.hardware import get_parent_visible_gpu_ids
++
++    if (room := _windows_commit_room_for_blocks_mib()) is None:
++        return ()
++    try:
++        weights = windows_room.weights_of(files, family)
++        if not weights.denoiser or (ordinal is None and len(get_parent_visible_gpu_ids()) > 1):
++            return ()
++        free, _total = _unmeasured_card_free_mib("cuda", None, ordinal)
++        if free is None and ordinal is not None:
++            free, _total = _engine_card_free_mib(ordinal)
++        if free is None:
++            return ()
++        if "--offload-to-cpu" in flags:
++            needs = windows_room.offload_needs(weights, flags)
++        elif flags[:3] == _CUDA_RESIDENT_START:
++            needs = windows_room.resident_needs(weights)
++        elif not flags:
++            if (ram := host_ram_mib()[1]) is None:
++                return ()
++            needs = windows_room.own_placement_needs(weights, free, ram)
++        else:
++            return ()
++        deadline = time.monotonic() + _RAM_SETTLE_S
++        while room < needs and time.monotonic() < deadline and not cancel_event.wait(0.25):
++            room = _windows_commit_room_for_blocks_mib() or 0
++        if room >= needs:
++            return ()
++        if not flags:
++            offload = _offload_vae_flags(
++                OFFLOAD_MODEL, files, binary, "cuda", ordinal, family = family
++            )
++        else:
++            offload = flags if "--offload-to-cpu" in flags else ("--offload-to-cpu", *flags)
++        saving = windows_room.smallest(weights, offload, room)
++        if not sd_cpp_args_mod.gpu_offload_maps_weights(binary, saving):
++            return ()
++    except Exception as exc:  # noqa: BLE001 -- a need that cannot be read changes nothing
++        logger.debug("sd_cpp.windows_room: not answered (%r)", exc)
++        return ()
++    logger.info(
++        "sd_cpp.placement: RAM plus page file have %s MiB free and this load needs %s MiB; the weights are read "
++        "from their files instead (--mmap)",
++        room,
++        needs,
++    )
++    return saving
++
++
+ def _with_mmap_when_ram_short(
+     offload: Any,
+     files: Any,
+@@ -4410,7 +4471,13 @@ def _with_mmap_when_ram_short(
+     """Call once the old model is gone, so the RAM reading sees the memory it freed."""
+     flags = tuple(offload or ())
+     if not flags:
+-        return _shared_gpu_flags(files, binary, device, cancel_event, family, ordinal)
++        shared = _shared_gpu_flags(files, binary, device, cancel_event, family, ordinal)
++        if shared or not automatic:
++            return shared
++    if automatic and device == "cuda":
++        saving = _commit_saving_flags(flags, files, binary, cancel_event, family, ordinal)
++        if saving:
++            return saving
+     if device == "cpu" or "--offload-to-cpu" not in flags or "--mmap" in flags:
+         return flags
+     if automatic:
+diff --git a/studio/backend/core/inference/sd_cpp_windows_room.py b/studio/backend/core/inference/sd_cpp_windows_room.py
+new file mode 100644
+index 00000000000..e29cbbc08ac
+--- /dev/null
++++ b/studio/backend/core/inference/sd_cpp_windows_room.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""Windows backs the card's memory with RAM plus page file, so the picture engine's weights can count twice."""
++
++from __future__ import annotations
++
++from typing import Any, NamedTuple, Optional, Sequence
++
++# MiB, measured on Windows (RTX 5090 shown as 8, 12 and 16 GB; FLUX.2 klein 4B and Z-Image-Turbo, 1024x1024).
++ENGINE_MIB = 2_360
++_PICTURE_MIB = 1_024
++_SPARE_MIB = 256
++# sd.cpp src/core/backend_fit.cpp: what its own placement keeps free.
++_FIT_CARD_MIB = 512
++_FIT_COMPUTE_MIB = 2_048
++# Part of the text encoder's file that is read: FLUX.2 klein stops after layer 27 of 36. Others count whole.
++_ENCODER_READ = {"flux.2-klein": 0.775, "z-image": 0.975}
++
++
++class Weights(NamedTuple):
++    """File sizes in MiB, and the part of the text encoder and of the VAE that a picture reads."""
++
++    denoiser: int
++    encoder: int
++    vae: int
++    encoder_read: int
++    vae_read: int
++
++
++def weights_of(files: Any, family: Optional[str]) -> Weights:
++    from .sd_cpp_multigpu import TEXT_ENCODER_FIELDS, file_mib
++
++    encoder = sum(file_mib(getattr(files, f, None)) for f in TEXT_ENCODER_FIELDS)
++    vae = file_mib(getattr(files, "vae", None))
++    read = int(encoder * _ENCODER_READ.get(family or "", 1.0))
++    return Weights(file_mib(getattr(files, "diffusion_model", None)), encoder, vae, read, vae // 2)
++
++
++def own_placement_needs(w: Weights, card_mib: int, ram_mib: int) -> int:
++    """RAM plus page file when the engine places the weights itself: on the card, else in RAM, else on disk."""
++    card = max(0, card_mib - _FIT_CARD_MIB)
++    ram = max(0, ram_mib - max(2_048, ram_mib // 10))
++    left, off_card, held = card, 0, 0
++    for size, read in (
++        (w.denoiser, w.denoiser),
++        (w.encoder, w.encoder_read),
++        (w.vae, w.vae_read),
++    ):
++        if size + _FIT_COMPUTE_MIB + off_card <= left:
++            left -= size
++            continue
++        off_card = max(off_card, size)
++        if size <= ram:
++            ram -= size
++            held += read
++    on_card = w.denoiser + w.encoder_read
++    if not off_card:
++        on_card += w.vae + _PICTURE_MIB
++    return ENGINE_MIB + held + min(card, on_card)
++
++
++def offload_needs(w: Weights, flags: Sequence[str]) -> int:
++    """The same for weights that wait in RAM, or in their files, and pass through the card one part at a time."""
++    encoder = 0 if "--clip-on-cpu" in flags else w.encoder_read
++    held = 0 if "--mmap" in flags else w.denoiser + w.encoder_read + w.vae_read
++    return ENGINE_MIB + held + max(encoder, w.denoiser + _PICTURE_MIB)
++
++
++def resident_needs(w: Weights) -> int:
++    return ENGINE_MIB + w.denoiser + w.encoder_read + w.vae + _PICTURE_MIB
++
++
++def smallest(w: Weights, flags: Sequence[str], room_mib: int) -> tuple[str, ...]:
++    """``flags`` with the weights read from their files, and the text encoder on the processor where it must."""
++    out = tuple(flags)
++    if "--mmap" not in out:
++        out += ("--mmap",)
++    if "--clip-on-cpu" not in out and offload_needs(w, out) + _SPARE_MIB > room_mib:
++        at = out.index("--offload-to-cpu") + 1
++        out = (*out[:at], "--clip-on-cpu", *out[at:])
++    return out
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 705179023f1..0ab643699c2 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -60009,7 +60009,7 @@ async def _outgrows_torch_kwarg(
+     allow_network: bool = True,
+     gpu_ordinal: Optional[int] = None,
+ ) -> dict[str, bool]:
+-    from core.inference.mac_native_route import gguf_outgrows_torch
++    from core.inference.mac_native_route import gguf_outgrows_torch, memory_is_picked
+     outgrows = await asyncio.to_thread(
+         gguf_outgrows_torch,
+         fam,
+@@ -60023,6 +60023,8 @@ async def _outgrows_torch_kwarg(
+         allow_oversized = bool(request.allow_oversized_load),
+         allow_network = allow_network,
+         gpu_ordinal = gpu_ordinal,
++        memory_picked = memory_is_picked(request),
++        speed_mode = getattr(request, "speed_mode", None),
+     )
+     return {"outgrows_torch": True} if outgrows else {}
+ 
+diff --git a/studio/backend/tests/test_engine_windows_room.py b/studio/backend/tests/test_engine_windows_room.py
+new file mode 100644
+index 00000000000..cbd1d6f68f7
+--- /dev/null
++++ b/studio/backend/tests/test_engine_windows_room.py
+@@ -0,0 +1,146 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""On Windows the card's memory counts against RAM plus page file: the picture engine's Auto placement needs it twice."""
++
++import threading
++import types
++
++import pytest
++
++from core.inference import diffusion_memory as dm
++from core.inference import diffusion_small_host, sd_cpp_args, sd_cpp_backend, sd_cpp_multigpu
++from core.inference import sd_cpp_windows_room as windows_room
++
++# File sizes in MiB: denoiser Q4_K_M, text encoder BF16, VAE.
++SIZES = {"flux.2-klein": (2_484, 7_678, 320), "z-image": (3_672, 7_678, 319)}
++CARD = {8: 7_288, 12: 11_388, 16: 15_476}
++OFFLOAD = ("--offload-to-cpu", "--diffusion-fa", "--vae-tiling", "--vae-tile-size", "1536")
++# What Studio itself held before the load in the measurement.
++STUDIO = 1_909
++
++
++@pytest.fixture
++def pc(monkeypatch):
++    def make(
++        room,
++        card = 12,
++        family = "flux.2-klein",
++        ram = 64_000,
++        mappable = True,
++        cards = 1,
++    ):
++        dit, te, vae = SIZES[family]
++        sizes = {"dit": dit, "te": te, "vae": vae}
++        monkeypatch.setattr(sd_cpp_multigpu, "file_mib", lambda path: sizes.get(path, 0))
++        monkeypatch.setattr(dm, "_windows_commit_room_for_blocks_mib", lambda: room)
++        monkeypatch.setattr(diffusion_small_host, "host_ram_mib", lambda *_a: (64_000, ram))
++        monkeypatch.setattr(diffusion_small_host, "host_commit_mib", lambda: None)
++        monkeypatch.setattr("utils.hardware.get_parent_visible_gpu_ids", lambda: [*range(cards)])
++        monkeypatch.setattr(
++            sd_cpp_backend, "_unmeasured_card_free_mib", lambda *_a: (CARD[card], card * 1024)
++        )
++        monkeypatch.setattr(sd_cpp_backend, "_RAM_SETTLE_S", 0.0)
++        monkeypatch.setattr(sd_cpp_backend, "_shared_gpu_flags", lambda *_a: ())
++        monkeypatch.setattr(sd_cpp_backend, "_offload_vae_flags", lambda *_a, **_k: list(OFFLOAD))
++        monkeypatch.setattr(sd_cpp_args, "gpu_offload_maps_weights", lambda *_a, **_k: mappable)
++
++        def flags(
++            given = (),
++            automatic = True,
++            device = "cuda",
++            ordinal = None,
++        ):
++            files = types.SimpleNamespace(diffusion_model = "dit", llm = "te", vae = "vae")
++            return sd_cpp_backend._with_mmap_when_ram_short(
++                given, files, "sd-server", device, threading.Event(), family, ordinal, automatic
++            )
++
++        return flags
++
++    return make
++
++
++@pytest.mark.parametrize(
++    "family, card, limit, draws",
++    [
++        ("flux.2-klein", 12, 18_900, True),
++        ("flux.2-klein", 12, 16_900, False),
++        ("flux.2-klein", 8, 18_900, True),
++        ("flux.2-klein", 8, 16_900, False),
++        ("flux.2-klein", 16, 14_900, True),
++        ("flux.2-klein", 16, 12_900, False),
++        ("z-image", 12, 24_900, True),
++        ("z-image", 12, 18_900, False),
++        ("z-image", 8, 18_900, True),
++        ("z-image", 8, 16_900, False),
++    ],
++)
++def test_auto_changes_only_where_it_was_seen_to_fail(pc, family, card, limit, draws):
++    flags = pc(limit - STUDIO, card, family)()
++    assert flags == () if draws else "--offload-to-cpu" in flags and "--mmap" in flags
++
++
++@pytest.mark.parametrize(
++    "family, limit, encoder_on_card",
++    [
++        ("flux.2-klein", 12_900, True),
++        ("flux.2-klein", 10_900, True),
++        ("flux.2-klein", 8_900, False),
++        ("z-image", 12_900, True),
++        ("z-image", 10_900, False),
++        ("z-image", 8_900, False),
++    ],
++)
++def test_the_text_encoder_leaves_the_card_where_it_was_seen_not_to_fit(
++    pc, family, limit, encoder_on_card
++):
++    flags = pc(limit - STUDIO, 12, family)()
++    assert ("--clip-on-cpu" not in flags) is encoder_on_card and "--mmap" in flags
++
++
++def test_with_enough_room_nothing_changes(pc):
++    for given in ((), OFFLOAD, OFFLOAD[1:]):
++        assert pc(40_000)(given) == given
++
++
++def test_weights_in_ram_count_beside_the_card(pc):
++    # 10.3 GB of weights and 6 GB on the card: free RAM holds the weights, RAM plus page file not both.
++    assert pc(15_000)(OFFLOAD) == (*OFFLOAD, "--mmap")
++    assert pc(12_000, 16)(OFFLOAD[1:]) == (*OFFLOAD, "--mmap")
++
++
++def test_an_encoder_that_waits_on_disk_is_not_counted(pc):
++    assert pc(11_500, ram = 9_000)() == ()
++    assert pc(11_500, ram = 12_000)() != ()
++
++
++def test_every_other_load_keeps_its_flags(pc, monkeypatch):
++    assert pc(9_000)(automatic = False) == ()
++    assert pc(9_000)(device = "vulkan") == ()
++    assert pc(9_000, mappable = False)() == ()
++    assert pc(9_000, cards = 2)() == ()
++    assert pc(9_000, cards = 2)(ordinal = 0) != ()
++    flags = pc(9_000)
++    monkeypatch.setattr(dm, "_windows_commit_room_for_blocks_mib", lambda: None)
++    assert flags() == ()
++    monkeypatch.setattr(dm, "_windows_commit_room_for_blocks_mib", lambda: 9_000)
++    monkeypatch.setattr(sd_cpp_backend, "_unmeasured_card_free_mib", lambda *_a: (None, None))
++    assert flags() == ()
++
++
++@pytest.mark.parametrize(
++    "family, card, peak",
++    [
++        ("flux.2-klein", 12, 18_801),
++        ("flux.2-klein", 8, 17_081),
++        ("z-image", 12, 22_714),
++        ("z-image", 8, 18_602),
++    ],
++)
++def test_the_need_matches_the_measured_peak(pc, family, card, peak):
++    pc(0, card, family)
++    files = types.SimpleNamespace(diffusion_model = "dit", llm = "te", vae = "vae")
++    weights = windows_room.weights_of(files, family)
++    needs = windows_room.own_placement_needs(weights, CARD[card], 113_000)
++    assert abs(STUDIO + needs - peak) < 400
+diff --git a/studio/backend/tests/test_windows_limit_for_pictures.py b/studio/backend/tests/test_windows_limit_for_pictures.py
+index 13421463b52..df969079054 100644
+--- a/studio/backend/tests/test_windows_limit_for_pictures.py
++++ b/studio/backend/tests/test_windows_limit_for_pictures.py
+@@ -228,7 +228,7 @@ def test_before_the_load_other_programs_count_too(pc, monkeypatch):
+     "build, others, smaller",
+     [
+         ("int8", 4_000, "or pick the GGUF build Q4_K_M and set Speed to Off."),
+-        ("int8", 6_000, None),
++        ("int8", 6_000, "or pick the GGUF build Q4_K_M."),
+         (None, 1_000, "or set Precision to INT8."),
+         (None, 3_000, None),
+     ],
+@@ -236,9 +236,14 @@ def test_before_the_load_other_programs_count_too(pc, monkeypatch):
+ def test_a_smaller_build_is_named_only_where_it_was_seen_to_draw(
+     pc, monkeypatch, build, others, smaller
+ ):
++    from core.inference import mac_native_route as route
++
+     pc(16_000, pagefile = 9_000, others = others)
++    monkeypatch.setattr(route, "windows_engine_allowed", lambda: True)
+     said = _load_time(monkeypatch, build)
+     assert said.endswith(smaller or "Virtual memory).")
++    monkeypatch.setattr(route, "windows_engine_allowed", lambda: False)
++    assert not _load_time(monkeypatch, build).endswith("or pick the GGUF build Q4_K_M.")
+ 
+ 
+ def test_memory_of_a_model_that_just_left_is_not_taken_for_other_programs(pc, monkeypatch):
+@@ -308,3 +313,116 @@ def test_the_load_asks_again_before_it_reads_the_weights(fake_runtime, monkeypat
+     with pytest.raises(RuntimeError, match = "too little"):
+         loads._load(backend, _pipeline_prequant_planned = "int8")
+     assert asked == [("z-image", "pipeline", "int8", True)] and spy.seeds == []
++
++
++KLEIN_GGUF = ("unsloth/FLUX.2-klein-4B-GGUF", "flux-2-klein-4b-Q4_K_M.gguf")
++ZIMAGE_GGUF = ("unsloth/Z-Image-Turbo-GGUF", "z-image-turbo-Q4_K_M.gguf")
++
++
++@pytest.fixture
++def engine(monkeypatch):
++    """Which engine the download window and the load take for a GGUF."""
++    from core.inference import diffusion_engine_router as router
++    from core.inference import mac_native_route as route
++
++    for name in (
++        "UNSLOTH_DIFFUSION_ENGINE",
++        "UNSLOTH_DIFFUSION_SD_CPP",
++        "UNSLOTH_DIFFUSION_SD_CPP_DEVICE",
++        route.WINDOWS_NATIVE_WHEN_SHORT_ENV,
++    ):
++        monkeypatch.delenv(name, raising = False)
++    monkeypatch.setattr(router, "native_binary_installed", lambda **_: True)
++
++    def ask(
++        pick = KLEIN_GGUF,
++        card_mib = 12_282,
++        memory = "discrete_vram",
++        engine = None,
++        **options,
++    ):
++        fam = _fake_card(monkeypatch, pick[0], card_mib)
++        target = DiffusionBackend()._target_for_ordinal(fam, None)
++        for module in (router, route):
++            monkeypatch.setattr(module, "resolve_diffusion_device_target", lambda **_: target)
++        card = dm.DeviceMemory("cuda", "cuda", memory, card_mib - 500, card_mib)
++        monkeypatch.setattr(dm, "snapshot_device_memory", lambda _target: card)
++        outgrows = route.gguf_outgrows_torch(fam, *pick, model_kind = "gguf", **options)
++        return router.predict_engine(
++            fam,
++            model_kind = "gguf",
++            gguf_filename = pick[1],
++            engine = engine,
++            outgrows_torch = outgrows,
++        )
++
++    return ask
++
++
++@pytest.mark.parametrize(
++    "pick, card_mib, fails",
++    [
++        (KLEIN_GGUF, 8_188, 20_914),
++        (KLEIN_GGUF, 12_282, 20_914),
++        (KLEIN_GGUF, 16_376, 20_914),
++        (ZIMAGE_GGUF, 8_188, 17_600),
++        (ZIMAGE_GGUF, 10_240, 17_600),
++        (ZIMAGE_GGUF, 12_282, 19_091),
++        (ZIMAGE_GGUF, 16_376, 19_091),
++    ],
++)
++def test_a_gguf_that_draws_nothing_in_pytorch_takes_the_other_engine(
++    pc, engine, pick, card_mib, fails
++):
++    for limit, takes in (
++        (8_899, "diffusers"),
++        (8_900, "sd_cpp"),
++        (fails, "sd_cpp"),
++        (fails + 1, "diffusers"),
++    ):
++        pc(limit, others = 0)
++        assert engine(pick, card_mib) == takes, limit
++
++
++def test_what_other_programs_hold_counts(pc, engine):
++    pc(24_000, others = 3_000)
++    assert engine() == "diffusers"
++    pc(24_000, others = 3_500)
++    assert engine() == "sd_cpp"
++
++
++def test_a_page_file_that_can_grow_keeps_pytorch(pc, engine):
++    pc(15_900, pagefile = 1_024, growth = 32_000)
++    assert engine() == "diffusers"
++
++
++def test_what_was_not_measured_keeps_pytorch(pc, engine, monkeypatch):
++    pc(18_000)
++    assert engine() == "sd_cpp"
++    assert engine((KLEIN_GGUF[0], "flux-2-klein-4b-Q8_0.gguf")) == "diffusers"
++    assert engine(card_mib = 24_564) == "diffusers"
++    assert engine(memory = "unified") == "diffusers"
++    assert engine(memory_picked = True) == "diffusers"
++    assert engine(engine = "diffusers") == "diffusers"
++    monkeypatch.setenv("UNSLOTH_DIFFUSION_WINDOWS_NATIVE_WHEN_SHORT", "0")
++    assert engine() == "diffusers"
++    monkeypatch.delenv("UNSLOTH_DIFFUSION_WINDOWS_NATIVE_WHEN_SHORT")
++    pc(18_000, platform = "linux")
++    assert engine() == "diffusers"
++
++
++def test_without_the_engine_pytorch_still_gets_the_load(pc, engine, monkeypatch):
++    from core.inference import diffusion_engine_router as router
++
++    pc(20_000)
++    monkeypatch.setattr(router, "native_binary_installed", lambda **_: False)
++    monkeypatch.setattr(router, "_install_allowed", lambda: False)
++    assert engine() == "diffusers"
++
++
++def test_speed_off_keeps_pytorch_where_it_was_seen_to_draw(pc, engine):
++    pc(20_914, others = 0)
++    assert engine() == "sd_cpp"
++    assert engine(speed_mode = "off") == "diffusers"
++    pc(18_914, others = 0)
++    assert engine(speed_mode = "off") == "sd_cpp"
