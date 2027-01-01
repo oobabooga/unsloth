@@ -1,0 +1,1214 @@
+diff --git a/studio/backend/core/inference/llama_keepwarm.py b/studio/backend/core/inference/llama_keepwarm.py
+index 94dc71bd327..64025618c23 100644
+--- a/studio/backend/core/inference/llama_keepwarm.py
++++ b/studio/backend/core/inference/llama_keepwarm.py
+@@ -97,6 +97,7 @@ _INFERENCE_SUFFIXES = (
+     # endswith avoids matching *-progress / */cancel.
+     "/images/generate",
+     "/images/generations",
++    "/images/edits",
+     "/video/generate",
+ )
+ 
+@@ -107,6 +108,7 @@ _INFERENCE_EXACT_PATHS = frozenset({"/v1/videos", "/api/inference/videos"})
+ _NON_LLM_SLOT_SUFFIXES = (
+     "/images/generate",
+     "/images/generations",
++    "/images/edits",
+     "/video/generate",
+     "/videos",
+ )
+diff --git a/studio/backend/core/inference/media_auto_switch.py b/studio/backend/core/inference/media_auto_switch.py
+index b8b1d5f7233..2685286fff8 100644
+--- a/studio/backend/core/inference/media_auto_switch.py
++++ b/studio/backend/core/inference/media_auto_switch.py
+@@ -479,7 +479,9 @@ async def maybe_auto_switch_media_model(
+     openai_errors: bool,
+     hf_token: Optional[str] = None,
+     before_switch: Optional[Callable[[MediaModelPick], None]] = None,
++    edit: Any = None,
+ ) -> None:
++    """``edit``: what /v1/images/edits read from the request."""
+     from utils.openai_auto_switch_settings import get_media_auto_switch_enabled
+ 
+     if not isinstance(requested_model, str) or not requested_model.strip():
+@@ -521,8 +523,15 @@ async def maybe_auto_switch_media_model(
+     if owner == DIFFUSION:
+         pick = _retired_copy_as_base(pick)
+ 
++    if edit is not None and (why := await asyncio.to_thread(edit.refusal, pick)):
++        raise refuse(
++            why,
++            status_code = 400,
++            openai_errors = openai_errors,
++            code = "invalid_value",
++        )
+     # Before anything is evicted: the load would finish and then be refused for lacking txt2img.
+-    if owner == DIFFUSION and await asyncio.to_thread(is_edit_only, pick):
++    if owner == DIFFUSION and edit is None and await asyncio.to_thread(is_edit_only, pick):
+         raise refuse(
+             EDIT_ONLY_MSG.format(model = pick.model_id),
+             status_code = 400,
+diff --git a/studio/backend/core/inference/media_keepwarm.py b/studio/backend/core/inference/media_keepwarm.py
+index 1628e7e1bea..f4619bb8d6f 100644
+--- a/studio/backend/core/inference/media_keepwarm.py
++++ b/studio/backend/core/inference/media_keepwarm.py
+@@ -136,6 +136,8 @@ _TRACKED_PATHS = {
+     "/api/inference/video/load": VIDEO,
+     "/api/inference/images/generations": DIFFUSION,
+     "/v1/images/generations": DIFFUSION,
++    "/api/inference/images/edits": DIFFUSION,
++    "/v1/images/edits": DIFFUSION,
+     "/api/inference/videos": VIDEO,
+     "/v1/videos": VIDEO,
+ }
+diff --git a/studio/backend/core/inference/media_switch_errors.py b/studio/backend/core/inference/media_switch_errors.py
+index 16f497b62fc..1d585995eeb 100644
+--- a/studio/backend/core/inference/media_switch_errors.py
++++ b/studio/backend/core/inference/media_switch_errors.py
+@@ -33,7 +33,7 @@ UNVERIFIED_MSG = (
+ )
+ EDIT_ONLY_MSG = (
+     "'{model}' is an edit-only model: it requires an input image, which this endpoint cannot "
+-    "supply. Name a text-to-image model instead."
++    "supply. Name a text-to-image model instead, or send the photo to /v1/images/edits."
+ )
+ UNSIZED_MSG = (
+     "'{model}' is missing some of its weights. Auto-switch never downloads, so load it once "
+diff --git a/studio/backend/core/inference/openai_image_edits.py b/studio/backend/core/inference/openai_image_edits.py
+new file mode 100644
+index 00000000000..8e93e6f8180
+--- /dev/null
++++ b/studio/backend/core/inference/openai_image_edits.py
+@@ -0,0 +1,212 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""What POST /v1/images/edits reads from a request, and which workflow of the loaded model runs it."""
++
++from __future__ import annotations
++
++import asyncio
++import base64
++import binascii
++import io
++from dataclasses import dataclass
++from typing import Any, Mapping, Optional
++
++from .generate_image_tool import edit_workflow
++
++# The photo limits of /images/generate: 32 MiB of base64 each, 16 in all, 4096 px per side.
++MAX_PHOTOS = 16
++MAX_PHOTO_BYTES = 32 * 1024 * 1024 // 4 * 3
++_MAX_FORM_FIELDS = 64
++
++SEND_TO_EDITS_MSG = (
++    "This address makes pictures from text only. Send the photo to /v1/images/edits."
++)
++CANNOT_EDIT_MSG = (
++    "{model} cannot edit photos. Use one that can, for example FLUX.2 klein or Qwen-Image-Edit."
++)
++NO_MASK_MSG = "{model} takes no mask. Leave it out and describe the change."
++_AS_FILE_MSG = "Send the photo itself, as a file or a data URL."
++
++
++class EditRequestError(ValueError):
++    def __init__(
++        self,
++        message: str,
++        param: Optional[str] = None,
++    ):
++        super().__init__(message)
++        self.param = param
++
++
++@dataclass(frozen = True)
++class Edit:
++    photos: tuple[str, ...]
++    # White = change, as the engines read it.
++    mask: Optional[str] = None
++
++    def refusal(self, pick: Any) -> Optional[str]:
++        """Why this model cannot do it, before it is loaded. None also for a family known only then."""
++        from core.inference.diffusion import _family_workflows
++        from core.inference.diffusion_conditioning import conditioning_capabilities
++        from core.inference.media_locality import detected_image_family, normalized_pick
++
++        fam = detected_image_family(normalized_pick(pick))
++        if fam is None:
++            return None
++        workflows = _family_workflows(fam)
++        if self.mask is None:
++            return None if edit_workflow(workflows) else CANNOT_EDIT_MSG.format(model = pick.model_id)
++        localized = conditioning_capabilities(fam, workflows)["localized_edit_modes"]
++        # sd.cpp can inpaint with some families that have no PyTorch pipeline for it.
++        if (
++            "inpaint" in workflows
++            or "mask" in localized
++            or getattr(fam, "sd_cpp_init_image", False)
++        ):
++            return None
++        return NO_MASK_MSG.format(model = pick.model_id)
++
++
++async def read_request(request: Any) -> tuple[dict[str, Any], Edit]:
++    """The plain fields, and the photos as base64. Files never reach a path named by the request."""
++    kind = (request.headers.get("content-type") or "").lower()
++    if not kind.startswith(("multipart/form-data", "application/x-www-form-urlencoded")):
++        try:
++            fields = await request.json()
++        except Exception:  # noqa: BLE001
++            fields = None
++        if not isinstance(fields, dict):
++            raise EditRequestError("Send a form with files (multipart/form-data) or a JSON object.")
++        photos = fields.get("images") or fields.get("image") or []
++        photos = photos if isinstance(photos, list) else [photos]
++        return await _read(fields, photos, fields.get("mask"))
++    try:
++        form = await request.form(max_files = MAX_PHOTOS + 1, max_fields = _MAX_FORM_FIELDS)
++    except Exception:  # noqa: BLE001 - Starlette raises its own HTTPException or a parser error
++        raise EditRequestError(
++            f"Could not read the form. Send at most {MAX_PHOTOS} photos and one mask."
++        ) from None
++    try:
++        photos = [v for k, v in form.multi_items() if k in ("image", "image[]")]
++        fields = {k: v for k, v in form.items() if isinstance(v, str)}
++        if isinstance(fields.get("loras"), str):
++            fields["loras"] = _json_field(fields["loras"], "loras")
++        return await _read(fields, photos, form.get("mask"))
++    finally:
++        # Large uploads wait in temporary files, which must not stay open for the whole render.
++        await form.close()
++
++
++async def _read(fields: Mapping[str, Any], photos: list, mask: Any) -> tuple[dict[str, Any], Edit]:
++    photos = [p for p in photos if p not in (None, "")]
++    if not photos:
++        raise EditRequestError("Send at least one photo as image.", "image")
++    if len(photos) > MAX_PHOTOS:
++        raise EditRequestError(f"Send at most {MAX_PHOTOS} photos.", "image")
++    _refuse_unsupported(fields)
++    fields = {k: v for k, v in fields.items() if k not in ("image", "image[]", "images", "mask")}
++    encoded = tuple([await _base64_photo(p, "image") for p in photos])
++    if mask in (None, ""):
++        return fields, Edit(encoded)
++    painted = await asyncio.to_thread(_white_mask, await _base64_photo(mask, "mask"))
++    return fields, Edit(encoded, painted)
++
++
++def _json_field(text: str, name: str) -> Any:
++    import json
++    try:
++        return json.loads(text)
++    except ValueError:
++        raise EditRequestError(f"{name} must be JSON.", name) from None
++
++
++def _refuse_unsupported(fields: Mapping[str, Any]) -> None:
++    if str(fields.get("background") or "").lower() == "transparent":
++        raise EditRequestError("A transparent background is not supported.", "background")
++    if str(fields.get("output_format") or "").lower() in ("gif", "svg"):
++        raise EditRequestError("output_format must be png, jpeg or webp.", "output_format")
++
++
++async def _base64_photo(value: Any, param: str) -> str:
++    if isinstance(value, dict):
++        value = None if value.get("file_id") else value.get("image_url")
++    if hasattr(value, "read"):
++        data = await value.read(MAX_PHOTO_BYTES + 1)
++    elif isinstance(value, str) and not value.strip().lower().startswith(("http:", "https:")):
++        text = value.strip()
++        text = text.partition(",")[2] if text.lower().startswith("data:") else text
++        try:
++            data = await asyncio.to_thread(base64.b64decode, text)
++        except (binascii.Error, ValueError):
++            raise EditRequestError(_AS_FILE_MSG, param) from None
++    else:
++        raise EditRequestError(_AS_FILE_MSG, param)
++    if len(data) > MAX_PHOTO_BYTES:
++        limit = MAX_PHOTO_BYTES // (1024 * 1024)
++        raise EditRequestError(f"The {param} is too large; the limit is {limit} MB.", param)
++    return await asyncio.to_thread(_checked, data, param)
++
++
++def _checked(data: bytes, param: str) -> str:
++    """Reads the header only, so a wrong or huge picture is refused before a model is switched."""
++    from PIL import Image
++
++    from core.inference.diffusion import refuse_oversized_image
++
++    try:
++        with Image.open(io.BytesIO(data)) as image:
++            size = image.size
++    except Exception:  # noqa: BLE001 - PIL raises many kinds; its text names a memory address
++        raise EditRequestError(f"The {param} is not a picture Studio can read.", param) from None
++    try:
++        refuse_oversized_image(*size, 4096, None)
++    except ValueError as exc:
++        raise EditRequestError(str(exc), param) from None
++    return base64.b64encode(data).decode("ascii")
++
++
++def _white_mask(mask: str) -> str:
++    """This API marks the area to change as transparent; Studio's engines read white."""
++    from PIL import ImageChops
++
++    from core.inference.diffusion import decode_b64_image
++
++    try:
++        alpha = decode_b64_image(mask, mode = "RGBA").getchannel("A")
++    except ValueError as exc:
++        raise EditRequestError(str(exc), "mask") from None
++    if alpha.getextrema()[0] == 255:
++        raise EditRequestError(
++            "The mask has no transparent part. Make the area to change transparent.", "mask"
++        )
++    out = io.BytesIO()
++    ImageChops.invert(alpha).save(out, format = "PNG", compress_level = 1)
++    return base64.b64encode(out.getvalue()).decode("ascii")
++
++
++def generate_kwargs(edit: Edit, status: Mapping[str, Any], model: str) -> dict[str, Any]:
++    """The engine's arguments; the engine itself bounds the number of photos."""
++    from core.inference.diffusion_conditioning import LocalizedEdit
++
++    workflows = status.get("workflows") or ()
++    first, others = edit.photos[0], list(edit.photos[1:]) or None
++    if edit.mask is None:
++        kind = edit_workflow(workflows)
++        if kind is None:
++            raise EditRequestError(CANNOT_EDIT_MSG.format(model = model), "model")
++        return {"workflow": kind, "init_image": first, "reference_images": others}
++    conditioning = status.get("conditioning") or {}
++    if "edit" in workflows and "mask" in (conditioning.get("localized_edit_modes") or ()):
++        localized = LocalizedEdit(mode = "mask", image = edit.mask)
++        return {
++            "workflow": "edit",
++            "init_image": first,
++            "reference_images": others,
++            "localized_edit": localized,
++        }
++    if "inpaint" not in workflows:
++        raise EditRequestError(NO_MASK_MSG.format(model = model), "mask")
++    if others:
++        raise EditRequestError(f"{model} takes one photo with a mask.", "image")
++    return {"init_image": first, "mask_image": edit.mask}
+diff --git a/studio/backend/models/inference.py b/studio/backend/models/inference.py
+index 79b8524d14f..9488997c52f 100644
+--- a/studio/backend/models/inference.py
++++ b/studio/backend/models/inference.py
+@@ -27,6 +27,7 @@ from pydantic import (
+     model_serializer,
+     model_validator,
+ )
++from pydantic_core import PydanticCustomError
+ 
+ from core.inference.audio_cpp_models import FILE_OPTIONS
+ from core.inference.engine_specs import EngineChoice, EngineName
+@@ -7946,6 +7947,17 @@ class DiffusionInferenceInfoResponse(BaseModel):
+     families: List[DiffusionInferenceInfo] = Field(default_factory = list)
+ 
+ 
++_PHOTO_FIELDS = (
++    "image",
++    "images",
++    "image[]",
++    "init_image",
++    "reference_images",
++    "mask",
++    "mask_image",
++)
++
++
+ class ImageGenerationRequest(BaseModel):
+     """OpenAI ``CreateImageRequest`` for ``POST /v1/images/generations``.
+ 
+@@ -8031,6 +8043,15 @@ class ImageGenerationRequest(BaseModel):
+         "none on the native sd.cpp and MLX engines. An empty list renders without any.",
+     )
+ 
++    @model_validator(mode = "before")
++    @classmethod
++    def _photos_go_to_the_edits_address(cls, data):
++        # Dropped without a word, the answer would be a new picture that has nothing to do with the photo.
++        if isinstance(data, dict) and any(data.get(name) for name in _PHOTO_FIELDS):
++            from core.inference.openai_image_edits import SEND_TO_EDITS_MSG
++            raise PydanticCustomError("photo_not_supported", SEND_TO_EDITS_MSG)
++        return data
++
+     @model_validator(mode = "before")
+     @classmethod
+     def _null_response_format_is_omitted(cls, data):
+diff --git a/studio/backend/routes/inference.py b/studio/backend/routes/inference.py
+index 705179023f1..095e2d75a0a 100644
+--- a/studio/backend/routes/inference.py
++++ b/studio/backend/routes/inference.py
+@@ -65764,28 +65764,10 @@ async def get_gallery_image_signed_url(
+     return {"url": f"/api/inference/images/gallery/{image_id}/file-signed?token={token}"}
+ 
+ 
+-@router.post(
+-    "/images/generations",
+-    response_model = ImageGenerationResponse,
+-    response_model_exclude_none = True,
+-)
+-@account_access.gpu_busy_route
+-async def openai_image_generations(
+-    body: ImageGenerationRequest,
+-    request: Request,
+-    current_subject: str = Depends(get_current_subject),
+-    hf_token: Optional[str] = Depends(get_hf_token),
+-):
+-    """OpenAI-compatible text-to-image (POST /v1/images/generations).
+-
+-    Generates ``n`` images from ``prompt`` on the loaded diffusion model and
+-    returns them as URLs (default) or base64 PNGs per ``response_format``; GPT Image names
+-    default to base64. ``stream`` sends OpenAI's events once the images are finished. Steps
+-    and guidance have no OpenAI knob: the x-unsloth fields set them (and width, height,
+-    seed, negative_prompt), else they default per loaded model.
+-
+-    With media auto-switch on, ``model`` names the image model to serve on and is loaded
+-    when it is not the resident one; with it off ``model`` stays informational."""
++def _validate_openai_image_request(
++    body: ImageGenerationRequest, request: Request
++) -> tuple[int, int]:
++    """Validate OpenAI image request fields and return resolved ``(width, height)``."""
+     named_format = "response_format" in body.model_fields_set
+     if body.stream and named_format and body.response_format == "url":
+         _raise_unsupported_openai_parameter(
+@@ -65836,11 +65818,36 @@ async def openai_image_generations(
+             ),
+         )
+     try:
+-        width, height = _openai_image_dims(body)
++        return _openai_image_dims(body)
+     except ValueError as exc:
+         raise HTTPException(
+             status_code = 400, detail = openai_error_body(str(exc), status = 400, param = "size")
+         )
++
++
++@router.post(
++    "/images/generations",
++    response_model = ImageGenerationResponse,
++    response_model_exclude_none = True,
++)
++@account_access.gpu_busy_route
++async def openai_image_generations(
++    body: ImageGenerationRequest,
++    request: Request,
++    current_subject: str = Depends(get_current_subject),
++    hf_token: Optional[str] = Depends(get_hf_token),
++):
++    """OpenAI-compatible text-to-image (POST /v1/images/generations).
++
++    Generates ``n`` images from ``prompt`` on the loaded diffusion model and
++    returns them as URLs (default) or base64 PNGs per ``response_format``; GPT Image names
++    default to base64. ``stream`` sends OpenAI's events once the images are finished. Steps
++    and guidance have no OpenAI knob: the x-unsloth fields set them (and width, height,
++    seed, negative_prompt), else they default per loaded model.
++
++    With media auto-switch on, ``model`` names the image model to serve on and is loaded
++    when it is not the resident one; with it off ``model`` stays informational."""
++    width, height = _validate_openai_image_request(body, request)
+     # Wrap the whole handler, or a failure leaves a raw (possibly path) label on the monitor row.
+     async with _monitored_media_request(
+         request,
+@@ -65853,24 +65860,98 @@ async def openai_image_generations(
+         )
+     if not body.stream:
+         return images
++    return _openai_image_events(images, body, "image_generation", f"{width}x{height}")
++
++
++def _openai_image_events(
++    images: ImageGenerationResponse,
++    body: ImageGenerationRequest,
++    kind: str,
++    size: Optional[str] = None,
++) -> Response:
+     events = []
+     for index, image in enumerate(images.data):
+         event = {
+             "b64_json": image.b64_json,
+             "created_at": images.created,
+-            "size": f"{width}x{height}",
++            "size": size or _encoded_image_size(image.b64_json),
+             "quality": "auto",
+             "background": "auto",
+             "output_format": body.output_format,
+         }
+         if body.partial_images:
+             # OpenAI's own example saves only the partial images, so the finished one is sent as such too.
+-            partial = {"type": "image_generation.partial_image", "partial_image_index": index}
++            partial = {"type": f"{kind}.partial_image", "partial_image_index": index}
+             events.append({**partial, **event})
+-        events.append({"type": "image_generation.completed", **event})
++        events.append({"type": f"{kind}.completed", **event})
+     return _openai_events(events)
+ 
+ 
++def _encoded_image_size(b64_json: str) -> str:
++    from PIL import Image
++    with Image.open(io.BytesIO(base64.b64decode(b64_json))) as image:
++        return f"{image.width}x{image.height}"
++
++
++@router.post(
++    "/images/edits",
++    response_model = ImageGenerationResponse,
++    response_model_exclude_none = True,
++)
++@account_access.gpu_busy_route
++async def openai_image_edits(
++    request: Request,
++    current_subject: str = Depends(get_current_subject),
++    hf_token: Optional[str] = Depends(get_hf_token),
++):
++    """OpenAI-compatible photo editing (POST /v1/images/edits).
++
++    A form with one or more ``image`` (or ``image[]``) files, or JSON with ``images`` as data URLs,
++    plus ``prompt`` and the fields of /v1/images/generations. Without ``size``, or with "auto", the
++    picture keeps the shape of the first photo. ``mask`` is a picture whose transparent part is
++    changed; the result then has the size of the photo. quality, moderation, input_fidelity,
++    background and user are accepted and have no effect."""
++    from fastapi.exceptions import RequestValidationError
++
++    from core.inference import openai_image_edits
++
++    try:
++        fields, edit = await openai_image_edits.read_request(request)
++        body = ImageGenerationRequest.model_validate(fields)
++        # The direct route's own limits on photos.
++        DiffusionGenerateRequest(
++            prompt = body.prompt,
++            init_image = edit.photos[0],
++            reference_images = list(edit.photos[1:]) or None,
++            mask_image = edit.mask,
++        )
++    except openai_image_edits.EditRequestError as exc:
++        raise _image_edit_refusal(exc) from None
++    except ValidationError as exc:
++        raise RequestValidationError(exc.errors()) from None
++    width, height = _validate_openai_image_request(body, request)
++    if body.width is None and body.height is None and body.size.strip().lower() in ("", "auto"):
++        width = height = None
++    async with _monitored_media_request(
++        request,
++        model = public_model_id(body.model) or body.model,
++        prompt = body.prompt,
++        subject = current_subject,
++    ) as monitor_id:
++        images = await _generate_openai_images(
++            body, request, current_subject, hf_token, monitor_id, width, height, edit = edit
++        )
++    if not body.stream:
++        return images
++    return await asyncio.to_thread(_openai_image_events, images, body, "image_edit")
++
++
++def _image_edit_refusal(exc: Any) -> HTTPException:
++    return HTTPException(
++        status_code = 400, detail = openai_error_body(str(exc), status = 400, param = exc.param)
++    )
++
++
+ def _openai_image_loras(body: ImageGenerationRequest, status: dict) -> list[tuple[str, float]]:
+     """Omitted loras means the load's adapters, so a deployed LoRA is never dropped."""
+     if body.loras is not None:
+@@ -66412,13 +66493,17 @@ async def _generate_openai_images(
+     current_subject: str,
+     hf_token: Optional[str],
+     monitor_id: Optional[str],
+-    width: int,
+-    height: int,
++    width: Optional[int],
++    height: Optional[int],
++    *,
++    edit: Any = None,
+ ):
+     from core.inference import image_gallery
+     from core.inference.diffusion_engine_router import get_active_diffusion_engine
+     from core.inference.gpu_arbiter import DIFFUSION
++    from core.inference import openai_image_edits
+     from core.inference.media_auto_switch import maybe_auto_switch_media_model
++    from core.inference.mlx_diffusion_routing import FallbackLoadRefusedError
+ 
+     # Before the loaded check: auto-switch may bring up the requested model.
+     await maybe_auto_switch_media_model(
+@@ -66427,6 +66512,7 @@ async def _generate_openai_images(
+         current_subject = current_subject,
+         openai_errors = True,
+         hf_token = hf_token,
++        **({"edit": edit} if edit is not None else {}),
+     )
+     _note_image_account()
+     generation_started = time.perf_counter()
+@@ -66460,12 +66546,21 @@ async def _generate_openai_images(
+                 await asyncio.to_thread(account_access.require_media_adapters, body)
+ 
+         workflows = status.get("workflows") or []
+-        if workflows and "txt2img" not in workflows:
++        edit_kwargs: dict[str, Any] = {}
++        if edit is not None:
++            served = str(status.get("display_repo_id") or status.get("repo_id") or "")
++            try:
++                edit_kwargs = openai_image_edits.generate_kwargs(
++                    edit, status, public_model_id(served) or "The loaded model"
++                )
++            except openai_image_edits.EditRequestError as exc:
++                raise _image_edit_refusal(exc) from None
++        elif workflows and "txt2img" not in workflows:
+             raise HTTPException(
+                 status_code = 400,
+                 detail = openai_error_body(
+                     "The loaded image model is edit-only (it requires an input image); "
+-                    "load a text-to-image model to use this endpoint.",
++                    "send the photo to /v1/images/edits, or load a text-to-image model to use this endpoint.",
+                     status = 400,
+                     param = "model",
+                 ),
+@@ -66487,18 +66582,19 @@ async def _generate_openai_images(
+         reset_media_generation_progress("image")
+         try:
+             with account_access.media_generation("diffusion"):
+-                result = await _batched_openai_images(
+-                    backend,
+-                    status,
+-                    body,
+-                    width,
+-                    height,
+-                    steps,
+-                    guidance,
+-                    expected_load,
+-                    loras,
+-                    expected_load_loras,
+-                )
++                if edit is None:
++                    result = await _batched_openai_images(
++                        backend,
++                        status,
++                        body,
++                        width,
++                        height,
++                        steps,
++                        guidance,
++                        expected_load,
++                        loras,
++                        expected_load_loras,
++                    )
+                 if result is None:
+                     result = await _image_generate_in_thread(
+                         backend.generate,
+@@ -66515,6 +66611,7 @@ async def _generate_openai_images(
+                         # Only when set, so engines without the parameter keep their call shape.
+                         **({"loras": loras} if loras else {}),
+                         **_live_preview_kwarg(backend.generate, False),
++                        **edit_kwargs,
+                     )
+             break
+         except DiffusionModelReplacedError:
+@@ -66552,6 +66649,11 @@ async def _generate_openai_images(
+                     status_code = 400,
+                     detail = openai_error_body(str(exc), status = 400, param = "size"),
+                 )
++            if edit is not None and isinstance(exc, FallbackLoadRefusedError):
++                raise exc.http from exc
++            if edit is not None and isinstance(exc, ValueError):
++                # As on /images/generate: the photo, the size or their number does not suit the model.
++                raise _image_edit_refusal(openai_image_edits.EditRequestError(str(exc))) from None
+             logger.error("openai_images.generate_failed: %s", exc)
+             _reload_after_a_failed_render()
+             raise HTTPException(status_code = 500, detail = _generate_failure_detail(exc))
+@@ -66592,6 +66694,9 @@ async def _generate_openai_images(
+         "workflow": result.get("workflow"),
+         "created_at": float(created),
+     }
++    if edit is not None:
++        recipe["reference_image_count"] = len(edit.photos) - 1 or None
++        recipe["localized_edit"] = result.get("localized_edit")
+     per_image_seeds = result.get("seeds")
+ 
+     def _gallery_saves() -> list:
+@@ -66608,6 +66713,15 @@ async def _generate_openai_images(
+                     image,
+                     {
+                         **recipe,
++                        # An edit takes its size from the photo.
++                        **(
++                            {
++                                "width": getattr(image, "width", None) or width,
++                                "height": getattr(image, "height", None) or height,
++                            }
++                            if edit is not None
++                            else {}
++                        ),
+                         "batch_index": index,
+                         "seed": seed,
+                         "batch_seed": result["seed"],
+diff --git a/studio/backend/tests/test_edit_without_a_size.py b/studio/backend/tests/test_edit_without_a_size.py
+index 7de297fb435..43658b16e2b 100644
+--- a/studio/backend/tests/test_edit_without_a_size.py
++++ b/studio/backend/tests/test_edit_without_a_size.py
+@@ -60,6 +60,8 @@ class _Pipe(_FakePipe):
+         callback_on_step_end = None,
+         snapback = False,
+         output_resolution = 1024,
++        max_area = None,
++        _auto_resize = True,
+     ):
+         self.last_kwargs = {"width": width, "height": height}
+         size = (width, height) if width and height else reference_images[0][0].size
+diff --git a/studio/backend/tests/test_keyless_api_access.py b/studio/backend/tests/test_keyless_api_access.py
+index 5bbd349efdb..e4288e558ea 100644
+--- a/studio/backend/tests/test_keyless_api_access.py
++++ b/studio/backend/tests/test_keyless_api_access.py
+@@ -118,7 +118,7 @@ INFERENCE_POST_PATHS = "/v1/chat/completions /v1/chat/count_tokens /v1/completio
+ def test_exact_route_matrix_matches_registered_topology():
+     from routes.inference import router
+ 
+-    denied_posts = "/v1/load /v1/unload /v1/validate /v1/generate/stream /v1/audio/run /v1/audio/inputs /v1/audio/voices /v1/audio/translations /v1/images/generations /v1/external/openai/containers/create /v1x/chat".split()
++    denied_posts = "/v1/load /v1/unload /v1/validate /v1/generate/stream /v1/audio/run /v1/audio/inputs /v1/audio/voices /v1/audio/translations /v1/images/generations /v1/images/edits /v1/external/openai/containers/create /v1x/chat".split()
+     allowed = {("POST", path) for path in INFERENCE_POST_PATHS} | {
+         ("GET", "/v1/models"), ("GET", "/v1/models/unsloth/model")}
+     denied = {("POST", path) for path in denied_posts} | {
+@@ -154,7 +154,7 @@ POST /v1/audio/transcriptions|POST /v1/audio/translations|POST /v1/audio/generat
+ POST /v1/audio/cancel|POST /v1/audio/inputs|GET /v1/audio/inputs/{input_id}/file|DELETE /v1/audio/inputs/{input_id}
+ GET /v1/audio/voices|POST /v1/audio/voices|PATCH /v1/audio/voices/{voice_id}|DELETE /v1/audio/voices/{voice_id}
+ GET /v1/audio/voices/{voice_id}/file|GET /v1/audio/gallery/{audio_id}/file|GET /v1/audio/gallery/{audio_id}/file-signed
+-GET /v1/audio/gallery/{audio_id}/signed-url|POST /v1/images/generations
++GET /v1/audio/gallery/{audio_id}/signed-url|POST /v1/images/generations|POST /v1/images/edits
+ GET /v1/videos|POST /v1/videos|GET /v1/videos/{video_id}|DELETE /v1/videos/{video_id}|GET /v1/videos/{video_id}/content
+ POST /v1/files|GET /v1/files|GET /v1/files/{file_id}|GET /v1/fine_tuning/jobs|POST /v1/fine_tuning/jobs
+ GET /v1/fine_tuning/jobs/{job_id}|POST /v1/fine_tuning/jobs/{job_id}/cancel|GET /v1/fine_tuning/jobs/{job_id}/checkpoints
+@@ -1152,7 +1152,11 @@ def test_protected_side_effect_guards_remain_wired():
+         )
+     )
+     assert "request_admitted_without_credential" in inspect.getsource(
+-        inference.openai_image_generations
++        inference._validate_openai_image_request
++    )
++    assert all(
++        "_validate_openai_image_request(" in inspect.getsource(handler)
++        for handler in (inference.openai_image_generations, inference.openai_image_edits)
+     )
+     assert all(
+         "no_credential" in inspect.getsource(handler)
+diff --git a/studio/backend/tests/test_media_auto_switch.py b/studio/backend/tests/test_media_auto_switch.py
+index cd01e4a74ec..633cadf66b0 100644
+--- a/studio/backend/tests/test_media_auto_switch.py
++++ b/studio/backend/tests/test_media_auto_switch.py
+@@ -26,6 +26,7 @@ import routes.models as models_route
+ import utils.openai_auto_switch_settings as settings
+ from auth.authentication import authenticated_via_api_key, get_current_subject
+ from core.inference.openai_auto_download import preferred_quant
++from core.inference.openai_image_edits import Edit
+ from utils.api_errors import install_api_error_handlers
+ from routes.video import router as video_router
+ import core.inference.diffusion as diffusion_module
+@@ -413,6 +414,7 @@ def _switch(
+     *,
+     owner = arb.DIFFUSION,
+     openai_errors = True,
++    **options,
+ ):
+     return asyncio.run(
+         mas.maybe_auto_switch_media_model(
+@@ -420,6 +422,7 @@ def _switch(
+             owner = owner,
+             current_subject = "test-user",
+             openai_errors = openai_errors,
++            **options,
+         )
+     )
+ 
+@@ -1391,6 +1394,31 @@ def test_an_edit_only_single_file_directory_is_refused(catalog, enabled, tmp_pat
+     assert loads == []
+ 
+ 
++def test_a_photo_edit_switches_to_an_edit_only_model_but_not_to_one_that_cannot_edit(
++    catalog, flux, enabled, tmp_path, backend, loads
++):
++    directory = tmp_path / "mystuff"
++    directory.mkdir()
++    (directory / "qwen_image_edit_2509_fp8.safetensors").write_bytes(b"\0")
++    catalog.append(_info("local/edit", directory, task = mas.IMAGE_TASK))
++    backend.repo_id = "Qwen/Qwen-Image"
++
++    with pytest.raises(HTTPException) as excinfo:
++        _switch("black-forest-labs/FLUX.1-dev", edit = Edit(("photo",)))
++    assert excinfo.value.status_code == 400
++    assert "cannot edit photos" in str(excinfo.value.detail)
++    assert loads == []
++
++    # With a mask it is refused before the loaded model is thrown out for it.
++    with pytest.raises(HTTPException) as excinfo:
++        _switch("local/edit", edit = Edit(("photo",), "mask"))
++    assert "takes no mask" in str(excinfo.value.detail)
++    assert loads == []
++
++    _switch("local/edit", edit = Edit(("photo",)))
++    assert [pick.model_id for _owner, pick in loads] == ["local/edit"]
++
++
+ def test_a_model_unloaded_during_resolution_is_not_reported_as_resident(
+     flux, enabled, backend, loads, monkeypatch
+ ):
+diff --git a/studio/backend/tests/test_openai_images_edits_route.py b/studio/backend/tests/test_openai_images_edits_route.py
+new file mode 100644
+index 00000000000..c51c1ec8018
+--- /dev/null
++++ b/studio/backend/tests/test_openai_images_edits_route.py
+@@ -0,0 +1,307 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
++
++"""POST /v1/images/edits through the real route and the real engines' request checks."""
++
++from __future__ import annotations
++
++import base64
++import io
++import json
++
++import pytest
++from fastapi import FastAPI, HTTPException
++from fastapi.testclient import TestClient
++from PIL import Image
++from starlette.datastructures import FormData
++
++from auth.authentication import get_current_subject
++from core.inference import (
++    diffusion_engine_router,
++    image_gallery,
++    media_keepwarm,
++    openai_image_edits,
++)
++from hub.services.models import account_access
++from routes import inference as routes
++from utils.api_errors import install_api_error_handlers
++
++from .test_diffusion_backend import fake_runtime  # noqa: F401
++from .test_edit_without_a_size import (
++    LANDSCAPE,
++    NATIVE,
++    PORTRAIT,
++    PYTORCH,
++    _matched,
++    _native,
++    _pytorch,
++)
++
++KLEIN = PYTORCH["flux.2-klein"]
++KONTEXT = "black-forest-labs/FLUX.1-Kontext-dev"
++Z_IMAGE = "Tongyi-MAI/Z-Image-Turbo"
++
++
++def _png(
++    size = PORTRAIT,
++    mode = "RGB",
++    color = (90, 120, 40),
++) -> bytes:
++    out = io.BytesIO()
++    Image.new(mode, size, color).save(out, format = "PNG")
++    return out.getvalue()
++
++
++def _mask(size = PORTRAIT) -> bytes:
++    """The upper half is transparent: this API's way to say "change this"."""
++    image = Image.new("RGBA", size, (0, 0, 0, 255))
++    image.paste((0, 0, 0, 0), (0, 0, size[0], size[1] // 2))
++    out = io.BytesIO()
++    image.save(out, format = "PNG")
++    return out.getvalue()
++
++
++def _files(
++    *photos,
++    field = "image",
++    mask = None,
++):
++    files = [(field, (f"{i}.png", photo, "image/png")) for i, photo in enumerate(photos)]
++    return files + ([("mask", ("mask.png", mask, "image/png"))] if mask else [])
++
++
++@pytest.fixture
++def serve(monkeypatch, tmp_path):
++    folder = tmp_path / "gallery"
++    folder.mkdir()
++    monkeypatch.setattr(image_gallery, "gallery_dir", lambda *_a, **_k: folder)
++    app = FastAPI()
++    install_api_error_handlers(app)
++    app.include_router(routes.router, prefix = "/v1")
++    app.dependency_overrides[get_current_subject] = lambda: "test-user"
++    client = TestClient(app, raise_server_exceptions = False)
++
++    def use(backend):
++        client.calls = calls = []
++        real = backend.generate
++
++        def generate(**kwargs):
++            calls.append(kwargs)
++            return real(**kwargs)
++
++        backend.generate = generate
++        monkeypatch.setattr(diffusion_engine_router, "get_active_diffusion_engine", lambda: backend)
++        return client
++
++    return use
++
++
++def _edit(client, files, **data):
++    return client.post("/v1/images/edits", data = {"prompt": "make it snow", **data}, files = files)
++
++
++def _size(response):
++    assert response.status_code == 200, response.text
++    (item,) = response.json()["data"]
++    return Image.open(io.BytesIO(base64.b64decode(item["b64_json"]))).size
++
++
++def _refusal(response, param):
++    assert response.status_code == 400, response.text
++    error = response.json()["error"]
++    assert error["param"] == param, error
++    return error["message"]
++
++
++def test_the_form_open_webui_sends(serve, fake_runtime, tmp_path):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    form = {"model": "flux2-klein", "n": "1", "response_format": "b64_json"}
++    assert _size(_edit(client, _files(_png()), **form)) == _matched(KLEIN)
++    two = _files(_png(LANDSCAPE), _png((400, 400)), field = "image[]")
++    assert _size(_edit(client, two, size = "auto", **form)) == _matched(KLEIN, LANDSCAPE)
++    assert _size(_edit(client, two, size = "768x512", **form)) == (768, 512)
++    single, pair = client.calls[0], client.calls[1]
++    assert (single["workflow"], single["reference_images"]) == ("reference", None)
++    assert base64.b64decode(single["init_image"]) == _png()
++    assert [base64.b64decode(p) for p in pair["reference_images"]] == [_png((400, 400))]
++
++
++@pytest.mark.parametrize("repo", [KONTEXT, "Qwen/Qwen-Image-Edit-2511", PYTORCH["qwen-image-2.1"]])
++def test_models_with_the_edit_workflow_use_it(serve, fake_runtime, tmp_path, repo):
++    client = serve(_pytorch(tmp_path, repo))
++    width, height = _size(_edit(client, _files(_png()), response_format = "b64_json"))
++    assert width < height
++    assert client.calls[0]["workflow"] == "edit"
++
++
++def test_the_native_engine_and_json_with_a_data_url(serve, tmp_path):
++    client = serve(_native(tmp_path, NATIVE["flux.3-klein"]))
++    url = "data:image/png;base64," + base64.b64encode(_png()).decode()
++    body = {"prompt": "make it snow", "images": [{"image_url": url}], "response_format": "b64_json"}
++    response = client.post("/v1/images/edits", json = body)
++    assert _size(response) == _matched(NATIVE["flux.3-klein"])
++
++
++def test_the_gallery_keeps_the_real_size_and_no_name_from_the_request(
++    serve, fake_runtime, tmp_path
++):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    files = [("image", ("../../evil.png", _png(), "image/png"))]
++    response = _edit(client, files)
++    assert response.status_code == 200 and "file-signed?token=" in response.json()["data"][0]["url"]
++    (record,) = image_gallery.list_images()
++    assert (record["width"], record["height"]) == _matched(KLEIN)
++    assert (record["workflow"], record["reference_image_count"]) == ("reference", None)
++    assert not list(tmp_path.parent.rglob("evil*"))
++
++
++def test_a_mask_reaches_each_model_the_way_it_reads_one(serve, tmp_path):
++    class _Backend:
++        def __init__(self, **status):
++            self._status = {"loaded": True, "repo_id": "org/model", "family": "x", **status}
++
++        def status(self):
++            return self._status
++
++        def generate(self, **kwargs):
++            return {"images": [Image.new("RGB", PORTRAIT)], "seed": 1, "workflow": "edit"}
++
++    files = _files(_png(), mask = _mask())
++    client = serve(_Backend(workflows = ["txt2img", "reference", "inpaint"]))
++    assert _edit(client, files).status_code == 200
++    call = client.calls[0]
++    assert call.get("workflow") is None and "localized_edit" not in call
++    white = Image.open(io.BytesIO(base64.b64decode(call["mask_image"])))
++    assert (white.mode, white.getpixel((5, 5)), white.getpixel((5, 1000))) == ("L", 255, 0)
++    two = _files(_png(), _png(), mask = _mask())
++    assert _refusal(_edit(client, two), "image") == "org/model takes one photo with a mask."
++
++    unified = {"localized_edit_modes": ["annotate", "paint", "mask"]}
++    client = serve(_Backend(workflows = ["txt2img", "reference", "edit"], conditioning = unified))
++    assert _edit(client, files).status_code == 200
++    call = client.calls[0]
++    assert (call["workflow"], call["localized_edit"].mode) == ("edit", "mask")
++
++    client = serve(_Backend(workflows = ["edit"]))
++    assert "takes no mask" in _refusal(_edit(client, files), "mask")
++    opaque = _files(_png(), mask = _png(mode = "RGBA", color = (0, 0, 0, 255)))
++    assert "no transparent part" in _refusal(_edit(client, opaque), "mask")
++    assert client.calls == []
++
++
++def test_what_cannot_be_done_is_said_before_the_model_runs(serve, fake_runtime, tmp_path):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    photo = _files(_png())
++    assert _refusal(_edit(client, None), "image") == "Send at least one photo as image."
++    assert "not a picture" in _refusal(_edit(client, _files(b"%PDF-1.7")), "image")
++    assert "too large" in _refusal(_edit(client, _files(_png((4100, 8)))), "image")
++    assert "at most 16" in _edit(client, _files(*[_png((64, 64))] * 18)).json()["error"]["message"]
++    for param, value in (
++        ("background", "transparent"),
++        ("output_format", "gif"),
++        ("size", "100x100"),
++        ("n", "11"),
++    ):
++        _refusal(_edit(client, photo, **{param: value}), param if param != "n" else None)
++    for image in ({"file_id": "file-1"}, {"image_url": "https://example.com/a.png"}):
++        body = {"prompt": "p", "images": [image]}
++        assert "as a file or a data URL" in _refusal(
++            client.post("/v1/images/edits", json = body), "image"
++        )
++    assert client.calls == []
++    # Accepted without effect: apps send these by themselves.
++    common = dict(quality = "high", moderation = "low", input_fidelity = "high", background = "auto")
++    assert _edit(client, photo, user = "u", **common).status_code == 200
++
++
++def test_openais_streaming_example(serve, fake_runtime, tmp_path):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    form = {"model": "gpt-image-2", "stream": "true", "partial_images": "2"}
++    reply = _edit(client, _files(_png()), **form)
++    assert reply.status_code == 200, reply.text
++    assert reply.headers["content-type"].startswith("text/event-stream")
++    events = [json.loads(x[6:]) for x in reply.text.splitlines() if x.startswith("data: ")]
++    assert [e["type"] for e in events] == ["image_edit.partial_image", "image_edit.completed"]
++    width, height = _matched(KLEIN)
++    for event in events:
++        image = Image.open(io.BytesIO(base64.b64decode(event["b64_json"])))
++        assert (image.size, event["size"]) == ((width, height), f"{width}x{height}")
++    as_url = _edit(client, _files(_png()), stream = "true", response_format = "url")
++    assert "always b64_json" in _refusal(as_url, "response_format")
++    # Without stream a GPT Image name is answered with the bytes, other names with a link.
++    assert _size(_edit(client, _files(_png()), model = "gpt-image-2")) == (width, height)
++    assert "url" in _edit(client, _files(_png()), model = "flux2-klein").json()["data"][0]
++
++
++def test_large_uploads_leave_no_open_file(serve, fake_runtime, tmp_path, monkeypatch):
++    closed = []
++    real = FormData.close
++
++    async def _close(form):
++        closed.append(form)
++        await real(form)
++
++    monkeypatch.setattr(FormData, "close", _close)
++    client = serve(_pytorch(tmp_path, KLEIN))
++    assert _edit(client, _files(_png())).status_code == 200
++    assert _edit(client, _files(b"%PDF-1.7")).status_code == 400
++    assert len(closed) == 2
++
++
++def test_the_openai_client(serve, fake_runtime, tmp_path):
++    openai = pytest.importorskip("openai")
++    http = serve(_pytorch(tmp_path, KLEIN))
++    client = openai.OpenAI(
++        api_key = "k", base_url = "http://testserver/v1", http_client = http, max_retries = 0
++    )
++    common = dict(model = "gpt-image-1.5", prompt = "make it snow")
++    one = client.images.edit(image = ("a.png", _png()), **common)
++    assert Image.open(io.BytesIO(base64.b64decode(one.data[0].b64_json))).size == _matched(KLEIN)
++    client.images.edit(image = [("a.png", _png()), ("b.png", _png((400, 400)))], n = 2, **common)
++    assert (len(http.calls[1]["reference_images"]), http.calls[1]["batch_size"]) == (1, 2)
++    events = list(client.images.edit(image = ("a.png", _png()), stream = True, **common))
++    assert [event.type for event in events] == ["image_edit.completed"]
++    with pytest.raises(openai.BadRequestError) as refused:
++        client.images.edit(image = ("a.png", b"nothing"), **common)
++    assert refused.value.param == "image"
++
++
++def test_a_photo_over_the_byte_limit_is_refused(serve, fake_runtime, tmp_path, monkeypatch):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    monkeypatch.setattr(openai_image_edits, "MAX_PHOTO_BYTES", 100)
++    assert "too large" in _refusal(_edit(client, _files(_png())), "image")
++
++
++def test_the_engines_own_refusal_reaches_the_caller(serve, fake_runtime, tmp_path):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    message = _refusal(_edit(client, _files(*[_png((64, 64))] * 5)), None)
++    assert "4" in message and "failed" not in message
++    client = serve(_pytorch(tmp_path, Z_IMAGE))
++    assert "cannot edit photos" in _refusal(_edit(client, _files(_png())), "model")
++
++
++@pytest.mark.parametrize("field", ["image", "images", "init_image", "reference_images", "mask"])
++def test_generations_names_the_edits_address_for_a_photo(serve, fake_runtime, tmp_path, field):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    body = {"prompt": "make it snow", field: ["data:image/png;base64,AAAA"]}
++    message = _refusal(client.post("/v1/images/generations", json = body), "image")
++    assert message == openai_image_edits.SEND_TO_EDITS_MSG
++    assert client.calls == []
++
++
++def test_the_same_rights_as_generations(serve, fake_runtime, tmp_path, monkeypatch):
++    client = serve(_pytorch(tmp_path, KLEIN))
++    seen = []
++
++    def _refuse(status, kind):
++        seen.append(kind)
++        raise HTTPException(status_code = 403, detail = "Not your model.")
++
++    monkeypatch.setattr(account_access, "managed_account", lambda: True)
++    monkeypatch.setattr(account_access, "require_media_generation_access", _refuse)
++    assert _edit(client, _files(_png())).status_code == 403
++    generations = client.post("/v1/images/generations", json = {"prompt": "p"})
++    assert generations.status_code == 403 and seen == ["diffusion", "diffusion"]
++    assert client.calls == []
++    paths = ("/v1/images/edits", "/v1/images/generations")
++    assert len({media_keepwarm.owner_for_path(path) for path in paths}) == 1
+diff --git a/studio/backend/tests/test_openai_images_generations_route.py b/studio/backend/tests/test_openai_images_generations_route.py
+index 5150c0075a6..3e9f105cfa6 100644
+--- a/studio/backend/tests/test_openai_images_generations_route.py
++++ b/studio/backend/tests/test_openai_images_generations_route.py
+@@ -3,7 +3,10 @@
+ 
+ from __future__ import annotations
+ 
++import io
++import base64
+ import pytest
++from PIL import Image
+ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+ 
+@@ -821,3 +824,68 @@ def test_headless_requests_never_build_the_live_previewer(monkeypatch):
+     )
+     assert resp.status_code == 200, resp.json()
+     assert backend.previews == [(False, False)]
++
++
++def _real_png(width, height):
++    out = io.BytesIO()
++    Image.new("RGB", (width, height), (90, 120, 40)).save(out, format = "PNG")
++    return out.getvalue()
++
++
++class _EditCapableBackend(_FakeBackend):
++    def __init__(self, workflows = ("edit",)):
++        super().__init__()
++        self._workflows = list(workflows)
++
++    def status(self):
++        return {**super().status(), "workflows": list(self._workflows)}
++
++    def generate(self, **kwargs):
++        edit_extra = {
++            k: kwargs.pop(k)
++            for k in ("workflow", "init_image", "reference_images", "mask_image", "strength")
++            if k in kwargs
++        }
++        result = super().generate(**kwargs)
++        self.calls[-1].update(edit_extra)
++        return result
++
++
++def test_openai_image_edits_multipart_b64_and_image_array(monkeypatch):
++    backend = _EditCapableBackend(workflows = ("edit",))
++    monkeypatch.setattr(diffusion_module, "get_diffusion_backend", lambda: backend)
++    cli, store, _save = _make_client(backend)
++    monkeypatch.setattr(gallery_module, "save", _save)
++    monkeypatch.setattr(gallery_module, "image_b64", lambda i: "QUJD" if i in store else None)
++    resp = cli.post(
++        "/v1/images/edits",
++        data = {"prompt": "make it sunny", "size": "256x256", "response_format": "b64_json"},
++        files = [
++            ("image[]", ("first.png", _real_png(64, 96), "image/png")),
++            ("image[]", ("second.png", _real_png(32, 32), "image/png")),
++        ],
++    )
++    assert resp.status_code == 200, resp.json()
++    assert resp.json()["data"] == [{"b64_json": "QUJD"}]
++    call = backend.calls[0]
++    assert call["workflow"] == "edit"
++    assert base64.b64decode(call["init_image"]) == _real_png(64, 96)
++    assert [base64.b64decode(i) for i in call["reference_images"]] == [_real_png(32, 32)]
++
++
++def test_openai_image_edits_rejects_missing_image_and_non_edit_model(monkeypatch):
++    backend = _EditCapableBackend(workflows = ("txt2img",))
++    monkeypatch.setattr(diffusion_module, "get_diffusion_backend", lambda: backend)
++    cli, _store, _save = _make_client(backend)
++    missing = cli.post("/v1/images/edits", data = {"prompt": "edit"})
++    assert missing.status_code == 400
++    assert missing.json()["error"]["param"] == "image"
++
++    unsupported = cli.post(
++        "/v1/images/edits",
++        data = {"prompt": "edit", "response_format": "b64_json"},
++        files = [("image", ("pic.png", _real_png(64, 96), "image/png"))],
++    )
++    assert unsupported.status_code == 400
++    assert unsupported.json()["error"]["param"] == "model"
++    assert backend.calls == []
+diff --git a/studio/backend/utils/api_errors.py b/studio/backend/utils/api_errors.py
+index e0cff02ac64..31e3a9be605 100644
+--- a/studio/backend/utils/api_errors.py
++++ b/studio/backend/utils/api_errors.py
+@@ -166,6 +166,8 @@ def _summarize_validation_errors(errors) -> tuple:
+     first = errors[0]
+     if first.get("type") == "json_invalid":
+         return "Invalid JSON in request body", None
++    if first.get("type") == "photo_not_supported":
++        return first["msg"], "image"
+ 
+     loc = first.get("loc", ()) or ()
+     msg = first.get("msg", "Invalid request")
+diff --git a/studio/frontend/src/features/settings/components/media-api-snippets.ts b/studio/frontend/src/features/settings/components/media-api-snippets.ts
+index 5a568d76f6d..b3506a2dbdf 100644
+--- a/studio/frontend/src/features/settings/components/media-api-snippets.ts
++++ b/studio/frontend/src/features/settings/components/media-api-snippets.ts
+@@ -59,7 +59,9 @@ result = client.images.generate(
+     response_format="b64_json",
+ )
+ with open("image.png", "wb") as image:
+-    image.write(base64.b64decode(result.data[0].b64_json))`;
++    image.write(base64.b64decode(result.data[0].b64_json))
++
++# To change a photo: client.images.edit(model=..., image=open("photo.png", "rb"), prompt=...)`;
+   }
+   if (lang === "javascript") {
+     return `import fs from "node:fs";
+@@ -73,7 +75,9 @@ const result = await client.images.generate({
+   size: "1024x1024",
+   response_format: "b64_json",
+ });
+-fs.writeFileSync("image.png", Buffer.from(result.data[0].b64_json, "base64"));`;
++fs.writeFileSync("image.png", Buffer.from(result.data[0].b64_json, "base64"));
++
++// To change a photo: client.images.edit({ model, image: fs.createReadStream("photo.png"), prompt })`;
+   }
+   if (os === "windows") {
+     return `$base = '${psSingle(base)}'
+@@ -86,7 +90,9 @@ $result = curl.exe -sSf "$base/v1/images/generations" \`
+   -H "Authorization: Bearer $key" \`
+   -H "Content-Type: application/json" \`
+   -d "@body.json" | ConvertFrom-Json
+-[IO.File]::WriteAllBytes("$PWD\\image.png", [Convert]::FromBase64String($result.data[0].b64_json))`;
++[IO.File]::WriteAllBytes("$PWD\\image.png", [Convert]::FromBase64String($result.data[0].b64_json))
++
++# To change a photo, send it to /v1/images/edits: curl.exe -F "image=@photo.png" -F "prompt=..."`;
+   }
+   return `BASE='${shSingle(base)}'
+ KEY='${shSingle(apiKey)}'
+@@ -94,7 +100,9 @@ curl -sSf "$BASE/v1/images/generations" \\
+   -H "Authorization: Bearer $KEY" \\
+   -H "Content-Type: application/json" \\
+   -d '${shSingle(jsonBody(body, "  "))}' \\
+-  | jq -r '.data[0].b64_json' | base64 --decode > image.png`;
++  | jq -r '.data[0].b64_json' | base64 --decode > image.png
++
++# To change a photo, send it to /v1/images/edits: curl -F "image=@photo.png" -F "prompt=..."`;
+ }
+ 
+ function videoSnippet({ base, apiKey, model, lang, os }: MediaApiSnippetInput) {
