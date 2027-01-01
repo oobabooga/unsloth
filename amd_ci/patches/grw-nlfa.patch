@@ -1,0 +1,495 @@
+diff --git a/tests/test_row_lengths_share_one_graph.py b/tests/test_row_lengths_share_one_graph.py
+new file mode 100644
+index 0000000000..2cd7d0adbf
+--- /dev/null
++++ b/tests/test_row_lengths_share_one_graph.py
+@@ -0,0 +1,237 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++import importlib
++import importlib.machinery
++import os
++import sys
++import types
++
++import pytest
++
++torch = pytest.importorskip("torch")
++transformers = pytest.importorskip("transformers")
++
++_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "unsloth")
++_PKG = "_urow"
++LENGTHS = [int(n) for n in os.environ.get("ROW_LENGTHS", "24,31,45,52,38,61").split(",")]
++
++
++def _load(name):
++    # By path: importing the unsloth package needs an accelerator.
++    for package, path in ((_PKG, _ROOT), (_PKG + ".models", os.path.join(_ROOT, "models"))):
++        if package not in sys.modules:
++            module = types.ModuleType(package)
++            module.__path__ = [path]
++            module.__spec__ = importlib.machinery.ModuleSpec(package, None, is_package = True)
++            sys.modules[package] = module
++    return importlib.import_module(f"{_PKG}.models.{name}")
++
++
++_BASE = dict(
++    vocab_size = 256,
++    hidden_size = 32,
++    intermediate_size = 48,
++    num_hidden_layers = 4,
++    num_attention_heads = 4,
++    num_key_value_heads = 2,
++    max_position_embeddings = 1024,
++    pad_token_id = 0,
++    bos_token_id = 1,
++    eos_token_id = 2,
++)
++_GDN = dict(
++    head_dim = 8,
++    linear_key_head_dim = 8,
++    linear_value_head_dim = 8,
++    linear_num_key_heads = 2,
++    linear_num_value_heads = 4,
++)
++_MOE = dict(moe_intermediate_size = 16, num_experts_per_tok = 2)
++_MLA = dict(
++    num_key_value_heads = 4,
++    kv_lora_rank = 8,
++    q_lora_rank = None,
++    qk_rope_head_dim = 4,
++    v_head_dim = 8,
++    qk_nope_head_dim = 4,
++)
++_LINEAR = ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
++MODELS = {
++    "qwen3_5_text": dict(_GDN),
++    "qwen3_next": dict(
++        _GDN,
++        **_MOE,
++        num_experts = 4,
++        shared_expert_intermediate_size = 16,
++        mlp_only_layers = [0, 1, 2, 3],
++        layer_types = _LINEAR,
++    ),
++    "lfm2": dict(block_auto_adjust_ff_dim = False, layer_types = ["conv", "conv", "conv", "full_attention"]),
++    "olmo_hybrid": dict({k: v for k, v in _GDN.items() if k != "head_dim"}, layer_types = _LINEAR),
++    "kimi_linear": dict(
++        _MLA,
++        **_MOE,
++        num_local_experts = 4,
++        linear_head_dim = 8,
++        linear_num_heads = 4,
++        layer_types = _LINEAR,
++        mlp_layer_types = ["dense"] * 4,
++    ),
++    "zaya": dict(moe_intermediate_size = 16, num_experts_per_tok = 1, num_experts = 4, head_dim = 8, router_hidden_size = 16),
++}
++
++_NEMOCHONK = dict(
++    vocab_size = 256,
++    hidden_size = 32,
++    intermediate_size = 48,
++    layer_pattern = "M-M*EME*E",
++    num_attention_heads = 4,
++    head_dim = 8,
++    index_n_heads = 2,
++    index_head_dim = 8,
++    index_topk = 12,
++    linear_num_heads = 2,
++    linear_key_head_dim = 8,
++    linear_value_head_dim = 8,
++    n_routed_experts = 4,
++    num_experts_per_tok = 2,
++    moe_intermediate_size = 16,
++    moe_latent_size = 8,
++)
++
++
++def _model(kind):
++    if kind == "nemochonk":
++        pytest.importorskip("transformers.modeling_layers")
++        if tuple(int(n) for n in torch.__version__.split(".")[:2]) < (2, 7):
++            pytest.skip("Inductor's C++ backend of this torch has no scatter with a reduction")
++        configuration = _load("nemochonk.configuration")
++        modeling = _load("nemochonk.modeling")
++        config = configuration.NemoChonkConfig(**_NEMOCHONK)
++        return modeling.NemoChonkForCausalLM(config)
++    try:
++        config = transformers.AutoConfig.for_model(kind, **{**_BASE, **MODELS[kind]})
++    except ValueError as error:
++        pytest.skip(f"this transformers has no {kind}: {error}")
++    return transformers.AutoModelForCausalLM.from_config(config, attn_implementation = "sdpa")
++
++
++@pytest.fixture(autouse = True)
++def _compiled(monkeypatch):
++    for key in ("UNSLOTH_BLOCK_COMPILE", "UNSLOTH_COMPILE_DISABLE", "UNSLOTH_FORCE_FLOAT32"):
++        monkeypatch.delenv(key, raising = False)
++    # A graph from the disk cache skips the passes this file counts.
++    monkeypatch.setattr("torch._inductor.config.fx_graph_cache", False)
++    monkeypatch.setattr("torch._functorch.config.enable_autograd_cache", False, raising = False)
++
++
++@pytest.fixture
++def counted(monkeypatch):
++    from torch._dynamo.testing import CompileCounterWithBackend
++
++    real_compile = torch.compile
++    count = types.SimpleNamespace(graphs = 0)
++
++    class Counter(CompileCounterWithBackend):
++        def __init__(self, options):
++            super().__init__("inductor")
++            self.options = {k: v for k, v in options.items() if k == "pre_grad_custom_pass"}
++
++        def __call__(self, gm, example_inputs):
++            from torch._inductor.compile_fx import compile_fx
++
++            count.graphs += 1
++            return compile_fx(gm, example_inputs, config_patches = self.options)
++
++    def compile_(fn = None, **kwargs):
++        if fn is None or "options" not in kwargs:  # not a decoder layer's own region
++            return real_compile(fn, **kwargs)
++        kept = {k: v for k, v in kwargs.items() if k in ("isolate_recompiles", "recompile_limit")}
++        backend = Counter(kwargs["options"] or {})
++        return real_compile(fn, backend = backend, fullgraph = False, dynamic = None, **kept)
++
++    monkeypatch.setattr(torch, "compile", compile_)
++    torch._dynamo.reset()
++    yield count
++    torch._dynamo.reset()
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "Inductor needs a C++ compiler on the CPU")
++@pytest.mark.parametrize("kind", [*MODELS, "nemochonk"])
++def test_new_row_lengths_reuse_the_first_graphs(counted, kind):
++    M = _load("_block_compile")
++    torch.manual_seed(0)
++    model = _model(kind).train()
++    layers = [layer for found, _ in M._find_layer_lists(model) for layer in found]
++    assert layers
++    rows = {n: torch.randint(3, 250, (1, n)) for n in LENGTHS}
++    losses = {n: model(input_ids = ids, labels = ids, use_cache = False).loss for n, ids in rows.items()}
++    grads = {}
++    for n, loss in losses.items():
++        model.zero_grad()
++        loss.backward()
++        grads[n] = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
++    classes = {type(layer) for layer in layers}
++    for cls in classes:
++        options = getattr(M, "shifted_rows_options", lambda layers: {})(
++            [layer for layer in layers if type(layer) is cls]
++        )
++        M._wrap(cls, options, kinds = 4)
++    counts = []
++    try:
++        for n, ids in rows.items():
++            before = counted.graphs
++            model.zero_grad()
++            loss = model(input_ids = ids, labels = ids, use_cache = False).loss
++            loss.backward()
++            counts.append(counted.graphs - before)
++            torch.testing.assert_close(loss, losses[n], rtol = 1e-4, atol = 1e-5)
++            for name, parameter in model.named_parameters():
++                if parameter.grad is not None:
++                    torch.testing.assert_close(
++                        parameter.grad, grads[n][name], rtol = 2e-2, atol = 1e-4, msg = f"{kind} {n} {name}"
++                    )
++        print("COUNTS", kind, torch.__version__, transformers.__version__, dict(zip(rows, counts)))
++    finally:
++        for cls in classes:
++            cls.forward = getattr(cls.forward, "_unsloth_block_original", cls.forward)
++    assert sum(counts[2:]) == 0, f"graphs compiled per row length: {dict(zip(rows, counts))}"
++
++
++@pytest.mark.skipif(sys.platform != "linux", reason = "Inductor needs a C++ compiler on the CPU")
++@pytest.mark.parametrize(
++    "groups,bias,dilation,padding,autocast",
++    [(6, False, 1, 3, False), (6, True, 2, 6, False), (6, True, 1, 0, True), (2, True, 2, 3, False), (3, False, 1, 0, True)],
++)
++def test_shifted_rows_equal_the_convolution(groups, bias, dilation, padding, autocast):
++    if tuple(int(n) for n in torch.__version__.split(".")[:2]) < (2, 7):
++        pytest.skip("this torch drops the option, and compiles no graph per row length")
++    passes = _load("_short_conv_pass")
++    torch.manual_seed(0)
++    conv = torch.nn.Conv1d(6, 12, 4, groups = groups, bias = bias, dilation = dilation, padding = padding)
++    mixing = torch.nn.Conv1d(6, 6, 3, padding = 1)
++    options = passes.shifted_rows_options([torch.nn.ModuleDict({"conv": conv})])
++    plain = lambda x: conv(x) * 2
++    compiled = torch.compile(plain, options = options)
++    before = type(options["pre_grad_custom_pass"]).replaced
++    for n in (24, 31, 45):
++        x = torch.randn(2, 6, n, requires_grad = True)
++        torch._dynamo.mark_dynamic(x, 2)  # as the decoder layers mark their rows
++        results = {}
++        for name, fn, half in (("exact", plain, False), ("eager", plain, autocast), ("compiled", compiled, autocast)):
++            with torch.autocast("cpu", torch.bfloat16, enabled = half):
++                out = fn(x)
++            results[name] = [out, *torch.autograd.grad(out.float().pow(2).sum(), [x, *conv.parameters()])]
++        assert results["compiled"][0].dtype == results["eager"][0].dtype
++        for exact, eager, got in zip(*results.values()):
++            # Half precision: no further from the exact numbers than PyTorch's own convolution.
++            limit = 1.5 * (eager.float() - exact).abs().max().item() + 1e-5 * (1 + exact.abs().max().item())
++            torch.testing.assert_close(got.float(), exact, rtol = 0, atol = limit)
++    assert type(options["pre_grad_custom_pass"]).replaced > before
++    # A convolution that mixes all channels stays what it is.
++    before = type(options["pre_grad_custom_pass"]).replaced
++    x = torch.randn(2, 6, 24)
++    torch._dynamo.mark_dynamic(x, 2)
++    torch.testing.assert_close(torch.compile(mixing, options = options)(x), mixing(x))
++    assert type(options["pre_grad_custom_pass"]).replaced == before
+diff --git a/unsloth/models/_block_compile.py b/unsloth/models/_block_compile.py
+index 5566f9f829..5201f63017 100644
+--- a/unsloth/models/_block_compile.py
++++ b/unsloth/models/_block_compile.py
+@@ -46,6 +46,14 @@ except ImportError:
+     _spec.loader.exec_module(_rocm_build)
+     is_rocm_torch = _rocm_build.is_rocm_torch
+ 
++try:
++    from ._short_conv_pass import shifted_rows_options
++except ImportError:
++
++    def shifted_rows_options(layers):
++        return {}
++
++
+ __all__ = ["patch_block_compile", "get_block_compile_stats", "reset_block_compile_stats"]
+ 
+ _MARK = "_unsloth_block_compiled"
+@@ -5597,15 +5605,14 @@ def _gdn_setup_pending(layer):
+     gdn = getattr(layer, "linear_attn", None)
+     if gdn is None:
+         return False
+-    return _GDN_OP[0] is None or (
+-        bool(_GDN_OP[0]) and not gdn.__dict__.get("_unsloth_gdn_routed", False)
+-    )
++    if _GDN_OP[0] is None:
++        return True
++    routed = "_unsloth_gdn_routed" if _GDN_OP[0] else "_unsloth_gdn_conv_routed"
++    return not gdn.__dict__.get(routed, False)
+ 
+ 
+ def _route_gdn_instance(gdn):
+     """Routes one GatedDeltaNet: transformers < 5.23 copies the chunk and conv kernels into it at __init__."""
+-    from ._gdn_op import _causal_depthwise_conv
+-
+     def _raw_fla(fn):
+         return (
+             callable(fn)
+@@ -5630,6 +5637,14 @@ def _route_gdn_instance(gdn):
+         # The walk misses this kernel when an earlier walk already replaced it in fla's module.
+         elif _raw_fla(scan):
+             gdn.__dict__["chunk_gated_delta_rule"] = _gdn_chunk_adapter(scan)
++    _route_gdn_conv(gdn)
++    gdn.__dict__["_unsloth_gdn_routed"] = True
++
++
++def _route_gdn_conv(gdn):
++    """Needed without fla's op too: Inductor compiles a convolution's backward again for every row length."""
++    from ._gdn_op import _causal_depthwise_conv
++
+     _route_causal_conv(gdn)
+     conv = gdn.__dict__.get("causal_conv1d_fn")
+     # Packing's per-instance varlen wrapper must stay outermost: it injects seq_idx the adapter reads.
+@@ -5645,7 +5660,7 @@ def _route_gdn_instance(gdn):
+                 defaults["_orig"] = _causal_conv1d_adapter(inner, _causal_depthwise_conv)
+         elif not gdn.__dict__.get("_unsloth_varlen_wrapped", False):
+             gdn.__dict__["causal_conv1d_fn"] = _causal_conv1d_adapter(conv, _causal_depthwise_conv)
+-    gdn.__dict__["_unsloth_gdn_routed"] = True
++    gdn.__dict__["_unsloth_gdn_conv_routed"] = True
+ 
+ 
+ def _conv_self_check_for(hidden_states):
+@@ -5758,6 +5773,19 @@ def _prepare_gdn(
+     gdn = getattr(layer, "linear_attn", None)
+     if gdn is None:
+         return
++    _prepare_gdn_op(gdn, hidden_states, packed)
++    if not _GDN_OP[0] and not gdn.__dict__.get("_unsloth_gdn_conv_routed", False):
++        # fla's op is off (a T4 runs the scan in torch, no fla): the convolution still needs its own route.
++        _conv_self_check_for(hidden_states)
++        try:
++            _route_gdn_conv(gdn)
++        except out_of_memory_errors():
++            raise
++        except Exception:
++            gdn.__dict__["_unsloth_gdn_conv_routed"] = True
++
++
++def _prepare_gdn_op(gdn, hidden_states, packed):
+     if _GDN_OP[0] is not None:
+         if _GDN_OP[0] and not gdn.__dict__.get("_unsloth_gdn_routed", False):
+             _conv_self_check_for(hidden_states)
+@@ -8747,6 +8775,11 @@ def _in_distributed_session(state, layers):
+     return owner is not None and any(layer in session["members"] for layer in layers)
+ 
+ 
++def _options_for(layers):
++    extra = shifted_rows_options(layers)
++    return {**_COMPILE_OPTIONS, **extra} if extra else _COMPILE_OPTIONS
++
++
+ def patch_block_compile(model):
+     norm_sums_in_fixed_blocks()
+     # The env fills only unstamped layers, so a re-patch keeps the stamp.
+@@ -8889,9 +8922,8 @@ def patch_block_compile(model):
+                 _rebind_hooked_instances(model, cls, before)
+             continue
+         before = loaded[cls]
+-        installed = _wrap(
+-            cls, _COMPILE_OPTIONS, len(mixes.get(cls, ())) or 1, may_split = cls in may_split
+-        )
++        options = _options_for([layer for layer in compiled_layers if type(layer) is cls])
++        installed = _wrap(cls, options, len(mixes.get(cls, ())) or 1, may_split = cls in may_split)
+         installed._unsloth_block_before = before
+         wrapped.append(cls.__name__)
+         _rebind_hooked_instances(model, cls, before)
+@@ -8905,7 +8937,7 @@ def patch_block_compile(model):
+             # FP8 dgrad amplifies elided BF16 rounding; other instances of this class keep their options.
+             precise = _wrap(
+                 type(layer),
+-                {**_COMPILE_OPTIONS, "emulate_precision_casts": True},
++                {**_options_for([layer]), "emulate_precision_casts": True},
+                 len(mixes.get(type(layer), ())) or 1,
+                 install = False,
+                 may_split = type(layer) in may_split,
+diff --git a/unsloth/models/_short_conv_pass.py b/unsloth/models/_short_conv_pass.py
+new file mode 100644
+index 0000000000..54c6c2b5aa
+--- /dev/null
++++ b/unsloth/models/_short_conv_pass.py
+@@ -0,0 +1,130 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
++
++"""Inductor compiles the backward of a convolution again for every row length (its output strides become guards).
++
++Short convolutions over the tokens (Gated DeltaNet, short-conv layers) have one filter per channel or small channel
++group, which is a sum of shifted rows: written that way, one graph serves every length.
++"""
++
++import operator
++import os
++
++import torch
++
++try:
++    from torch._inductor.custom_graph_pass import CustomGraphPass
++except ImportError:
++    CustomGraphPass = object
++
++_MAX_KERNEL = 8
++_PARAMS = ("input", "weight", "bias", "stride", "padding", "dilation", "groups")
++_DEFAULTS = dict(bias = None, stride = 1, padding = 0, dilation = 1, groups = 1)
++
++
++def _single(value):
++    """The int of a 1-D setting, or None when it is not a plain int."""
++    if isinstance(value, (tuple, list)) and len(value) == 1:
++        value = value[0]
++    return value if type(value) is int else None
++
++
++def _example(node):
++    return node.meta.get("example_value") if isinstance(node, torch.fx.Node) else None
++
++
++def _rewrite(graph, node):
++    args = {**_DEFAULTS, **dict(zip(_PARAMS, node.args)), **node.kwargs}
++    x, weight, bias, out = (_example(n) for n in (args["input"], args["weight"], args["bias"], node))
++    if x is None or weight is None or out is None or (args["bias"] is not None and bias is None):
++        return False
++    stride, padding, dilation = (_single(args[key]) for key in ("stride", "padding", "dilation"))
++    channels, kernel, groups = weight.shape[0], weight.shape[-1], args["groups"]
++    if isinstance(groups, torch.fx.Node):
++        # An input once layers with other channel counts ran the same code: int() keeps this graph to its count.
++        groups = _example(groups)
++        groups = int(groups) if isinstance(groups, (int, torch.SymInt)) else None
++    if (
++        x.dim() != 3
++        or stride != 1
++        or padding is None
++        or dilation is None
++        or any(type(n) is not int for n in (channels, kernel, groups))
++        or not (groups > 1 and 1 < kernel <= _MAX_KERNEL)
++        or not all(t.is_floating_point() for t in (x, weight, out))
++        or type(x.shape[-1]) is int  # one length only: nothing to share
++    ):
++        return False
++    depthwise = groups == channels and weight.shape[1] == 1
++    wide = torch.promote_types(torch.promote_types(x.dtype, weight.dtype), torch.float32)
++    every = slice(None)
++    with graph.inserting_before(node):
++        rows = args["input"]
++        if padding:
++            rows = graph.call_function(torch.nn.functional.pad, (rows, (padding, padding)))
++        rows = graph.call_method("to", (rows, wide))
++        filters = graph.call_method("to", (args["weight"], wide))
++        if not depthwise:
++            rows = graph.call_method("unflatten", (rows, 1, (groups, -1)))
++            filters = graph.call_method("unflatten", (filters, 0, (groups, -1)))
++        total = None
++        for j in range(kernel):
++            # The end counted from the back keeps the length out of the graph.
++            left = dilation * (kernel - 1 - j)
++            shifted = slice(dilation * j, -left if left else None)
++            row = graph.call_function(operator.getitem, (rows, (..., shifted)))
++            if depthwise:
++                tap = graph.call_function(operator.getitem, (filters, (every, 0, j, None)))
++                row = graph.call_function(torch.mul, (row, tap))
++            else:
++                # Not a matmul: autocast would round its inputs and each row's sum to half precision.
++                tap = graph.call_function(operator.getitem, (filters, (..., j, None)))
++                row = graph.call_method("unsqueeze", (row, 2))
++                row = graph.call_method("sum", (graph.call_function(torch.mul, (row, tap)), 3))
++            total = row if total is None else graph.call_function(torch.add, (total, row))
++        if not depthwise:
++            total = graph.call_method("flatten", (total, 1, 2))
++        if args["bias"] is not None:
++            shift = graph.call_function(operator.getitem, (args["bias"], (every, None)))
++            total = graph.call_function(torch.add, (total, shift))
++        total = graph.call_method("to", (total, out.dtype))
++    total.meta["example_value"] = out
++    node.replace_all_uses_with(total)
++    graph.erase_node(node)
++    return True
++
++
++class GroupedConvAsShiftedRows(CustomGraphPass):
++    replaced = 0
++
++    def __call__(self, graph):
++        for node in list(graph.nodes):
++            if node.op == "call_function" and node.target == torch.nn.functional.conv1d:
++                type(self).replaced += bool(_rewrite(graph, node))
++
++    def uuid(self):
++        return "unsloth_grouped_conv_as_shifted_rows_1"
++
++    def __repr__(self):
++        return self.uuid()
++
++    def __eq__(self, other):
++        return type(other) is type(self)
++
++    def __hash__(self):
++        return hash(self.uuid())
++
++
++def shifted_rows_options(layers):
++    """The compile options for a class whose layers hold a convolution of their own: none for every other class."""
++    if os.environ.get("UNSLOTH_CONV_AS_SHIFTED_ROWS", "1") == "0" or not any(
++        "conv" in name for layer in layers for name, _ in layer.named_parameters()
++    ):
++        return {}
++    try:
++        import torch._inductor.config as config
++    except Exception:
++        return {}
++    if getattr(config, "pre_grad_custom_pass", False) is not None:
++        return {}  # this torch has no such pass, or the user set one
++    return {"pre_grad_custom_pass": GroupedConvAsShiftedRows()}
