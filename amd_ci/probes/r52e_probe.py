@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Same prompt and seed, same picture when the compile results are thrown away? Small models with the real layer width, Studio's own server and routes. Everything runs in the base state: both arms are copies of its tree, in turns."""
+import argparse, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+H = Path(__file__).resolve().parent / "r52e"; p = argparse.ArgumentParser(); p.add_argument("--state", required=True); p.add_argument("--checkout", required=True); p.add_argument("--out", required=True); p.add_argument("--max-min", default="70"); p.add_argument("--only", default="all"); a, _ = p.parse_known_args()
+def main():
+    out = Path(a.out).resolve(); out.parent.mkdir(parents=True, exist_ok=True); r = {"state": a.state}; save = lambda: out.write_text(json.dumps(r, indent=1), encoding="utf-8")
+    if a.state != "base": r.update(done=True, note="nothing to run here"); save(); return
+    W = Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "r52e"; shutil.rmtree(W, ignore_errors=True); W.mkdir(parents=True); O = out.parent / "r52e"; O.mkdir(exist_ok=True); src = Path(os.path.abspath(a.checkout)); t0 = time.time()
+    env = {k: v for k, v in os.environ.items() if "TOKEN" not in k and "API_KEY" not in k}; hf = W / "hf"; env.update(R52E_SET="radeon", R52E_W=str(W), LEAN_OUT=str(O), R52E_PY=sys.executable, MAX_MIN=a.max_min, **({"R52E_PLAN": json.dumps([[x, k, ["sdxl"]] for k, o in ((1, "mqn"), (2, "nqm"), (3, "mqn")) for x in o])} if a.only == "sdxl" else {}), ONLY="" if a.only == "all" else a.only, HF_HOME=str(hf), HF_HUB_CACHE=str(hf / "hub"), HF_XET_CACHE=str(hf / "xet"), HF_ASSETS_CACHE=str(hf / "assets"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1", HF_HUB_DISABLE_PROGRESS_BARS="1", UNSLOTH_IS_PRESENT="1", PYTHONDONTWRITEBYTECODE="1")
+    def run(*x):
+        q = subprocess.Popen([sys.executable, "-u", *map(str, x)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"); t = []
+        for l in q.stdout: print(l[:900], end="", flush=True); t.append(l[:3000])
+        r.setdefault("log", []).extend(t[-120:]); save(); return q.wait()
+    for m in ("m", "q", "n") if a.only == "sdxl" else ("m", "q"):
+        for d in ("studio", "unsloth"): shutil.copytree(src / d, W / f"tree_{m}" / d, symlinks=True, ignore=shutil.ignore_patterns("node_modules", "__pycache__", "frontend"))
+        if run(H / "arms_n.py", W / f"tree_{m}", m, *(["all"] if m == "q" else [])): r["error"] = "arms"; save(); return
+    shutil.copytree(H / "cfg", W / "models")
+    for x in (("toks.py", W / "models"), ("fill.py", W / "tree_m", W / "models"), ("tour.py", "plan")):
+        if run(H / x[0], *x[1:]): r["error"] = x[0]; save(); return
+    v = O / "verdict.json"; r["verdict"] = json.loads(v.read_text()) if v.exists() else None; r["done"] = True; r["minutes"] = round((time.time() - t0) / 60, 1); save(); shutil.rmtree(W, ignore_errors=True)
+if __name__ == "__main__": main()
