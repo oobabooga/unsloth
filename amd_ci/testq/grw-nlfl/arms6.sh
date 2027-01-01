@@ -1,0 +1,2 @@
+LIM=6m; REC=4
+c lfm2_16 16bit unsloth/LFM2-350M 24,45,52,200,333,700
