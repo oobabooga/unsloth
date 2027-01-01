@@ -1,0 +1,248 @@
+diff --git a/studio/backend/core/inference/diffusion_grouped_int8.py b/studio/backend/core/inference/diffusion_grouped_int8.py
+index ce41dda0b1..0b194a6cbb 100644
+--- a/studio/backend/core/inference/diffusion_grouped_int8.py
++++ b/studio/backend/core/inference/diffusion_grouped_int8.py
+@@ -347,6 +347,7 @@ def declaration_tensor(conf: dict) -> Any:
+ 
+ import os  # noqa: E402
+ import threading  # noqa: E402
++from functools import lru_cache  # noqa: E402
+ 
+ # Keep codes packed: unset = auto (``grouped_packed_choice``), ``1`` = any device, ``0`` = int8 at load.
+ GROUPED_PACKED_ENV = "UNSLOTH_DIFFUSION_GROUPED_PACKED"
+@@ -357,17 +358,23 @@ GROUPED_FORM_ATTR = "_unsloth_grouped_form"
+ _OFF = ("0", "off", "false", "no")
+ _ON = ("1", "on", "true", "yes", "force")
+ _MIN_ROWS = 17
+-_RACE_ITERS = 3
++_RACE_ROUNDS = 11
++# The work in front of a round is doubled until it outlasts the round's launches, up to this.
++_BUSY_MS = 20.0
++_RACE_TRIES = 3
+ _RACE_LOCK = threading.Lock()
+ # (device, N, K, bits, rows bucket) -> "int8" | "dense"
+ _RACE: dict = {}
++# the same while int8 still runs its plain maths (its compile is in flight): dropped once that is over
++_RACE_EARLY: dict = {}
+ _CALLS = {"int8": 0, "int8r": 0, "fused": 0, "dense": 0}
+ _TUNED: dict = {}
+ _ROTQ: dict = {}
+ # per-card probes, decided once in eager (a compiled forward never probes)
+ _FUSED: dict = {}
+-# A route the race adds on top of the incumbent (int8 / dense) wins only by more than this fraction.
+-_RACE_MARGIN = 0.02
++# A later route needs this lead over the earlier ones, in its best and in its median round.
++_RACE_LEAD = 0.03
++_RACE_ORDER = ("int8", "fused", "int8r", "dense")
+ 
+ 
+ def _env(name: str) -> str:
+@@ -512,18 +519,40 @@ def _fused_on(index: Any) -> bool:
+     return _FUSED[index] is not None
+ 
+ 
+-def race_winner(times: dict) -> str:
+-    """An added route must beat the faster incumbent by ``_RACE_MARGIN``; with no incumbent the fastest wins."""
+-    base = {r: t for r, t in times.items() if r in ("int8", "dense")}
+-    if not base:
+-        return min(times, key = times.get)
+-    best = min(base, key = base.get)
+-    added = {r: t for r, t in times.items() if r not in base}
+-    if added:
+-        new = min(added, key = added.get)
+-        if added[new] < base[best] * (1.0 - _RACE_MARGIN):
+-            return new
+-    return best
++def race_winner(times: dict, mid: Optional[dict] = None) -> str:
++    """Of two routes that nearly tie the earlier one runs, so a seed keeps its picture from start to start."""
++    mid = mid or times
++    limit = 1.0 - _RACE_LEAD
++    routes = [r for r in _RACE_ORDER if r in times]
++    pick = routes[0]
++    for route in routes[1:]:
++        if max(times[route] / times[pick], mid[route] / mid[pick]) <= limit:
++            pick = route
++    return pick
++
++
++def race_settled(times: dict, mid: dict) -> bool:
++    """False where another program moved only the best or only the median across the limit."""
++    limit = 1.0 - _RACE_LEAD
++    base = times["int8"], mid["int8"]
++    for route in times:
++        best, middle = times[route] / base[0], mid[route] / base[1]
++        if (best <= limit) != (middle <= limit) and abs(best - middle) >= _RACE_LEAD:
++            return False
++    return True
++
++
++@lru_cache(maxsize = None)
++def _race_store() -> Any:
++    from .diffusion_probe_cache import CardStore
++    return CardStore(
++        "grouped_int8_race",
++        (
++            "diffusion_grouped_int8.py",
++            "diffusion_grouped_int8_gemm.py",
++            "diffusion_grouped_int8_triton.py",
++        ),
++    )
+ 
+ 
+ def decide_on_card(layer: Any, index: Any) -> None:
+@@ -536,6 +565,69 @@ def decide_on_card(layer: Any, index: Any) -> None:
+         layer._fused_ok = _fused_on(index)
+ 
+ 
++class _Busy:
++    """Work the card does before a round, so a route's time is the card's own and not the wait for its launches."""
++
++    def __init__(self, device: Any):
++        import torch
++
++        self.a = torch.ones((2048, 2048), dtype = torch.float32, device = device)
++        self.out = torch.empty_like(self.a)
++        self.times = 1
++
++    def run(self) -> None:
++        import torch
++        for _ in range(self.times):
++            torch.mm(self.a, self.a, out = self.out)
++
++
++def _race_round(routes: dict, x: Any, busy: Any, errors: dict) -> tuple:
++    """(ms of each route, whether the card was busy until the last launch); no ms: the round does not count."""
++    import torch
++
++    start = torch.cuda.Event(enable_timing = True)
++    marks = [torch.cuda.Event(enable_timing = True) for _ in range(len(routes) + 1)]
++    start.record()
++    if busy is not None:
++        busy.run()
++    marks[0].record()
++    for mark, (route, run) in zip(marks[1:], tuple(routes.items())):
++        try:
++            run(x)
++        except Exception as exc:  # noqa: BLE001 -- out of memory: the others race on
++            errors[route] = exc
++            del routes[route]
++            return None, False
++        mark.record()
++    covered = busy is not None and not marks[0].query()
++    marks[-1].synchronize()
++    if busy is not None and not covered and start.elapsed_time(marks[0]) < _BUSY_MS:
++        busy.times *= 2
++        return None, False
++    return {r: a.elapsed_time(b) for r, a, b in zip(routes, marks, marks[1:])}, covered
++
++
++def _race_rounds(routes: dict, x: Any, errors: dict) -> tuple:
++    """(best ms, median ms, whether the card was busy in front of every round) over the routes that run."""
++    try:
++        busy = _Busy(x.device)
++    except Exception:  # noqa: BLE001 -- no room: the launches count too, and the pick is not kept
++        busy = None
++    rounds: list = []
++    covered = True
++    while routes and len(rounds) < _RACE_ROUNDS:
++        ms, full = _race_round(routes, x, busy, errors)
++        if ms is not None:
++            rounds.append(ms)
++            covered = covered and full
++    times = {route: sorted(ms[route] for ms in rounds) for route in routes}
++    return (
++        {route: ms[0] for route, ms in times.items()},
++        {route: ms[len(ms) // 2] for route, ms in times.items()},
++        covered,
++    )
++
++
+ def _rows_bucket(rows: int) -> int:
+     return 0 if rows < 256 else 1 if rows < 2048 else 2
+ 
+@@ -861,6 +953,14 @@ def grouped_linear_class():
+                 and not (torch.is_grad_enabled() and x.requires_grad)
+             )
+ 
++        def _int8_form(self, x: Any) -> str:
++            """Which int8 maths a kept pick was raced with."""
++            if self._tuned:
++                return "tuned"
++            from .diffusion_native_quant import served_native_mm_ready
++
++            return "compiled" if served_native_mm_ready(x.device.index) else "plain"
++
+         def _race(self, x: Any) -> str:
+             rows = x.numel() // max(1, self.in_features)
+             key = (
+@@ -871,35 +971,46 @@ def grouped_linear_class():
+                 _rows_bucket(rows),
+                 x.dtype,
+             )
+-            hit = _RACE.get(key)
++            from .diffusion_bg_compile import eager_forced
++
++            early = not self._tuned and eager_forced()
++            picks = _RACE_EARLY if early else _RACE
++            hit = picks.get(key)
+             if hit is not None:
+                 return hit
+             if torch.cuda.is_current_stream_capturing():
+                 return "int8"
+             with _RACE_LOCK:
+-                hit = _RACE.get(key)
++                hit = picks.get(key)
+                 if hit is not None:
+                     return hit
+-                times = {}
+                 self._placed(x)
++                routes = dict(self._routes(x))
++                slot = "|".join(map(str, (*key[1:], self._int8_form(x), *routes)))
++                hit = _race_store().get(x.device.index, slot)
++                if isinstance(hit, str) and hit in routes:
++                    picks[key] = hit
++                    return hit
+                 errors: dict = {}
+-                for route, run in self._routes(x):
++                for route, run in tuple(routes.items()):
+                     try:
+                         run(x)  # warm-up (and the compiled linear's first build)
+-                        start = torch.cuda.Event(enable_timing = True)
+-                        end = torch.cuda.Event(enable_timing = True)
+-                        start.record()
+-                        for _ in range(_RACE_ITERS):
+-                            run(x)
+-                        end.record()
+-                        end.synchronize()
+-                        times[route] = start.elapsed_time(end)
+                     except Exception as exc:  # noqa: BLE001
+                         errors[route] = exc
+-                if not times:
++                        del routes[route]
++                if not routes:
+                     raise errors["dense"]
+-                hit = race_winner(times)
+-                _RACE[key] = hit
++                for _ in range(_RACE_TRIES):
++                    times, mid, covered = _race_rounds(routes, x, errors)
++                    if not times:
++                        raise errors["dense"]
++                    settled = covered and ("int8" not in times or race_settled(times, mid))
++                    if settled:
++                        break
++                hit = race_winner(times, mid)
++                picks[key] = hit
++                if settled and not errors and not early:
++                    _race_store().put(x.device.index, slot, hit)
+                 try:
+                     from loggers import get_logger
+                     log = get_logger(__name__)
+@@ -913,7 +1024,7 @@ def grouped_linear_class():
+                     self.bits,
+                     key[4],
+                     key[0],
+-                    ", ".join(f"{r} {t / _RACE_ITERS:.3f} ms" for r, t in times.items()),
++                    ", ".join(f"{r} {t:.3f} ms" for r, t in times.items()),
+                     hit,
+                 )
+                 return hit
