@@ -4,9 +4,9 @@
 import { Button } from "@/components/ui/button";
 import { ReleaseNotesPanel } from "@/components/update/release-notes-panel";
 import { type DeviceType, usePlatformStore } from "@/config/env";
+import { useSettingsDialogStore } from "@/features/settings/stores/settings-dialog-store";
 import { useNotificationGate } from "@/hooks/use-notification-frequency";
 import { useWebUpdateCheck } from "@/hooks/use-web-update-check";
-import { isTauri } from "@/lib/api-base";
 import { copyToClipboard } from "@/lib/copy-to-clipboard";
 import { cn } from "@/lib/utils";
 import { AnimatePresence, motion } from "motion/react";
@@ -37,7 +37,7 @@ export function WebUpdateBanner({
   positioned = true,
 }: WebUpdateBannerProps): ReactElement | null {
   const { status, dismiss, snooze } = useWebUpdateCheck({ enabled });
-  const open = useNotificationGate("unsloth", status != null && !isTauri);
+  const open = useNotificationGate("unsloth", status != null);
   const deviceType = usePlatformStore((s) => s.deviceType);
   const installCmd = installCommandForDevice(deviceType);
   const [copiedVersion, setCopiedVersion] = useState<string | null>(null);
@@ -52,8 +52,13 @@ export function WebUpdateBanner({
     };
   }, []);
 
-  if (isTauri) {
-    return null;
+  const portable = status?.installSource === "portable";
+
+  function handleOpenUpdate() {
+    useSettingsDialogStore
+      .getState()
+      .openDialog("about", { scrollTarget: "about-updates" });
+    snooze();
   }
 
   async function handleCopyCommand() {
@@ -92,7 +97,7 @@ export function WebUpdateBanner({
           data-testid="web-update-banner"
         >
           {/* No min-h-0 or overflow-hidden: either zeroes the box's automatic min height. */}
-          <div className="toast-surface relative flex max-h-[calc(100dvh_-_2rem)] grow flex-col rounded-2xl bg-white px-5 pb-4 pt-5 shadow-[0_2px_8px_-2px_rgba(0,0,0,0.16)] dark:bg-card dark:shadow-[0_8px_28px_-6px_var(--background)]">
+          <div className="toast-surface relative flex max-h-[calc(100dvh_-_2rem)] grow flex-col rounded-2xl bg-white px-5 pb-4 pt-5 [box-shadow:var(--composer-shadow)] dark:bg-card">
 
             <button
               type="button"
@@ -169,10 +174,10 @@ export function WebUpdateBanner({
                   size="sm"
                   variant="primary"
                   className="-mr-1 h-auto whitespace-nowrap rounded-full px-3 py-2 text-ui-13"
-                  onClick={handleCopyCommand}
+                  onClick={portable ? handleOpenUpdate : handleCopyCommand}
                   data-testid="web-update-copy-button"
                 >
-                  {copied ? "Copied" : "Copy command"}
+                  {portable ? "Update" : copied ? "Copied" : "Copy command"}
                 </Button>
               </div>
             </div>

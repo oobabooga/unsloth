@@ -2,7 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import { useEffect, useRef, useState } from "react";
-import { isTauri } from "@/lib/api-base";
+import { isPortableDesktop, isTauri } from "@/lib/api-base";
 import { engineUpdateInFlight } from "@/lib/desktop-update-activity";
 import { BACKEND_NOT_STARTED, advanceBackend } from "@/lib/desktop-update-progress";
 import {
@@ -316,7 +316,7 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
   const scheduledCheckRef = useRef(checkForUpdateWhenSafe);
 
   useEffect(() => {
-    if (!isTauri) return;
+    if (!isTauri || isPortableDesktop) return;
 
     const startupTimer = setTimeout(() => {
       if (checkedRef.current) return;
@@ -522,7 +522,6 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
   }
 
   async function retryUpdate() {
-    updatingRef.current = false;
     await runInstall(true);
   }
 
@@ -546,9 +545,11 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
   }
 
   async function skipAndRestart() {
+    if (updatingRef.current) return;
+    updatingRef.current = true;
     const skippedError = error;
-    if (!(await crashCleanupReady())) return;
     try {
+      if (!(await crashCleanupReady())) return;
       const { invoke } = await import("@tauri-apps/api/core");
       await invoke("start_server", { port: 8888 });
       if (skippedError) {
@@ -565,6 +566,8 @@ export function useTauriUpdate(externalServerPort: number | null = null) {
       retainFailure(msg, phaseRef.current ?? "backend");
       setError(msg);
       updateStatus("error");
+    } finally {
+      updatingRef.current = false;
     }
   }
 

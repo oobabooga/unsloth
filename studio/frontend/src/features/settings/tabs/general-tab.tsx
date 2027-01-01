@@ -40,7 +40,7 @@ import {
 } from "@/hooks/use-notification-frequency";
 import { useHfTokenValidation } from "@/hooks";
 import { LOCALE_STORAGE_KEY, getLocale, translate, type TranslationKey, useT } from "@/i18n";
-import { isTauri } from "@/lib/api-base";
+import { isPortableDesktop, isTauri } from "@/lib/api-base";
 import {
   SPELLCHECK_STORAGE_KEY,
   setSpellCheck,
@@ -105,7 +105,9 @@ import { SettingsSection } from "../components/settings-section";
 import { useDesktopAppVersion } from "../use-desktop-app-version";
 import { StudioVersionSection } from "../components/studio-version-section";
 import { useDesktopBooleanSetting } from "../hooks/use-desktop-boolean-setting";
+import { accountWatch } from "../hooks/use-device-settings-sync";
 import { useServerSetting } from "../hooks/use-server-setting";
+import { resetVoicePreferences } from "../stores/voice-settings-store";
 import { KEYBOARD_SHORTCUTS_STORAGE_KEY } from "../stores/keyboard-shortcuts-store";
 import { INTERFACE_SCALE_STORAGE_KEY } from "../stores/interface-scale-store";
 import { MINI_PLAYER_KEY, useMiniPlayerStore } from "../stores/mini-player-store";
@@ -217,20 +219,26 @@ const PREFS_KEYS: string[] = [
   LOADED_MODELS_PREFERENCE_KEYS.position,
   LOADED_MODELS_PREFERENCE_KEYS.dismissed,
   ...Object.values(FLOATING_PANEL_POSITION_KEYS),
-  "unsloth_voice_settings",
   // Retired keys: installs that ran the old onboarding wizard still carry its flag.
   "unsloth_onboarding_done",
 ];
 
 // Set by resetAllPrefs so the unmount commit skips writing back the in-memory draft.
 let resetInProgress = false;
+// Bumped to cancel a reset that is still reading preferences.
+let resetRun = 0;
 
-async function resetAllPrefs() {
-  const [backgroundReset, resetRestoreId] = await Promise.all([
-    resetChatBackground(),
-    loadClientPreferences().then((prefs) => prefs.restoreId ?? undefined, () => undefined),
-  ]);
-  if (!backgroundReset) {
+async function resetAllPrefs(cancelled: () => boolean) {
+  // A failed read cannot distinguish an unrestored account from a new restore.
+  const prefs = await loadClientPreferences()
+    .catch(() => loadClientPreferences())
+    .catch((error) => {
+      if (!cancelled()) toast.error(error instanceof Error ? error.message : String(error));
+      return null;
+    });
+  if (!prefs || cancelled()) return;
+  const resetRestoreId = prefs.restoreId ?? undefined;
+  if (!(await resetChatBackground())) {
     toast.error(translate("chatBackground.storageError", {}, getLocale()));
     return;
   }
@@ -242,6 +250,11 @@ async function resetAllPrefs() {
     } catch {
       // ignore
     }
+  }
+  try {
+    resetVoicePreferences();
+  } catch {
+    // Leave the original history intact if storage is unavailable.
   }
   // Unsent, so the defaults beat the account's saved copy after the reload.
   writePending({
@@ -274,6 +287,19 @@ export function GeneralTab() {
   const [draftToken, setDraftToken] = useState(hfToken ?? "");
   const [showToken, setShowToken] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const closeReset = () => {
+    resetRun++;
+    setResetting(false);
+    setConfirmOpen(false);
+  };
+  const confirmReset = async () => {
+    const run = resetRun;
+    const switched = accountWatch();
+    setResetting(true);
+    await resetAllPrefs(() => run !== resetRun || switched());
+    if (run === resetRun) setResetting(false);
+  };
   const uploadLimit = useServerSetting({
     enabled: isOwner,
     load: loadUploadLimitSettings,
@@ -299,7 +325,7 @@ export function GeneralTab() {
   const [revokePreviewOpen, setRevokePreviewOpen] = useState(false);
   const [isRevokingPreview, setIsRevokingPreview] = useState(false);
   const launchAtLoginSetting = useDesktopBooleanSetting({
-    enabled: isTauri,
+    enabled: isTauri && !isPortableDesktop,
     load: loadLaunchAtLogin,
     save: updateLaunchAtLogin,
     loadError: t("settings.general.startup.loadError"),
@@ -345,6 +371,7 @@ export function GeneralTab() {
 
   useEffect(() => {
     return () => {
+      resetRun++;
       if (resetInProgress || !tokenEditedRef.current) return;
       const credential = useHfTokenStore.getState();
       if (
@@ -447,7 +474,8 @@ export function GeneralTab() {
       return;
     }
     const min = uploadLimit.settings?.minUploadSizeMb ?? 1;
-    const max = uploadLimit.settings?.maxAllowedUploadSizeMb ?? 8192;
+    const max =
+      uploadLimit.settings?.maxAllowedUploadSizeMb ?? Number.MAX_SAFE_INTEGER;
     if (parsed < min || parsed > max) {
       uploadLimit.setError(`Enter a value from ${min} to ${max} MB.`);
       return;
@@ -473,7 +501,7 @@ export function GeneralTab() {
       </header>
 
       <StudioVersionSection desktopAppVersion={desktopAppVersion}>
-        {isTauri ? (
+        {isTauri && !isPortableDesktop ? (
           <div data-settings-label={t("settings.about.updates")}>
             <DesktopUpdateControl />
           </div>
@@ -624,25 +652,27 @@ export function GeneralTab() {
 
       {isTauri ? (
         <SettingsSection title={t("settings.general.desktopApp.sectionTitle")}>
-          <SettingsRow
-            label={t("settings.general.startup.launchAtLogin")}
-            description={t("settings.general.startup.launchAtLoginDescription")}
-            below={
-              launchAtLoginSetting.error ? (
-                <span className="max-w-[calc(260px*var(--ui-space-scale,1))] text-right text-xs text-destructive">
-                  {launchAtLoginSetting.error}
-                </span>
-              ) : null
-            }
-          >
-            <Switch
-              checked={launchAtLoginSetting.value ?? false}
-              disabled={
-                launchAtLoginSetting.value === null || launchAtLoginSetting.saving
+          {isPortableDesktop ? null : (
+            <SettingsRow
+              label={t("settings.general.startup.launchAtLogin")}
+              description={t("settings.general.startup.launchAtLoginDescription")}
+              below={
+                launchAtLoginSetting.error ? (
+                  <span className="max-w-[calc(260px*var(--ui-space-scale,1))] text-right text-xs text-destructive">
+                    {launchAtLoginSetting.error}
+                  </span>
+                ) : null
               }
-              onCheckedChange={(enabled) => void launchAtLoginSetting.update(enabled)}
-            />
-          </SettingsRow>
+            >
+              <Switch
+                checked={launchAtLoginSetting.value ?? false}
+                disabled={
+                  launchAtLoginSetting.value === null || launchAtLoginSetting.saving
+                }
+                onCheckedChange={(enabled) => void launchAtLoginSetting.update(enabled)}
+              />
+            </SettingsRow>
+          )}
 
           {closeToTraySetting.supported ? (
             <SettingsRow
@@ -799,7 +829,7 @@ export function GeneralTab() {
                   <Input
                     type="number"
                     min={uploadLimit.settings?.minUploadSizeMb ?? 1}
-                    max={uploadLimit.settings?.maxAllowedUploadSizeMb ?? 8192}
+                    max={uploadLimit.settings?.maxAllowedUploadSizeMb}
                     step={1}
                     value={draftUploadLimit}
                     aria-label={t("settings.general.uploads.maxUploadSize")}
@@ -916,7 +946,7 @@ export function GeneralTab() {
         <DesktopRepairControl />
       </SettingsSection>
 
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+      <Dialog open={confirmOpen} onOpenChange={closeReset}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>
@@ -927,11 +957,12 @@ export function GeneralTab() {
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmOpen(false)}>
+            <Button variant="outline" onClick={closeReset}>
               {t("common.cancel")}
             </Button>
             <Button
-              onClick={resetAllPrefs}
+              onClick={confirmReset}
+              disabled={resetting}
               variant="destructive"
             >
               {t("settings.general.resetPreferences.confirmAction")}

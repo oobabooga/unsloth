@@ -1,3 +1,4 @@
+use crate::portable::DesktopPaths;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
 use serde::Serialize;
@@ -197,7 +198,14 @@ const NATIVE_SAVE_HANDLE_LIMIT: usize = 8;
 #[derive(Default)]
 pub struct NativeSaveRegistry {
     files: Mutex<Vec<(String, Arc<Mutex<NativeSave>>)>>,
-    directories: Mutex<Vec<(String, PathBuf)>>,
+    directories: Mutex<Vec<SaveDirectory>>,
+}
+
+struct SaveDirectory {
+    token: String,
+    path: PathBuf,
+    last_saved: Option<PathBuf>,
+    count: usize,
 }
 
 impl NativeSaveRegistry {
@@ -209,7 +217,12 @@ impl NativeSaveRegistry {
             .directories
             .lock()
             .expect("native save registry poisoned");
-        directories.push((token.clone(), directory));
+        directories.push(SaveDirectory {
+            token: token.clone(),
+            path: directory,
+            last_saved: None,
+            count: 0,
+        });
         while directories.len() > NATIVE_SAVE_HANDLE_LIMIT {
             directories.remove(0);
         }
@@ -221,16 +234,30 @@ impl NativeSaveRegistry {
             .lock()
             .expect("native save registry poisoned")
             .iter()
-            .find(|(candidate, _)| candidate == token)
-            .map(|(_, directory)| directory.clone())
+            .find(|directory| directory.token == token)
+            .map(|directory| directory.path.clone())
             .ok_or_else(|| "That export folder is no longer available.".to_string())
     }
 
-    fn release_directory(&self, token: &str) {
-        self.directories
+    fn note_saved(&self, token: &str, path: PathBuf) {
+        let mut directories = self
+            .directories
             .lock()
-            .expect("native save registry poisoned")
-            .retain(|(candidate, _)| candidate != token);
+            .expect("native save registry poisoned");
+        if let Some(directory) = directories.iter_mut().find(|known| known.token == token) {
+            directory.last_saved = Some(path);
+            directory.count += 1;
+        }
+    }
+
+    fn release_directory(&self, token: &str) -> Option<(PathBuf, usize)> {
+        let mut directories = self
+            .directories
+            .lock()
+            .expect("native save registry poisoned");
+        let index = directories.iter().position(|known| known.token == token)?;
+        let directory = directories.remove(index);
+        Some((directory.last_saved?, directory.count))
     }
 
     fn register(&self, save: NativeSave) -> String {
@@ -605,11 +632,14 @@ pub async fn save_native_file(
     request: tauri::ipc::Request<'_>,
 ) -> Result<Option<String>, String> {
     crate::native_intents::ensure_main_window(&webview)?;
-    let config_dir = app.path().app_config_dir().ok();
+    let config_dir = app.path().desktop_config_dir().ok();
     let start = config_dir.as_deref().and_then(last_save_dir);
     let saved = save_request_with_dialog(&app, &request, start.as_deref()).await?;
     if let (Some(config_dir), Some(path)) = (&config_dir, &saved) {
         remember_save_dir(config_dir, path);
+    }
+    if let Some(path) = &saved {
+        crate::saved_files::announce(&app, path, 1);
     }
     Ok(saved.map(|path| saved_file_name(&path)))
 }
@@ -670,7 +700,7 @@ pub async fn begin_native_file_save(
     let file_name = default_file_name(&file_name);
     let (filter_name, extensions) = save_filter(&file_name);
     let extension_refs = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-    let config_dir = app.path().app_config_dir().ok();
+    let config_dir = app.path().desktop_config_dir().ok();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app
         .dialog()
@@ -739,9 +769,10 @@ pub async fn finish_native_file_save(
     let name = tokio::task::spawn_blocking(move || finish_native_save(save))
         .await
         .map_err(|error| format!("Failed to finish the native export: {error}"))??;
-    if let Ok(config_dir) = app.path().app_config_dir() {
+    if let Ok(config_dir) = app.path().desktop_config_dir() {
         remember_save_dir(&config_dir, &destination);
     }
+    crate::saved_files::announce(&app, &destination, 1);
     Ok(name)
 }
 
@@ -832,7 +863,7 @@ pub async fn save_native_file_from_url(
     let file_name = default_file_name(&file_name);
     let (filter_name, extensions) = save_filter(&file_name);
     let extension_refs = extensions.iter().map(String::as_str).collect::<Vec<_>>();
-    let config_dir = app.path().app_config_dir().ok();
+    let config_dir = app.path().desktop_config_dir().ok();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app
         .dialog()
@@ -858,6 +889,7 @@ pub async fn save_native_file_from_url(
     if let Some(config_dir) = &config_dir {
         remember_save_dir(config_dir, &path);
     }
+    crate::saved_files::announce(&app, &path, 1);
     Ok(Some(saved_file_name(&path)))
 }
 
@@ -880,9 +912,10 @@ pub async fn finish_native_file_save_from_url(
     } = own_native_save(save)?;
     let response = open_download_response(&url, DOWNLOAD_READ_TIMEOUT, None).await?;
     stream_download_to_path(response, temporary, &destination, true).await?;
-    if let Ok(config_dir) = app.path().app_config_dir() {
+    if let Ok(config_dir) = app.path().desktop_config_dir() {
         remember_save_dir(&config_dir, &destination);
     }
+    crate::saved_files::announce(&app, &destination, 1);
     Ok(saved_file_name(&destination))
 }
 
@@ -893,7 +926,7 @@ pub async fn pick_native_download_directory(
     registry: State<'_, NativeSaveRegistry>,
 ) -> Result<Option<String>, String> {
     crate::native_intents::ensure_main_window(&webview)?;
-    let config_dir = app.path().app_config_dir().ok();
+    let config_dir = app.path().desktop_config_dir().ok();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app.dialog().file().set_title("Save Unsloth exports");
     if let Some(dir) = config_dir.as_deref().and_then(last_save_dir) {
@@ -926,20 +959,25 @@ pub async fn save_native_file_in_directory(
     require_loopback_url(&url)?;
     let directory = registry.resolve_directory(&token)?;
     let name = stream_file_to_directory(&url, &file_name, &directory).await?;
-    if let Ok(config_dir) = app.path().app_config_dir() {
-        remember_save_dir(&config_dir, &directory.join(&name));
+    let path = directory.join(&name);
+    if let Ok(config_dir) = app.path().desktop_config_dir() {
+        remember_save_dir(&config_dir, &path);
     }
+    registry.note_saved(&token, path);
     Ok(name)
 }
 
 #[tauri::command]
 pub fn release_native_download_directory(
     webview: tauri::Webview,
+    app: AppHandle,
     registry: State<'_, NativeSaveRegistry>,
     token: String,
 ) -> Result<(), String> {
     crate::native_intents::ensure_main_window(&webview)?;
-    registry.release_directory(&token);
+    if let Some((path, count)) = registry.release_directory(&token) {
+        crate::saved_files::announce(&app, &path, count);
+    }
     Ok(())
 }
 
@@ -1192,6 +1230,7 @@ pub(crate) fn display_path(path: &Path) -> String {
 #[tauri::command]
 pub async fn download_logs_to_downloads(
     webview: tauri::Webview,
+    app: AppHandle,
     state: State<'_, crate::process::BackendState>,
     diagnostics: State<'_, crate::diagnostics::DiagnosticsState>,
     url: String,
@@ -1218,6 +1257,7 @@ pub async fn download_logs_to_downloads(
         Some(&session),
     )
     .await?;
+    crate::saved_files::announce(&app, &destination, 1);
     Ok(display_path(&destination))
 }
 
@@ -1413,14 +1453,20 @@ mod tests {
             registry.resolve_directory(&first).unwrap(),
             PathBuf::from("first")
         );
-        registry.release_directory(&first);
-        registry.release_directory(&first);
+        registry.note_saved(&first, PathBuf::from("first/1.png"));
+        registry.note_saved(&first, PathBuf::from("first/2.png"));
+        assert_eq!(
+            registry.release_directory(&first),
+            Some((PathBuf::from("first/2.png"), 2))
+        );
+        assert_eq!(registry.release_directory(&first), None);
         assert!(registry.resolve_directory(&first).is_err());
         assert!(registry.resolve_directory("unissued").is_err());
         assert_eq!(
             registry.resolve_directory(&second).unwrap(),
             PathBuf::from("second")
         );
+        assert_eq!(registry.release_directory(&second), None, "nothing saved");
     }
 
     #[test]

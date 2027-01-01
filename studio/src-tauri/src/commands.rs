@@ -653,6 +653,7 @@ pub async fn start_install(
     skip_long_paths: Option<bool>,
     chat_only: Option<bool>,
 ) -> Result<(), String> {
+    crate::portable::refuse_changes()?;
     if has_owned_backend(&backend_state)? {
         return Err(
             "The Unsloth backend is still running. Stop it before starting installation."
@@ -783,6 +784,7 @@ pub async fn start_backend_update(
     install_state: tauri::State<'_, install::InstallState>,
     diagnostics: tauri::State<'_, DiagnosticsState>,
 ) -> Result<(), String> {
+    crate::portable::refuse_changes()?;
     info!("start_backend_update command called");
 
     if install_state
@@ -826,15 +828,20 @@ pub async fn start_backend_update(
         .map_err(|e| format!("Update task panicked: {e}"))?
 }
 
-/// Only a backend this process spawned holds the per-process lease key.
+/// Whether this app can sign grants the live server accepts, including one it did not start.
 #[tauri::command]
 pub async fn native_path_leases_usable(
     backend_state: tauri::State<'_, BackendState>,
+    native_state: tauri::State<'_, crate::native_intents::NativeIntakeState>,
+    port: Option<u16>,
 ) -> Result<bool, String> {
-    Ok(
-        matches!(process::owned_backend_snapshot(backend_state.inner())?,
-            Some(snapshot) if !snapshot.is_adopted),
-    )
+    let key =
+        crate::desktop_auth::path_lease_key(&backend_state, native_state.lease_secret(), port)
+            .await;
+    if let Err(error) = &key {
+        log::debug!("Native path grants unavailable: {error}");
+    }
+    Ok(key.is_ok())
 }
 
 /// `force_installer` skips `studio update`, which keeps a CPU-only torch; only the installer re-selects it.
@@ -850,6 +857,7 @@ pub async fn start_managed_repair(
     force_installer: Option<bool>,
     full_install: Option<bool>,
 ) -> Result<(), String> {
+    crate::portable::refuse_changes()?;
     let full_install = full_install.unwrap_or(false);
     // `studio update` keeps the install type, so an upgrade always needs the installer.
     let force_installer = force_installer.unwrap_or(false) || full_install;
