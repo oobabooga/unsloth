@@ -1428,6 +1428,7 @@ export const id = {
     cancel: "Batal",
     close: "Tutup",
     delete: "Hapus",
+    remove: "Hapus",
     discard: "Buang",
     done: "Selesai",
     error: "Kesalahan",
@@ -5194,6 +5195,10 @@ export const id = {
       fineTuneExport: "Gunakan chat sebagai data pelatihan",
       fineTuneExportDescription:
         "Buat dataset JSONL untuk fine-tuning dari chat Anda. Muat di Latih, sempurnakan di Resep, atau ekspor.",
+      fineTuneIncludes:
+        "Mencakup penalaran, panggilan alat, dan hasilnya, tetapi tidak daftar alat yang tersedia.",
+      fineTuneLimits:
+        "Banyak model hanya menyimpan penalaran di jawaban terakhir chat. Hasil alat yang panjang bisa melebihi panjang konteks, dan sisanya dipotong. Pratinjau token di Latih menunjukkan apa yang dilatih.",
       fineTuneExportAction: "Ekspor JSONL",
       fineTuneRunAction: "Jalankan",
       fineTuneExportingAction: "Mengekspor...",
@@ -6003,13 +6008,13 @@ export const id = {
       streaming: {
         label: "Aktifkan streaming",
         description:
-          "Streaming dataset teks Hugging Face alih-alih mengunduhnya.",
+          "Baca dataset teks dari Hugging Face atau file lokal selama pelatihan, alih-alih mengunduh atau menyiapkan semua data terlebih dahulu.",
         unavailable: "Streaming tidak tersedia. Untuk mengaktifkan:",
         completionsUnavailable:
           "Tidak tersedia saat streaming dataset diaktifkan.",
         blockers: {
           source:
-            "Gunakan dataset Hugging Face (bukan unggahan lokal atau sumber S3).",
+            "Gunakan dataset Hugging Face atau dataset lokal (bukan sumber S3).",
           maxSteps:
             "Atur Langkah Maks > 0 — dataset streaming tidak memiliki panjang yang diketahui.",
           trainOnCompletions: 'Nonaktifkan "Hanya completion asisten".',
@@ -6052,6 +6057,17 @@ export const id = {
       endPlaceholder: "Akhir",
       clear: "Hapus",
       dropFileOrClick: "Letakkan file atau klik untuk mengunggah",
+      addLocalLabel: "Gunakan file atau folder lokal",
+      dropOrChoose: "Letakkan atau pilih file atau folder",
+      inPlaceDetails:
+        "Digunakan di tempatnya, tanpa disalin dan berapa pun ukurannya. PDF, DOCX, dan TXT bukan dataset siap latih, jadi konversikan dulu di Learning Recipes.",
+      chooseFolder: "Pilih folder",
+      chooseTitle: "Pilih dataset",
+      chooseConfirm: "Pilih",
+      chooseEvalFile: "Pilih file evaluasi",
+      chooseLargeFile: "Pilih {file} di sini untuk menggunakannya tanpa disalin.",
+      datasetAdded: "Dataset ditambahkan",
+      usedInPlace: "{file} digunakan di tempatnya. Tidak ada yang disalin.",
       uploadDetails: "Detail unggahan",
       uploadDetailsTooltip:
         "Hingga {limit} per file. PDF, DOCX, dan TXT bukan dataset yang siap dilatih, jadi konversikan di Resep Pembelajaran terlebih dahulu.",

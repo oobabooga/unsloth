@@ -510,8 +510,10 @@ def PatchRL(FastLanguageModel):
 
         from unsloth.models._gc_train_scope import drop_whole_weights
 
+        from unsloth.utils.packing import cut_batch_to_rows
+
         drop_whole_weights(self)
-        inputs = self._prepare_inputs(inputs)
+        inputs = cut_batch_to_rows(self._prepare_inputs(inputs), self)
         # With a cache, transformers drops its packed-sequence mask and packed rows attend across (#3470).
         if "packed_seq_lengths" in inputs and "use_cache" not in inputs:
             from unsloth.models._utils import _forward_takes_use_cache
@@ -3756,6 +3758,17 @@ def _patch_trl_rl_trainers_impl(trainer_file = "grpo_trainer"):
         extra_args += length_check
 
         if trainer_file == "sft_trainer":
+            # TRL would train padding stored in rows. Goes before the `max_length` cut, which would cut left-padded text.
+            extra_args += (
+                "try:\n"
+                "    from unsloth_zoo.padded_rows import drop_padding, pads_rows\n"
+                "except ImportError:\n"
+                "    pass\n"
+                "else:\n"
+                "    if pads_rows(data_collator):\n"
+                "        train_dataset = drop_padding(train_dataset, processing_class)\n"
+                "        eval_dataset = drop_padding(eval_dataset, processing_class)\n"
+            )
             max_length_check = (
                 "if 'max_length' not in locals() and not hasattr(args, 'max_length'):\n"
                 "    pass\n"
@@ -4164,21 +4177,30 @@ def _patch_trl_rl_trainers_impl(trainer_file = "grpo_trainer"):
                 "if (formatting_func if 'formatting_func' in locals() else None) is None:\n"
                 "    warn_unread_pictures(model, data_collator, train_dataset, "
                 "eval_dataset if 'eval_dataset' in locals() else None)\n"
+                "from unsloth.models._own_collator import plain_rows_collator\n"
+                "_plain_collator = plain_rows_collator(data_collator, args, __tokenizer)\n"
             )
         data_collator_check += (
             "from unsloth_zoo.vision_utils import UnslothVisionDataCollator\n"
-            "from unsloth.models._own_collator import is_own_collator, labels_if_missing, let_processor_pad\n"
+            "from unsloth.models._own_collator import is_own_collator, labels_if_missing, let_processor_pad, loss_is_masked_later\n"
             "if not isinstance(data_collator, UnslothVisionDataCollator):\n"
             "    if is_own_collator(data_collator, DataCollatorForSeq2Seq):\n"
             + (
                 "        if 'labels' not in _unsloth_dataset_column_names(train_dataset):\n"
-                "            data_collator = labels_if_missing(data_collator)\n"
+                "            data_collator = labels_if_missing(data_collator, args, _unsloth_dataset_column_names(train_dataset))\n"
                 if trainer_file == "sft_trainer"
                 else "        pass\n"
             )
             + "    elif is_own_collator(data_collator, TransformersDataCollatorForLanguageModeling):\n"
             "        pass\n"
-            "    elif isinstance(data_collator, DataCollatorForSeq2Seq) and 'labels' not in _unsloth_dataset_column_names(train_dataset):\n"
+            + (
+                "    elif loss_is_masked_later(data_collator, args, train_dataset, "
+                "eval_dataset if 'eval_dataset' in locals() else None):\n"
+                "        data_collator = None\n"
+                if trainer_file == "sft_trainer"
+                else ""
+            )
+            + "    elif isinstance(data_collator, DataCollatorForSeq2Seq) and 'labels' not in _unsloth_dataset_column_names(train_dataset):\n"
             "        data_collator = TransformersDataCollatorForLanguageModeling(\n"
             "            __tokenizer,\n"
             "            mlm = False,\n"
@@ -4292,6 +4314,9 @@ def _patch_trl_rl_trainers_impl(trainer_file = "grpo_trainer"):
             "            _coef = _trainer_coef if _trainer_coef is not None else getattr(_config.get_text_config(), 'router_aux_loss_coef', None)\n"
             "            if _coef is not None:\n"
             "                _module.router_aux_loss_coef = _coef\n"
+            "if _plain_collator is not None:\n"
+            "    from unsloth.models._own_collator import keep_plain_rows_collator\n"
+            "    keep_plain_rows_collator(self, _plain_collator)\n"
             "pass\n"
         )
 
@@ -5662,19 +5687,23 @@ def _patch_base_reference_resume(cls):
         folder = os.path.join(resume_from_checkpoint, "ref")
         saved = os.path.isfile(os.path.join(folder, "adapter_config.json"))
         # With the marker, "ref/" is left from an older run in the same output_dir.
-        base = os.path.isfile(os.path.join(resume_from_checkpoint, BASE_REFERENCE_MARKER)) or (
-            was_base and not saved
-        )
+        marked = os.path.isfile(os.path.join(resume_from_checkpoint, BASE_REFERENCE_MARKER))
+        base = marked or (was_base and not saved)
         had_ref = "ref" in configs
         trainer_ref = getattr(self.model, "_unsloth_trainer_ref", False)
-        added = saved and not had_ref and not (native and base)
+        added = saved and not had_ref and not base
         if added:
             # Add first: load fills only known adapters; transformers 4 would skip the policy beside an unknown one.
             _add_frozen_adapter(self.model, "ref", folder)
         before = None
         if saved and not base and (added or getattr(self.args, "precompute_ref_log_probs", False)):
             before = _reference_digest(self.model)
-        result = load(self, resume_from_checkpoint, model = model, **kwargs)
+        # Skip a marked old ref: its token tables would overwrite the model's. Unmarked, it may be the real reference.
+        self._unsloth_skip_old_ref = marked and os.path.isdir(folder)
+        try:
+            result = load(self, resume_from_checkpoint, model = model, **kwargs)
+        finally:
+            del self._unsloth_skip_old_ref
         if added or trainer_ref:
             self.model._unsloth_trainer_ref = True
         if base:
@@ -6399,6 +6428,16 @@ def patch_functions(
     )
     if trainer_file in ("grpo_trainer", "rloo_trainer"):
         RLTrainer_source = _stop_rollouts_on_every_eos(RLTrainer_source)
+    if (
+        trainer_file == "grpo_trainer"
+        and "self.rollout_func" in RLTrainer_source
+        and "_unsloth_call_rollout_func(" not in RLTrainer_source
+    ):
+        logger.warning(
+            "Unsloth: this TRL calls rollout_func in a way Unsloth does not know. With fast_inference, a "
+            "rollout_func that calls vLLM itself must pass lora_request = model.load_lora(...), or it "
+            "samples from the base model."
+        )
     return RLTrainer_source
 
 

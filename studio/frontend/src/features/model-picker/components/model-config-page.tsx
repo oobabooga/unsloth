@@ -196,7 +196,10 @@ import {
   useDefaultChatTemplate,
   useModelMaxPositionEmbeddings,
 } from "../hooks/use-model-defaults";
-import { perModelConfigsEqual } from "../model-config/apply-per-model-config";
+import {
+  loadSettingsAwaitReload,
+  perModelConfigsEqual,
+} from "../model-config/apply-per-model-config";
 import {
   clearExtraArgsEditForDraft,
   clearModelConfigDraftEdited,
@@ -2295,6 +2298,8 @@ function EngramTableRow({
   const table = tables.find((e) => sameEngramPrecision(e.precision, selected));
   const ownTable = tables.find((e) => sameEngramPrecision(e.precision, own));
   const ownReady = ready.some((p) => sameEngramPrecision(p, own));
+  // A load by path never downloads the built-in table.
+  const loadsByRepo = !looksLikeLocalPath(source?.repoId ?? "");
   let note: string | null = null;
   if (supported === false) {
     note = swapped
@@ -2305,7 +2310,7 @@ function EngramTableRow({
     if (!ownReady && ownTable) {
       note += ` ${t("modelConfigPage.engram.builtInNotNeeded", { precision: own, size: formatBytes(ownTable.size_bytes) })}`;
     }
-  } else if (!swapped && quantDownloaded && !ownReady && ownTable) {
+  } else if (!swapped && quantDownloaded && !ownReady && ownTable && loadsByRepo) {
     note = t("modelConfigPage.engram.downloadsBuiltIn", { precision: own, size: formatBytes(ownTable.size_bytes) });
   }
   return (
@@ -4021,7 +4026,9 @@ export function ModelConfigPage({
       : loadableConfig;
   const runtimeGpuMemoryMode = runtimeConfig.gpuMemoryMode ?? "auto";
   // Classification is tri-state: an unclassified GGUF may be DiffusionGemma.
-  const pricingResident = isActiveModel && atBaseline && !budgetReloadRequired && !targetIsMlx;
+  const presetReloadRequired = useChatRuntimeStore(loadSettingsAwaitReload);
+  const atLoaded = isActiveModel && atBaseline && !budgetReloadRequired && !presetReloadRequired;
+  const pricingResident = atLoaded && !targetIsMlx;
   const memoryEstimateRequest =
     shouldRequestMemoryEstimate({
       isGguf: Boolean(target.isGguf),
@@ -4031,6 +4038,7 @@ export function ModelConfigPage({
     })
       ? {
           modelPath: target.id,
+          loaded: pricingResident && target.isGguf && !residentModelLoading,
           loadIn4bit: localMlxCheckpoint
             ? !runtimeConfig.mlxPreserveDtype && runtimeConfig.loadIn4bit !== false
             : undefined,
@@ -5258,7 +5266,7 @@ export function ModelConfigPage({
                 (!extraArgsLoadable && !sharedExtraArgsCleared) ||
                 sharedExtraArgsRefused ||
                 extraArgsHydrating ||
-                (isActiveModel && atBaseline && !budgetReloadRequired)
+                atLoaded
               }
               onClick={handleRun}
             >

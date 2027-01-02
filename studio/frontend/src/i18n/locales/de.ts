@@ -1332,6 +1332,7 @@ export const de = {
     cancel: "Abbrechen",
     close: "Schließen",
     delete: "Löschen",
+    remove: "Entfernen",
     discard: "Verwerfen",
     done: "Fertig",
     error: "Fehler",
@@ -4973,6 +4974,10 @@ export const de = {
       fineTuneExport: "Chats als Trainingsdaten verwenden",
       fineTuneExportDescription:
         "Erstellen Sie aus Ihren Chats einen JSONL-Datensatz für das Fine-Tuning. Laden Sie ihn in „Trainieren“, verfeinern Sie ihn in „Rezepte“ oder exportieren Sie ihn.",
+      fineTuneIncludes:
+        "Enthält Gedankengänge, Tool-Aufrufe und deren Ergebnisse, aber nicht die Liste der verfügbaren Tools.",
+      fineTuneLimits:
+        "Viele Modelle behalten Gedankengänge nur in der letzten Antwort eines Chats. Lange Tool-Ergebnisse können die Kontextlänge überschreiten, der Rest wird abgeschnitten. „Tokens ansehen“ in „Trainieren“ zeigt, was trainiert wird.",
       fineTuneExportAction: "JSONL exportieren",
       fineTuneRunAction: "Ausführen",
       fineTuneExportingAction: "Wird exportiert...",
@@ -5768,13 +5773,13 @@ export const de = {
       streaming: {
         label: "Streaming aktivieren",
         description:
-          "Hugging-Face-Textdatensätze streamen, statt sie herunterzuladen.",
+          "Textdatensätze von Hugging Face oder aus lokalen Dateien während des Trainings lesen, statt zuerst alle Daten herunterzuladen oder vorzubereiten.",
         unavailable: "Streaming nicht verfügbar. So aktivieren Sie es:",
         completionsUnavailable:
           "Nicht verfügbar, solange Datensatz-Streaming aktiviert ist.",
         blockers: {
           source:
-            "Verwenden Sie einen Hugging-Face-Datensatz (keinen lokalen Upload und keine S3-Quelle).",
+            "Verwenden Sie einen Hugging-Face-Datensatz oder einen lokalen Datensatz (keine S3-Quelle).",
           maxSteps:
             "Setzen Sie Max. Schritte > 0 – Streaming-Datensätze haben keine bekannte Länge.",
           trainOnCompletions:
@@ -5818,6 +5823,17 @@ export const de = {
       endPlaceholder: "Ende",
       clear: "Leeren",
       dropFileOrClick: "1 Datei hier ablegen oder zum Hochladen klicken",
+      addLocalLabel: "Lokale Datei oder lokalen Ordner verwenden",
+      dropOrChoose: "Datei oder Ordner ablegen oder auswählen",
+      inPlaceDetails:
+        "Wird ohne Kopie und unabhängig von der Größe am aktuellen Ort verwendet. PDF, DOCX und TXT sind keine trainingsfertigen Datensätze; konvertieren Sie sie zuerst in Learning Recipes.",
+      chooseFolder: "Ordner auswählen",
+      chooseTitle: "Datensatz auswählen",
+      chooseConfirm: "Auswählen",
+      chooseEvalFile: "Evaluierungsdatei auswählen",
+      chooseLargeFile: "Wählen Sie {file} hier aus, um die Datei ohne Kopie zu verwenden.",
+      datasetAdded: "Datensatz hinzugefügt",
+      usedInPlace: "{file} wird am aktuellen Ort verwendet. Nichts wurde kopiert.",
       uploadDetails: "Upload-Details",
       uploadDetailsTooltip:
         "Bis zu {limit} pro Datei. PDF-, DOCX- und TXT-Dateien sind keine trainingsfertigen Datensätze; konvertieren Sie sie daher zuerst in den Lernrezepten.",

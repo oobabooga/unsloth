@@ -1325,6 +1325,148 @@ class TestEstimateMemoryRoute:
         assert resp.available is False
         assert resp.reason == "unsupported_source"
 
+    @staticmethod
+    def _running(
+        monkeypatch,
+        path,
+        *,
+        ctx,
+        batches = (2048, 2048),
+        spec = None,
+    ):
+        live = ri.LlamaCppBackend(manages_processes = False)
+        live._process = SimpleNamespace(poll = lambda: None)
+        live._healthy = True
+        live._gguf_path = path
+        live._child_gpu_physical_ids = (1,)
+        live._gpu_offload_layers = (42, 42)
+        live._effective_context_length = live._kv_cache_context_total = ctx
+        live._launched_batch_sizes = batches
+        live._launched_argv = ["llama-server"]
+        live._requested_spec_mode = "auto"
+        live._speculative_type = spec
+        config = _local_config(path)
+        monkeypatch.setattr(ri, "get_llama_cpp_backend", lambda: live)
+        monkeypatch.setattr(ri, "_cached_estimate_config", lambda *a, **kw: config)
+        return live
+
+    def test_a_loaded_model_is_priced_at_the_sizes_it_runs(self, monkeypatch, gqa_gguf):
+        live = self._running(monkeypatch, gqa_gguf, ctx = 8192, batches = (131072, 1024))
+        live._effective_parallel_slots = 2
+        live._effective_context_length = 4096
+        live._effective_cache_type_kv = "q8_0"
+        asked = dict(model_path = "org/model", n_ctx = 4096, n_parallel = 4)
+        runs = dict(n_ctx = 8192, n_parallel = 2, n_ubatch = 1024, cache_type_kv = "q8_0")
+        loaded = _estimate(**asked, loaded = True)
+        assert loaded == _estimate(model_path = "org/model", **runs)
+        as_a_load = _estimate(**asked)
+        assert as_a_load.n_ctx == 4096 and as_a_load.cache_type_kv != "q8_0"
+        live._healthy = False
+        assert _estimate(**asked, loaded = True) == as_a_load
+
+    def test_a_loaded_adapter_is_not_priced_as_its_base(self, monkeypatch, gqa_gguf, tmp_path):
+        base = self._running(monkeypatch, gqa_gguf, ctx = 8192)
+        adapter = self._running(monkeypatch, gqa_gguf, ctx = 2048)
+        adapter._gguf_lora_path = str(tmp_path / "adapter.gguf")
+        monkeypatch.setattr(ri, "get_llama_cpp_backend", lambda: base)
+        monkeypatch.setattr(
+            ri.model_slots, "visible", lambda: [SimpleNamespace(llama = adapter, last_used = 1.0)]
+        )
+        assert _estimate(model_path = "org/model", loaded = True).n_ctx == 8192
+        config = _local_config(gqa_gguf, gguf_lora_file = adapter._gguf_lora_path)
+        monkeypatch.setattr(ri, "_cached_estimate_config", lambda *a, **kw: config)
+        assert _estimate(model_path = "org/model", loaded = True).n_ctx == 2048
+
+    def test_a_file_loaded_twice_is_priced_as_the_copy_used_last(self, monkeypatch, gqa_gguf):
+        primary = self._running(monkeypatch, gqa_gguf, ctx = 4096)
+        extra = self._running(monkeypatch, gqa_gguf, ctx = 32768)
+        slot = SimpleNamespace(llama = extra, last_used = 2.0)
+        monkeypatch.setattr(ri, "get_llama_cpp_backend", lambda: primary)
+        monkeypatch.setattr(ri.model_slots, "visible", lambda: [slot])
+        for primary_used, ctx in ((1.0, 32768), (2.0, 4096), (3.0, 4096)):
+            monkeypatch.setattr(ri.model_slots, "primary_last_used", primary_used)
+            assert _estimate(model_path = "org/model", loaded = True).n_ctx == ctx
+
+    def test_another_accounts_loaded_model_stays_hidden(self, monkeypatch, gqa_gguf):
+        self._running(monkeypatch, gqa_gguf, ctx = 8192)
+        monkeypatch.setattr(ri.account_access, "resident_hidden", lambda *a: True)
+        asked = dict(model_path = "org/model", n_ctx = 4096)
+        assert _estimate(**asked, loaded = True) == _estimate(**asked)
+
+    def test_a_loaded_qwen4_is_priced_with_what_its_launch_proved(self, monkeypatch, tmp_path):
+        fields = {
+            **_kv_mod.TestQwen4IndexerKV._FIELDS,
+            "context_length": 1048576,
+            "nextn_predict_layers": 1,
+        }
+        path = _write_gguf(tmp_path, "qwen4exp", fields)
+        ctx = 786432
+        live = self._running(monkeypatch, path, ctx = ctx, spec = "draft-mtp")
+        live._qsa_kv_rows_ids = frozenset({1})
+        live._qsa_compact = True
+        live._launched_argv = ["llama-server", "--spec-draft-n-ubatch", "512"]
+        monkeypatch.setattr(ri.LlamaCppBackend, "_GPU_IDS_ARE_PCI_INDICES", True)
+        monkeypatch.setattr(ri.LlamaCppBackend, "probe_server_capabilities", lambda *a: {})
+        monkeypatch.setattr(ri.LlamaCppBackend, "reserves_micro_batch_outputs", lambda *a: False)
+
+        def price(loaded = True):
+            return _estimate(
+                model_path = "org/model", loaded = loaded, n_ctx = ctx, n_batch = 2048, n_ubatch = 2048
+            )
+
+        mask = ctx * 2048 * 2
+        running = price()
+        assert running.compute_bytes < mask / 4 and running.kv_on_gpu
+        assert price(loaded = False).compute_bytes > mask
+        live._launched_argv = ["llama-server"]
+        assert price().drafter_runtime_bytes > running.drafter_runtime_bytes
+        live._flash_attn_enabled = False
+        assert price().compute_bytes > 2 * mask
+        live._flash_attn_enabled = True
+        live._launched_argv = ["llama-server", "--no-kv-offload"]
+        in_ram = price()
+        assert in_ram.compute_bytes >= mask and not in_ram.kv_on_gpu
+
+    @pytest.mark.parametrize(
+        "running, mode",
+        [("draft-mtp", "mtp"), ("draft-dflash", "dflash"), ("ngram-mod", "off"), (None, "off")],
+    )
+    def test_a_loaded_auto_model_is_priced_with_the_drafter_it_runs(
+        self, monkeypatch, gqa_gguf, running, mode
+    ):
+        self._running(monkeypatch, gqa_gguf, ctx = 8192, spec = running)
+        modes = set()
+
+        def files(config, **kw):
+            modes.add(kw["speculative_type"])
+            return 1.0
+
+        monkeypatch.setattr(ri, "_gguf_resident_file_gb", files)
+        asked = dict(model_path = "org/model", speculative_type = "auto")
+        _estimate(**asked, loaded = True)
+        assert modes == {mode}
+        modes.clear()
+        _estimate(**asked)
+        assert modes == {"auto"}
+
+    def test_a_loaded_dflash2_is_priced_at_the_running_logical_batch(self, monkeypatch, tmp_path):
+        fields = {**_GQA_FIELDS, "embedding_length": 6656}
+        path = _write_gguf(tmp_path, "muse-glimmer", fields)
+        layers = [1, 2, 3, 4, 5]
+        shape = {**_GQA_FIELDS, "block_size": 16, "selector_rank": 8, "target_layers": layers}
+        drafter = _write_gguf(tmp_path, "dflash", shape, name = "dflash.gguf")
+        live = self._running(monkeypatch, path, ctx = 16384, spec = "draft-dflash")
+        live._launched_argv = ["llama-server", "--spec-draft-n-ubatch", "512"]
+        monkeypatch.setattr(ri, "_charged_drafter_path", lambda *a, **kw: (drafter, "dflash"))
+        monkeypatch.setattr(ri, "_gguf_resident_file_gb", lambda *a, **kw: 1.0)
+
+        def drafter_bytes(n_batch):
+            live._launched_batch_sizes = (n_batch, 2048)
+            return _estimate(model_path = "org/model", loaded = True).drafter_runtime_bytes
+
+        grown = drafter_bytes(8192) - drafter_bytes(2048)
+        assert grown == (8192 - 2048) * len(layers) * 6656 * 4
+
     def test_managed_caller_cannot_size_an_owner_only_path(self, monkeypatch):
         from utils import openai_auto_switch_settings as settings
 
@@ -5956,6 +6098,11 @@ class TestGenerationSettingsComeFromTheLoader:
         assert mm._generation_settings({"model_type": "llama"}) == (mm.MLX_PREFILL_CHUNK, 64)
 
 
+def _cache_growth(snapshot, n_ctx, kv_bits):
+    sizing = mm._size_load(snapshot, kv_bits, None, True)
+    return mm._growth_bytes(sizing.plan, n_ctx, sizing.chunk, sizing.quant_start is not None)
+
+
 @_NEEDS_MLX
 @pytest.mark.parametrize("reported, compute", [(None, 1_035_321_999), (512, 903_201_423)])
 def test_the_estimate_prices_the_chunk_the_loader_reports(monkeypatch, reported, compute):
@@ -5963,21 +6110,23 @@ def test_the_estimate_prices_the_chunk_the_loader_reports(monkeypatch, reported,
     if reported is not None:
         from core.inference import mlx_inference as mi
         monkeypatch.setattr(mi, "mlx_prefill_chunk", lambda **kw: reported)
+    snapshot = _local_snapshot("unsloth/Qwen3-4B-Thinking-2507")
+    growth = _cache_growth(snapshot, 32768, 4)
     breakdown = mm.mlx_memory_breakdown(
-        _local_snapshot("unsloth/Qwen3-4B-Thinking-2507"),
+        snapshot,
         n_ctx = 32768,
         load_in_4bit = True,
         kv_bits = 4,
     )
-    assert breakdown is not None and breakdown.compute_bytes == compute
+    assert breakdown is not None and breakdown.compute_bytes == compute + growth
     override = mm.mlx_memory_breakdown(
-        _local_snapshot("unsloth/Qwen3-4B-Thinking-2507"),
+        snapshot,
         n_ctx = 32768,
         load_in_4bit = True,
         kv_bits = 4,
         prefill_chunk = 512,
     )
-    assert override.compute_bytes == 903_201_423
+    assert override.compute_bytes == 903_201_423 + growth
 
 
 @_NEEDS_MLX
@@ -6566,15 +6715,15 @@ def test_a_real_checkpoint_is_priced_to_the_byte(
     repo, n_ctx, kv_bits, weights, kv, compute, layers, caption, tmp_path
 ):
     _on_bfloat16_chip()
-    breakdown = mm.mlx_memory_breakdown(
-        _snapshot_or_headers(repo, tmp_path), n_ctx = n_ctx, load_in_4bit = True, kv_bits = kv_bits
-    )
+    snapshot = _snapshot_or_headers(repo, tmp_path)
+    breakdown = mm.mlx_memory_breakdown(snapshot, n_ctx = n_ctx, load_in_4bit = True, kv_bits = kv_bits)
     assert breakdown is not None
     assert (breakdown.weights_bytes, breakdown.kv_bytes) == (weights, kv)
     from unsloth_zoo.mlx.nax import nax_available
 
     unfused = _UNFUSED_HEAD_DIM_256_SCORES.get(repo, {}).get(nax_available(), 0)
-    assert breakdown.compute_bytes == compute + unfused
+    growth = _cache_growth(snapshot, n_ctx, kv_bits)
+    assert breakdown.compute_bytes == compute + unfused + growth
     assert breakdown.layer_count == layers
     assert breakdown.cache_type_kv == caption
 
@@ -6641,7 +6790,7 @@ class TestTheContextSearch:
 
 
 @_NEEDS_MLX
-@pytest.mark.parametrize("budget_gib, fitted", [(6, 18_432), (12, 61_952), (24, 149_504)])
+@pytest.mark.parametrize("budget_gib, fitted", [(6, 20_992), (12, 62_208), (24, 145_152)])
 def test_a_real_checkpoint_is_fitted_to_the_byte(budget_gib, fitted):
     _on_bfloat16_chip()
     snapshot = _local_snapshot("unsloth/Qwen3-4B-Thinking-2507")
@@ -6672,7 +6821,87 @@ def test_a_companion_drafter_adds_its_stored_weights_and_a_cache_to_the_load(mon
     alone = mm.mlx_memory_breakdown(target, n_ctx = 8192, vision = True)
     paired = mm.mlx_memory_breakdown(target, n_ctx = 8192, vision = True, drafter = (drafter, False))
     assert paired.weights_bytes - alone.weights_bytes == stored
-    assert paired.kv_bytes > alone.kv_bytes and paired.compute_bytes > alone.compute_bytes
+    assert paired.kv_bytes > alone.kv_bytes
+    row = 3 * 8 * 2560 * 2
+    assert paired.compute_bytes - alone.compute_bytes == row * 8192
+    monkeypatch.setattr(mm, "_capture_window", lambda *_: 2047)
+    mm._clear_sizing_cache()
+    slides = mm.mlx_memory_breakdown(target, n_ctx = 8192, vision = True, drafter = (drafter, False))
+    mm._clear_sizing_cache()
+    assert slides.compute_bytes - alone.compute_bytes == row * (2047 + 2048)
+
+
+@_NEEDS_MLX
+@pytest.mark.parametrize(
+    "rows, crops, chunks, kept",
+    [(7, True, True, 7), (7, False, True, None), (7, True, False, None), (None, True, True, None)],
+)
+def test_a_drafters_capture_window_is_what_the_prefill_keeps(
+    monkeypatch, rows, crops, chunks, kept
+):
+    from core.inference import mlx_speculative
+
+    class Prefill:
+        kwargs = {"capture_layer_ids": [1, 5]}
+
+        def __init__(self, _kind, draft):
+            assert draft.prepared
+            self.chunks = []
+
+        def append(self, output):
+            self.chunks.append([h[:, -7:] if crops else h for h in output.hidden_states])
+
+    def prepare(*_):
+        draft.prepared = True
+
+    def chunked(model, *, draft_model, draft_kind, prefill_kwargs):
+        asked = (model, draft_model, draft_kind, prefill_kwargs)
+        return chunks and asked == ("target", draft, "dflash", Prefill.kwargs)
+
+    draft = SimpleNamespace(draft_kind = "dflash", prepared = False, prepare = prepare)
+    monkeypatch.setattr(mlx_speculative, "_draft", lambda *_: draft)
+    runtime = SimpleNamespace(SpeculativePrefill = Prefill, _chunked_prefill_enabled = chunked)
+    monkeypatch.setitem(sys.modules, "mlx_vlm.generate.ar", runtime)
+    drafter = SimpleNamespace(context_rows = rows, capture = Prefill.kwargs)
+    assert mm._capture_window(drafter, "target") == kept
+
+
+@_NEEDS_MLX
+@pytest.mark.parametrize("lag, crops", [(7, True), (8, False)])
+def test_the_installed_prefill_answers_the_capture_probe(monkeypatch, lag, crops):
+    speculative = pytest.importorskip("unsloth_zoo.mlx.speculative")
+    drafter = speculative.ContextDrafter.__new__(speculative.ContextDrafter)
+    drafter.model = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1]))
+    drafter.target_language = lambda: None
+    drafter.capture = {"capture_layer_ids": [0, 1]}
+    drafter.context_rows, drafter.max_lag = 7, lag
+    unanswered = []
+    monkeypatch.setattr(mm.logger, "debug", lambda *args: unanswered.append(args))
+    chunks = SimpleNamespace(chunked_prefill_policy = lambda **_: True)
+    assert mm._capture_window(drafter, chunks) in ((7, None) if crops else (None,))
+    assert mm._capture_window(drafter, SimpleNamespace()) is None
+    assert not unanswered
+
+
+def _sized_by_hand(plan, **over):
+    fields = {"weights": 0, "dtype": SimpleNamespace(size = 2), "plan": plan, "quant_start": None}
+    fields |= {"facts": {"whole_prompt": False, "layers": len(plan)}, "widths": (0,) * 6}
+    return mm._MlxSizing(**{**fields, "chunk": 2048, "kv_bits": None, "kv_group_size": 64, **over})
+
+
+@pytest.mark.parametrize("window, rows", [(2047, [1024, 4095, 4095]), (None, [1024, 8192, 65_536])])
+def test_a_windowed_capture_stops_growing_with_the_context(window, rows):
+    sizing = _sized_by_hand([_RECURRENT], capture = (1000, window))
+    priced = [mm._priced_at(sizing, n).compute_bytes for n in (1024, 8192, 65_536)]
+    assert priced == [1000 * n for n in rows]
+
+
+@pytest.mark.parametrize("quant_start, widest", [(None, 4096 + 2048), (0, 1152 + 1152)])
+def test_a_prefill_holds_the_outgrown_arrays_of_its_two_widest_layers(quant_start, widest):
+    plan = [_plan_entry(slope = 2048.0), _plan_entry(), _plan_entry(slope = 1024.0), _RECURRENT]
+    sizing = _sized_by_hand(plan, quant_start = quant_start)
+    assert mm._priced_at(sizing, 2048).compute_bytes == 0
+    assert mm._priced_at(sizing, 8192).compute_bytes == widest * (8192 + 256)
 
 
 @_NEEDS_MLX

@@ -4,11 +4,13 @@
 """What the test_cp_tp_rl_*_gloo.py files share: each trains a part of the runs, so that none takes over 15 minutes."""
 
 import collections
+import contextlib
 import importlib.metadata
 import inspect
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -79,6 +81,8 @@ def run_worker(
         json.dumps(run),
     ]
     port = free_port() if world > 1 else None
+    # An earlier run of this folder must not stand in for one that saved nothing.
+    shutil.rmtree(tmp / f"adapter_{world}", ignore_errors = True)
     if launch is not None:
         code, log = launch(args, env, tmp, world, port)
     else:
@@ -100,6 +104,48 @@ def run_worker(
     return [
         torch.load(tmp / f"{kind}_{world}_{rank}.pt", weights_only = False) for rank in range(world)
     ]
+
+
+@contextlib.contextmanager
+def warm_ranks(folder, most = None):
+    from tests._shared.warm_script import WarmScripts
+
+    # CPU import is rank-independent; one warm process saves gigabytes.
+    warm = WarmScripts(folder, ("unsloth", "datasets"), most = most, per_run = ("RANK", "LOCAL_RANK"))
+
+    def launch(args, env, cwd, world, port):
+        # Shared compile folder: import binds MoE code to it; per-run folders trigger extra recompiles.
+        env = dict(env, UNSLOTH_FORCE_CPU = "1", UNSLOTH_COMPILE_LOCATION = str(folder / "compiled"))
+        if world > 1:
+            env.update(MASTER_ADDR = "127.0.0.1", MASTER_PORT = str(port), TORCHELASTIC_RUN_ID = "none")
+        ranks = []
+        code = 0
+        try:
+            for rank in range(world):
+                if world > 1:
+                    env.update(RANK = str(rank), LOCAL_RANK = str(rank))
+                    env.update(WORLD_SIZE = str(world), LOCAL_WORLD_SIZE = str(world))
+                ranks.append(warm.start(WORKER, args, env, cwd, cwd / f"{world}.{rank}.log"))
+            for rank in ranks:
+                try:
+                    code = rank.wait(60 if code else 900) or code
+                except subprocess.TimeoutExpired:
+                    code = code or 124
+                    break
+        finally:
+            for rank in ranks:
+                rank.kill()
+        logs = []
+        for rank in ranks:
+            if os.path.exists(rank.log):
+                with open(rank.log, encoding = "utf-8", errors = "replace") as handle:
+                    logs.append(handle.read())
+        return code, "\n".join(logs)
+
+    try:
+        yield launch
+    finally:
+        warm.close()
 
 
 def _more_compiling(used, alone, kept_eager):
@@ -167,18 +213,27 @@ def same_adapter(tmp, world, near_zero):
             torch.testing.assert_close(value, want[key], rtol = 1e-3, atol = 1e-5)
 
 
-@pytest.fixture(scope = "module")
-def reference(tmp_path_factory):
+def _references(tmp_path_factory, launch = None):
     made = {}
 
     def get(kind, arch, batch, **run):
-        key = (kind, arch, batch, json.dumps(run))
+        key = (kind, arch, batch, json.dumps(run, sort_keys = True))
         if key not in made:
             tmp = tmp_path_factory.mktemp(f"{kind}_{arch}_{batch}")
-            made[key] = (tmp, run_worker(tmp, kind, batch, arch, 1, None, **run)[0])
+            made[key] = (tmp, run_worker(tmp, kind, batch, arch, 1, None, launch, **run)[0])
         return made[key]
 
+    get.launch = launch
     return get
+
+
+@pytest.fixture(scope = "module")
+def reference(request, tmp_path_factory):
+    if getattr(request.module, "WARM_RANKS", False):
+        with warm_ranks(tmp_path_factory.mktemp("warm"), most = 2) as launch:
+            yield _references(tmp_path_factory, launch)
+    else:
+        yield _references(tmp_path_factory)
 
 
 def skip_grpo_below_trl_0_24():
@@ -219,7 +274,9 @@ def check(reference, kind, arch, world, layout, cp, tp, dp, **run):
         _, single = reference(kind, arch, rows, compile = True, **alone_run)
         assert single["blocks_compiled"] == alone and single["compile"]["unique_graphs"] > 0
         close(single, one, "one process, compiled")
-    results = run_worker(tmp, kind, batch, arch, world, layout, compile = compiled, **run)
+    results = run_worker(
+        tmp, kind, batch, arch, world, layout, reference.launch, compile = compiled, **run
+    )
     checkpoints = run.get("gc") and not _without_checkpointing(run)
     for res in (one, *results):
         asked, ran = res["layer_runs"]["asked"], res["layer_runs"]["ran"]
@@ -380,8 +437,12 @@ def check_unless_refused(reference, kind, arch, world, layout, dp, needs, **run)
     if kind == "sft" and arch.startswith("mm:"):
         transformers = pytest.importorskip("transformers")
         name = (needs or "Gemma3Config").removesuffix("Config") + "ForConditionalGeneration"
-        # Transformers 5.5 means Gemma 3 and 4 losses over one shard's tokens: refused under cp.
-        if "CrossEntropyLoss" in inspect.getsource(getattr(transformers, name).forward):
+        qwen_moe = arch.startswith("mm:qwen") and arch in _MOE and _trl_below_1()
+        if qwen_moe and "router_aux_loss_coef" in run.get("args", {}):
+            pytest.skip(reason = "TRL < 1 fails on these models' router loss in one process too")
+        # Refused under cp: Qwen's mixtures of experts with TRL < 1, and Gemma 3 and 4 with
+        # Transformers 5.5, which means their loss over one shard's tokens.
+        if qwen_moe or "CrossEntropyLoss" in inspect.getsource(getattr(transformers, name).forward):
             with pytest.raises(AssertionError, match = "whose forward accepts loss kwargs"):
                 check(reference, kind, arch, world, layout, world // dp, 1, dp, **run)
             return
@@ -400,7 +461,9 @@ def check_pp_run(reference, arch, kind, axes, world, replicas, **run):
     full = bool(run.get("full"))
     stages = world // replicas
     for compiled in (False,) if full or stages > 2 else moe_layer_modes(arch):
-        ranks = run_worker(tmp, kind, 4, arch, world, axes, compile = compiled, **run)
+        ranks = run_worker(
+            tmp, kind, 4, arch, world, axes, reference.launch, compile = compiled, **run
+        )
         _check_pp_ranks(ranks, one, (axes, arch, kind), compiled, full, stages)
         same_adapter(tmp, world, near_zero = arch == "deepseek_v41")
 
@@ -479,13 +542,14 @@ def check_pp_layout_run(reference, arch, kind, layout, mode):
     check_pp_run(reference, arch, kind, axes, world, replicas, four = mode == "qlora", args = args)
 
 
+# Grouped by layout to avoid thrashing warm_ranks(most=2).
 FULL_RUNS = (
     ("sft", "pp2"),
-    ("sft", "cp2-block-router_loss"),
     ("dpo", "pp2-router_loss"),
+    ("grpo", "pp2"),
+    ("sft", "cp2-block-router_loss"),
     ("dpo", "cp2-eager-router_loss"),
     ("dpo", "cp2-block"),
-    ("grpo", "pp2"),
     ("grpo", "cp2-block"),
 )
 
@@ -495,7 +559,10 @@ def full_finetuning_runs(arch):
         (arch, kind, run if arch in _ROUTER_LOSS else run.removesuffix("-router_loss"))
         for kind, run in FULL_RUNS
     ]
-    return pytest.mark.parametrize("arch, kind, run", runs, ids = map("-".join, runs))
+    grid = pytest.mark.parametrize("arch, kind, run", runs, ids = map("-".join, runs))
+    # Keep one model on one worker to share warm servers and reference runs.
+    group = pytest.mark.xdist_group(f"moe_full_finetuning_{arch}")
+    return lambda test: group(grid(test))
 
 
 def check_full_finetuning(reference, arch, kind, run):
@@ -524,8 +591,6 @@ def check_full_finetuning(reference, arch, kind, run):
             args["precompute_ref_log_probs"] = True
         check_pp_run(reference, arch, kind, "pp=2", 2, 1, full = True, args = args)
         return
-    if arch.startswith("mm:qwen") and kind == "sft" and _trl_below_1():
-        pytest.skip(reason = "refused under cp: these models take no loss kwargs from TRL < 1")
     full = dict(full = True, compile = compiled, gc = "unsloth", save = True, args = args)
     check_unless_refused(reference, kind, arch, 2, "cp=2", 1, needs, **full)
 
@@ -562,7 +627,7 @@ def four_card_runs(arch):
         pytest.param(
             *run,
             id = "-".join(run),
-            marks = () if run in FOUR_CARD_RUNS_IN_CI else pytest.mark.slow,
+            marks = () if run in FOUR_CARD_RUNS_IN_CI else (pytest.mark.slow, pytest.mark.on_request),
         )
         for run in runs
     ]
@@ -586,8 +651,6 @@ def check_four_card_run(reference, arch, kind, run):
         pytest.importorskip("torch.distributed.pipelining")
         check_pp_run(reference, arch, kind, f"pp={cards}", cards, 1, **shared)
         return
-    if arch.startswith("mm:qwen") and kind == "sft" and _trl_below_1():
-        pytest.skip(reason = "refused under cp: these models take no loss kwargs from TRL < 1")
     shared.update(compile = "block" in run, gc = "unsloth", save = True)
     check_unless_refused(reference, kind, arch, cards, f"cp={cards}", 1, needs, **shared)
 

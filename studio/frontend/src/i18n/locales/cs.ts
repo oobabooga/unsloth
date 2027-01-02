@@ -1428,6 +1428,7 @@ export const cs = {
     cancel: "Zrušit",
     close: "Zavřít",
     delete: "Smazat",
+    remove: "Odebrat",
     discard: "Zahodit",
     done: "Hotovo",
     error: "Chyba",
@@ -5210,6 +5211,10 @@ export const cs = {
       fineTuneExport: "Použít chaty jako trénovací data",
       fineTuneExportDescription:
         "Vytvořte z chatů datovou sadu JSONL pro doladění. Načtěte ji v části Trénování, upravte v Receptech nebo ji exportujte.",
+      fineTuneIncludes:
+        "Obsahuje uvažování, volání nástrojů a jejich výsledky, ale ne seznam dostupných nástrojů.",
+      fineTuneLimits:
+        "Mnoho modelů zachovává uvažování jen v poslední odpovědi chatu. Dlouhé výsledky nástrojů mohou přesáhnout délku kontextu a zbytek se ořízne. Co se trénuje, ukáže Náhled tokenů v části Trénování.",
       fineTuneExportAction: "Exportovat JSONL",
       fineTuneRunAction: "Spustit",
       fineTuneExportingAction: "Exportování...",
@@ -6024,13 +6029,13 @@ export const cs = {
       streaming: {
         label: "Zapnout streamování",
         description:
-          "Streamovat textové datové sady z Hugging Face místo jejich stahování.",
+          "Číst textové datové sady z Hugging Face nebo místních souborů během trénování místo stažení nebo přípravy všech dat předem.",
         unavailable: "Streamování není k dispozici. Chcete-li ho zapnout:",
         completionsUnavailable:
           "Není k dispozici, když je zapnuté streamování datové sady.",
         blockers: {
           source:
-            "Použijte datovou sadu z Hugging Face (ne místní nahraný soubor ani zdroj S3).",
+            "Použijte datovou sadu z Hugging Face nebo místní datovou sadu (ne zdroj S3).",
           maxSteps:
             "Nastavte Maximum kroků > 0 – streamované datové sady nemají známou délku.",
           trainOnCompletions: "Vypněte „Pouze odpovědi asistenta“.",
@@ -6074,6 +6079,17 @@ export const cs = {
       endPlaceholder: "Konec",
       clear: "Vymazat",
       dropFileOrClick: "Přetáhněte soubor sem nebo klikněte a nahrajte ho",
+      addLocalLabel: "Použít místní soubor nebo složku",
+      dropOrChoose: "Přetáhněte nebo vyberte soubor či složku",
+      inPlaceDetails:
+        "Použije se tam, kde je, bez kopírování a bez ohledu na velikost. PDF, DOCX a TXT nejsou datové sady připravené k trénování, proto je nejprve převeďte v Learning Recipes.",
+      chooseFolder: "Vybrat složku",
+      chooseTitle: "Vyberte datovou sadu",
+      chooseConfirm: "Vybrat",
+      chooseEvalFile: "Vybrat soubor pro vyhodnocení",
+      chooseLargeFile: "Vyberte zde {file}, aby se použil bez kopírování.",
+      datasetAdded: "Datová sada přidána",
+      usedInPlace: "{file} se používá tam, kde je. Nic se nekopírovalo.",
       uploadDetails: "Podrobnosti nahrávání",
       uploadDetailsTooltip:
         "Nejvýše {limit} na soubor. PDF, DOCX a TXT nejsou datové sady připravené k trénování, proto je nejprve převeďte v Learning Recipes.",

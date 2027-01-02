@@ -1327,6 +1327,7 @@ export const ja = {
     cancel: "キャンセル",
     close: "閉じる",
     delete: "削除",
+    remove: "削除",
     discard: "破棄",
     done: "完了",
     error: "エラー",
@@ -4868,6 +4869,10 @@ export const ja = {
       fineTuneExport: "チャットを学習データとして使う",
       fineTuneExportDescription:
         "チャットからファインチューニング用の JSONL データセットを作成します。トレーニングで読み込む、レシピで調整する、そのままエクスポートする、のいずれも可能です。",
+      fineTuneIncludes:
+        "推論、ツール呼び出し、その結果を含みますが、利用可能なツールの一覧は含みません。",
+      fineTuneLimits:
+        "多くのモデルは、チャットの最後の回答の推論だけを残します。長いツール結果はコンテキスト長を超えることがあり、超えた分は切り捨てられます。トレーニングの「トークンを表示」で、学習される内容を確認できます。",
       fineTuneExportAction: "JSONL をエクスポート",
       fineTuneRunAction: "実行",
       fineTuneExportingAction: "エクスポート中...",
@@ -5647,13 +5652,13 @@ export const ja = {
       streaming: {
         label: "ストリーミングを有効化",
         description:
-          "Hugging Face のテキストデータセットをダウンロードせずにストリーミングします。",
+          "Hugging Face またはローカルファイルのテキストデータセットを、先にすべてダウンロードまたは準備するのではなく、トレーニング中に読み込みます。",
         unavailable: "ストリーミングを利用できません。有効にするには:",
         completionsUnavailable:
           "データセットのストリーミングが有効な間は利用できません。",
         blockers: {
           source:
-            "Hugging Face データセットを使用してください（ローカルアップロードや S3 ソースは使用できません）。",
+            "Hugging Face またはローカルのデータセットを使用してください（S3 ソースは使用できません）。",
           maxSteps:
             "最大ステップ数を 0 より大きく設定してください。ストリーミングデータセットの長さは事前に分かりません。",
           trainOnCompletions:
@@ -5695,6 +5700,17 @@ export const ja = {
       endPlaceholder: "終了行",
       clear: "クリア",
       dropFileOrClick: "ここにファイルをドロップするか、クリックしてアップロード",
+      addLocalLabel: "ローカルのファイルまたはフォルダーを使う",
+      dropOrChoose: "ファイルまたはフォルダーをドロップするか選択",
+      inPlaceDetails:
+        "元の場所のまま、コピーせず、サイズに関係なく使います。PDF、DOCX、TXT はそのまま学習できるデータセットではないため、先に Learning Recipes で変換してください。",
+      chooseFolder: "フォルダーを選択",
+      chooseTitle: "データセットを選択",
+      chooseConfirm: "選択",
+      chooseEvalFile: "評価用ファイルを選択",
+      chooseLargeFile: "コピーせずに使うには、ここで {file} を選択してください。",
+      datasetAdded: "データセットを追加しました",
+      usedInPlace: "{file} は元の場所のまま使われます。コピーは作成されていません。",
       uploadDetails: "アップロードの詳細",
       uploadDetailsTooltip: "1ファイルあたり最大 {limit}。PDF、DOCX、TXT はそのままではトレーニング用データセットとして使用できないため、先にレシピで変換してください。",
       viewDataset: "データセットを表示",

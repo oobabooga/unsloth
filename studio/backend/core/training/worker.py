@@ -15,6 +15,7 @@ import importlib.metadata
 import importlib.util
 import math
 import os
+import random
 import shutil
 import sys
 import time
@@ -64,6 +65,7 @@ from core.training.dataset_bounds import (
     bound_dataset_rows,
     max_train_rows_for_config,
     record_row_bound,
+    resumes_ungraded_run,
     row_bound_for_resume,
     slice_dataset_rows,
     world_size_from_env,
@@ -927,6 +929,7 @@ def _pre_detect_training_model(
         local_files_only = local_files_only,
         model_revision = model_revision,
         load_in_4bit = _pre_detect_load_in_4bit(config, model_load_name, hf_token),
+        resume_from_checkpoint = config.get("resume_from_checkpoint"),
     )
     _check_finetune_targets_after_detect(trainer, config)
     _apply_diffusion_lm_overrides(trainer, config)
@@ -2804,6 +2807,17 @@ def _mlx_zoo_collates_video():
     return "all_videos" in inspect.signature(mlx_utils._processor_vlm_inputs).parameters
 
 
+def _mlx_zoo_masks_token_ids():
+    import inspect
+
+    from unsloth_zoo.mlx import trainer as mlx_trainer
+
+    create_batches = getattr(mlx_trainer, "_create_labeled_batches", None)
+    return create_batches is not None and (
+        "keep_labels" in inspect.signature(create_batches).parameters
+    )
+
+
 def _mlx_video_preflight(dataset):
     if _mlx_zoo_collates_video():
         return
@@ -3484,22 +3498,26 @@ def _run_mlx_training(
         from utils.datasets.audio_decode import ensure_audio_decoding
         ensure_audio_decoding()
     hf_dataset = config.get("hf_dataset", "")
-    dataset_streaming = bool(hf_dataset and config.get("dataset_streaming"))
+    dataset_streaming = bool(config.get("dataset_streaming") and not config.get("s3_config"))
     config["_dataset_loaded_from_exact_snapshot"] = False
 
     def _load_local(file_paths, splits = ("train",)):
+        from utils.datasets.local_stream import stream_local_files, stream_saved_dataset
         from utils.datasets.saved import load_saved_dataset
 
         if len(file_paths) == 1:
             saved = load_saved_dataset(_resolve_mlx_local_dataset_path(file_paths[0]), splits)
             if saved is not None:
-                return saved
+                return stream_saved_dataset(saved) if dataset_streaming else saved
         all_files = _resolve_mlx_local_dataset_files(file_paths, splits)
         if not all_files:
             raise ValueError("No local dataset files found")
         from utils.datasets.cells import csv_as_text_kwargs
 
         loader = _mlx_local_dataset_loader_for_files(all_files)
+        if dataset_streaming:
+            _send("status", status_message = "Streaming local files...")
+            return stream_local_files(loader, all_files)
         return load_dataset(
             loader,
             data_files = all_files,
@@ -3547,12 +3565,14 @@ def _run_mlx_training(
     else:
         raise ValueError("No dataset specified")
 
-    from core.training.eval_dataset import evaluation_enabled
+    from core.training.eval_dataset import STREAMING_EVAL_MAX_SAMPLES, evaluation_enabled
 
     eval_enabled = evaluation_enabled(config.get("eval_steps"))
     if eval_enabled and not hf_dataset and config.get("local_eval_datasets"):
         from utils.paths import EVAL_SPLITS
         eval_dataset = _load_local(config["local_eval_datasets"], EVAL_SPLITS)
+        if dataset_streaming:
+            eval_dataset = eval_dataset.take(STREAMING_EVAL_MAX_SAMPLES)
 
     if _is_stop_requested():
         _send(
@@ -3614,6 +3634,11 @@ def _run_mlx_training(
             revision = model_revision,
             **drop_vision_kwargs,
         )
+
+    # Zoo's MLX loader leaves the template of the Hub file as it is.
+    from core._chat_template_repairs import repair_mlx_tokenizer
+
+    repair_mlx_tokenizer(model, tokenizer, model_load_name)
 
     from utils.models.model_identity import restore_hf_cache_repo_identity
 
@@ -3761,11 +3786,12 @@ def _run_mlx_training(
         mlx_kept_row_fraction[0] = kept / total
         _send("status", status_message = f"Using {kept} of {total} rows (max_steps run)")
 
-    def _slice(ds):
+    def _slice(ds, keep = lambda rows: rows):
         if dataset_streaming:
-            return _slice_streaming_dataset(ds, slice_start, slice_end)
+            return keep(_slice_streaming_dataset(ds, slice_start, slice_end))
         if slice_start is not None or slice_end is not None:
-            return slice_dataset_rows(ds, slice_start, slice_end)[0]
+            return keep(slice_dataset_rows(ds, slice_start, slice_end)[0])
+        ds = keep(ds)
         if mlx_split_names_rows:
             return ds
         return bound_dataset_rows(
@@ -3775,7 +3801,29 @@ def _run_mlx_training(
             on_bound = _on_bound,
         )
 
-    dataset = _slice(dataset)
+    def _right_answers(ds):
+        nonlocal eval_dataset, eval_enabled
+        if not config.get("format_type") or mlx_raw_text_mode or is_vlm or is_dataset_audio:
+            return ds
+        from utils.datasets.graded_answers import keep_right_answers
+
+        ds, kept, _ = keep_right_answers(
+            ds,
+            eval_dataset,
+            lambda message: _send("warning", message = message),
+            mapping = config.get("custom_format_mapping"),
+            sources = config.get("local_datasets"),
+            eval_sources = config.get("local_eval_datasets"),
+            format_type = config["format_type"],
+            resumes_older_run = resumes_ungraded_run(resume_from_checkpoint),
+        )
+        if kept is None and eval_dataset is not None:
+            # Held-out training rows must not take the place of the user's own evaluation data.
+            eval_enabled = False
+        eval_dataset = kept
+        return ds
+
+    dataset = _slice(dataset, _right_answers)
 
     if not _emit_resource_provenance(
         event_queue,
@@ -3927,13 +3975,10 @@ def _run_mlx_training(
                 )
             if problem and is_vision_model(model_name, hf_token = hf_token):
                 raise ValueError(problem)
-            # The MLX loader leaves the template of the Hub file as it is.
-            from utils.datasets.chat_templates import with_loader_repairs
-
-            tokenizer = with_loader_repairs(tokenizer)
             from_recipe = format_type == "auto" and not custom_format_mapping and not hf_dataset
             if from_recipe:
                 custom_format_mapping = run_mapping(config.get("local_datasets"), dataset)
+            train_dataset = dataset
             info = format_and_template_dataset(
                 dataset,
                 model_name = model_name,
@@ -3973,6 +4018,7 @@ def _run_mlx_training(
                     split_name = "eval",
                     raw_text_column = info.get("raw_text_column"),
                     prefer_native_alpaca = prefer_native_alpaca,
+                    train_dataset = train_dataset,
                 )
                 if ev.get("success", True):
                     eval_dataset = ev.get("dataset", eval_dataset)
@@ -4201,8 +4247,12 @@ def _run_mlx_training(
 
     def _record_mlx_row_bound():
         # Pin the subset before any checkpoint lands here; a resume reads it back.
-        if not record_row_bound(output_dir, mlx_max_train_rows, mlx_max_train_rows_seed) and (
-            mlx_max_train_rows
+        reads_grades = not resumes_ungraded_run(resume_from_checkpoint)
+        if (
+            not record_row_bound(
+                output_dir, mlx_max_train_rows, mlx_max_train_rows_seed, reads_grades
+            )
+            and mlx_max_train_rows
         ):
             _send(
                 "warning",
@@ -4227,35 +4277,50 @@ def _run_mlx_training(
         config.get("train_on_completions", False)
         and dataset_final_format == "pretokenized"
         and not has_custom_labels(dataset)
+        and not _mlx_zoo_masks_token_ids()
     ):
-        # zoo's MLX masker re-tokenizes text, so token-id rows have nothing it can mask (CUDA masks input_ids).
         _send(
             "warning",
             message = (
                 "'Train on completions' is not available for pre-tokenized datasets on Mac: "
-                "training will run on full sequences. Add a labels column to choose the trained tokens."
+                "training will run on full sequences. Update unsloth-zoo, or add a labels column to choose "
+                "the trained tokens."
             ),
         )
     if (
         config.get("train_on_completions", False)
         and not raw_text_mode
-        and dataset_final_format not in ("raw_text", "pretokenized")
+        and dataset_final_format != "raw_text"
+        and (
+            dataset_final_format != "pretokenized"
+            or (not has_custom_labels(dataset) and _mlx_zoo_masks_token_ids())
+        )
     ):
         _send("status", status_message = "Configuring response-only training...")
-        # No catch: an exception here is a real masking failure and must fail the run.
         from utils.datasets.completion_masking import apply_completion_masking
 
-        trainer, masking_applied = apply_completion_masking(
-            trainer,
-            model_name,
-            train_on_responses_only,
-            notify = lambda level, message: (
-                _send("warning", message = message)
-                if level == "objective_warning"
-                else _send("status", status_message = message)
-            ),
-            dataset_template = dataset_template,
-        )
+        mask_rows, not_masked = train_on_responses_only, None
+        if dataset_final_format == "pretokenized":
+            from utils.datasets.pretokenized import AnswerMask
+            mask_rows = AnswerMask(mask_rows, dataset, eval_dataset, max_seq_length)
+        try:
+            trainer, masking_applied = apply_completion_masking(
+                trainer,
+                model_name,
+                mask_rows,
+                notify = lambda level, message: (
+                    _send("warning", message = message)
+                    if level == "objective_warning"
+                    else _send("status", status_message = message)
+                ),
+                dataset_template = dataset_template,
+            )
+        except Exception as e:
+            # Falls back to full sequences only if masking never started.
+            if getattr(mask_rows, "started", True):
+                raise
+            masking_applied = False
+            not_masked = f"{e} Training will run on full sequences (prompts included)."
         if masking_applied and not (is_vlm or dataset_streaming):
             # Chats whose answer was cut away are gone now: an epoch is a pass over the rest.
             if len(trainer.train_dataset) < len(dataset):
@@ -4263,7 +4328,8 @@ def _run_mlx_training(
         if not masking_applied:
             _send(
                 "warning",
-                message = (
+                message = not_masked
+                or (
                     f"'Train on completions' could not be applied for {model_name}: no "
                     f"instruction/response markers were found. Training will run on full "
                     f"sequences (prompts included)."
@@ -5558,6 +5624,7 @@ def run_training_process(*, event_queue: Any, stop_queue: Any, config: dict) -> 
                 hf_token = hf_token,
                 max_train_rows = max_train_rows,
                 max_train_rows_seed = max_train_rows_seed,
+                resumes_ungraded_run = resumes_ungraded_run(config.get("resume_from_checkpoint")),
                 grpo = grpo_settings,
                 preference = preference_settings,
             )
@@ -6026,7 +6093,12 @@ def run_training_process(*, event_queue: Any, stop_queue: Any, config: dict) -> 
         # Pinned before any checkpoint so resume reads it back rather than re-deriving it.
         if (
             _studio_main_rank()
-            and not record_row_bound(output_dir, max_train_rows, max_train_rows_seed)
+            and not record_row_bound(
+                output_dir,
+                max_train_rows,
+                max_train_rows_seed,
+                not resumes_ungraded_run(resume_from_checkpoint),
+            )
             and max_train_rows
         ):
             # Not fatal: the dataset is already bounded.
@@ -6570,7 +6642,39 @@ _NEGATIVE_COLUMN = re.compile(
 )
 
 
-def _embedding_columns(dataset):
+# Left out, these would turn the other texts into the pair, or wrong answers into matches.
+_PAIR_COLUMN = re.compile(
+    r"(.*[_ -])?(anchor|query|question|prompt|positive|pos|answer|response|completion|output|chosen|rejected)"
+    r"([_ -]?(text|\d+)|[_ -][a-z])?|(sentence|text)[_ -]?\d+",
+    re.I,
+)
+
+
+def _repeated_columns(dataset, pair):
+    """Columns with one value, or a few one-word values: the name of a source, a language, a split.
+    Batches hold no text twice, so such a column would leave one row, or a few, in each."""
+    count = len(dataset)
+    # Not every n-th row: texts that come back in a cycle would look like one value.
+    picked = sorted(random.Random(0).sample(range(count), min(count, 100)))
+    rows = dataset.select_columns(pair)[picked]
+    repeated = []
+    for name, cells in rows.items():
+        values = set(map(str, cells))
+        if (
+            len(cells) > 1
+            and not _PAIR_COLUMN.fullmatch(name)
+            and (
+                len(values) == 1
+                # Chinese, Japanese or Thai sentences have no spaces.
+                or len(values) <= len(cells) // 10
+                and all(value.isascii() and len(value.split()) < 2 for value in values)
+            )
+        ):
+            repeated.append(name)
+    return repeated if len(pair) - len(repeated) >= 2 else []
+
+
+def _embedding_columns(dataset, trained = ()):
     from utils.datasets.cells import typed_csv_columns
 
     names = list(dataset.column_names)
@@ -6604,6 +6708,9 @@ def _embedding_columns(dataset):
                 "are higher for more similar texts, or remove it."
             )
         used = [name for name in used if name == score or name in texts]
+    if not score and len(pair) > 2:
+        repeated = _repeated_columns(dataset, pair)
+        used = [name for name in used if name in trained or name not in repeated]
     if score and len(texts) > 2 and not any(map(_NEGATIVE_COLUMN.fullmatch, texts)):
         numbered = [name for name in texts if re.fullmatch(r"sentence_?\d+", name)]
         numbered = numbered or [name for name in texts if re.search(r"\d$", name)]
@@ -6620,14 +6727,21 @@ def _embedding_columns(dataset):
     return dataset.select_columns(used), [name for name in names if name not in used]
 
 
-def _embedding_eval_columns(eval_dataset, dataset):
+def _embedding_eval_columns(
+    eval_dataset,
+    dataset,
+    unused = (),
+):
     names = set(dataset.column_names)
     if names <= set(eval_dataset.column_names) and names & set(_EMBEDDING_SCORE_COLUMNS):
         return eval_dataset.select_columns(dataset.column_names)
     try:
-        return _embedding_columns(eval_dataset)[0]
+        eval_dataset = _embedding_columns(eval_dataset, names)[0]
     except ValueError as e:
         raise ValueError(f"In the evaluation data: {e}") from e
+    # Few rows do not show whether a column repeats, so what was left out of the training is left out here.
+    kept = [name for name in eval_dataset.column_names if name not in unused]
+    return eval_dataset.select_columns(kept) if names <= set(kept) else eval_dataset
 
 
 def _drop_empty_pairs(dataset, text_columns):
@@ -6647,7 +6761,34 @@ def _embedding_scores(dataset, eval_dataset):
     if eval_dataset is not None:
         eval_column, _ = _embedding_score_column(eval_dataset)
         # Few rows can look different: all scores equal, or class numbers without the third class.
-        if column not in eval_dataset.column_names if column else eval_column and not warning:
+        if column and column in eval_dataset.column_names:
+            eval_column = column
+        elif column and not eval_column and len(eval_dataset.column_names) == 3:
+            names = [c for c in _EMBEDDING_SCORE_COLUMNS if c in eval_dataset.column_names]
+            # A class number is no score: 1 can mean "not_entailment".
+            classes = names and getattr(eval_dataset.features[names[0]], "names", None)
+            if (
+                names
+                and not classes
+                and len(eval_dataset.select_columns(names[:1]).unique(names[0])) == 1
+            ):
+                eval_column = names[0]
+        if column and eval_column and column != eval_column:
+            highest, eval_highest = (
+                # unique() copies all columns of filtered rows, so select only this one.
+                max(abs(score) for score in rows.select_columns([name]).unique(name))
+                for rows, name in ((dataset, column), (eval_dataset, eval_column))
+            )
+            low, high = sorted((max(1, highest), max(1, eval_highest)))
+            if high >= 2 * low:
+                eval_dataset = None
+                warnings.append(
+                    f"The training scores in '{column}' go up to {highest:g}, but the evaluation scores in "
+                    f"'{eval_column}' go up to {eval_highest:g}, which looks like another scale. Training "
+                    "will continue without evaluation. If both files use the same scale, give the two "
+                    "columns the same name."
+                )
+        elif not warning and bool(column) != bool(eval_column):
             eval_dataset = None
             warnings.append(
                 f"Only the {'training' if column else 'evaluation'} data has scores in a "
@@ -7036,12 +7177,12 @@ def _run_embedding_training(event_queue: Any, stop_queue: Any, config: dict) -> 
                     load_dataset,
                     lambda message: _send_status(event_queue, message),
                 )
-                eval_dataset = _embedding_eval_columns(eval_dataset, dataset)
+                eval_dataset = _embedding_eval_columns(eval_dataset, dataset, unused)
             elif not hf_dataset and config.get("local_eval_datasets"):
                 eval_dataset = _load_local_embedding_dataset(
                     config["local_eval_datasets"], EVAL_SPLITS
                 )
-                eval_dataset = _embedding_eval_columns(eval_dataset, dataset)
+                eval_dataset = _embedding_eval_columns(eval_dataset, dataset, unused)
                 if csv_text_columns:
                     eval_dataset = _drop_empty_pairs(eval_dataset, csv_text_columns)
             else:

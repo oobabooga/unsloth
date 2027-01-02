@@ -1073,6 +1073,7 @@ export const it = {
     cancel: "Annulla",
     close: "Chiudi",
     delete: "Elimina",
+    remove: "Rimuovi",
     discard: "Scarta",
     done: "Fatto",
     error: "Errore",
@@ -4706,6 +4707,10 @@ export const it = {
       fineTuneExport: "Usa le chat come dati di addestramento",
       fineTuneExportDescription:
         "Crea un dataset JSONL di fine-tuning dalle tue chat. Caricalo in Addestra, perfezionalo in Ricette oppure esportalo.",
+      fineTuneIncludes:
+        "Include il ragionamento, le chiamate agli strumenti e i loro risultati, ma non l'elenco degli strumenti disponibili.",
+      fineTuneLimits:
+        "Molti modelli conservano il ragionamento solo nell'ultima risposta di una chat. I risultati lunghi degli strumenti possono superare la lunghezza del contesto e il resto viene tagliato. Vedi i token in Addestra mostra cosa viene addestrato.",
       fineTuneExportAction: "Esporta JSONL",
       fineTuneRunAction: "Esegui",
       fineTuneExportingAction: "Esportazione...",
@@ -5793,6 +5798,17 @@ export const it = {
       endPlaceholder: "Fine",
       clear: "Deseleziona",
       dropFileOrClick: "Trascina qui 1 file oppure fai clic per caricarlo",
+      addLocalLabel: "Usa un file o una cartella locale",
+      dropOrChoose: "Trascina o scegli un file o una cartella",
+      inPlaceDetails:
+        "Viene usato dove si trova, senza copie e di qualsiasi dimensione. PDF, DOCX e TXT non sono dataset pronti per l'addestramento: convertili prima in Learning Recipes.",
+      chooseFolder: "Scegli una cartella",
+      chooseTitle: "Scegli un dataset",
+      chooseConfirm: "Scegli",
+      chooseEvalFile: "Scegli file di valutazione",
+      chooseLargeFile: "Scegli {file} qui per usarlo senza copiarlo.",
+      datasetAdded: "Dataset aggiunto",
+      usedInPlace: "{file} viene usato dove si trova. Non è stato copiato nulla.",
       viewDataset: "Vedi il dataset",
       previewTokens: "Vedi i token",
       tokenPreview: {
@@ -5838,13 +5854,13 @@ export const it = {
       streaming: {
         label: "Attiva lo streaming",
         description:
-          "Esegui lo streaming dei dataset di testo di Hugging Face invece di scaricarli.",
+          "Leggi i dataset di testo da Hugging Face o da file locali durante l'addestramento, invece di scaricare o preparare prima tutti i dati.",
         unavailable: "Streaming non disponibile. Per attivarlo:",
         completionsUnavailable:
           "Non disponibile mentre lo streaming del dataset è attivo.",
         blockers: {
           source:
-            "Usa un dataset Hugging Face, non un caricamento locale o un'origine S3.",
+            "Usa un dataset Hugging Face o locale, non un'origine S3.",
           maxSteps:
             "Imposta Step massimi > 0: la lunghezza dei dataset in streaming non è nota.",
           trainOnCompletions: 'Disattiva "Solo completamenti dell’assistente".',

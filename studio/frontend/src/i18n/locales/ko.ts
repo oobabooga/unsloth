@@ -1325,6 +1325,7 @@ export const ko = {
     cancel: "취소",
     close: "닫기",
     delete: "삭제",
+    remove: "제거",
     discard: "버리기",
     done: "완료",
     error: "오류",
@@ -4880,6 +4881,10 @@ export const ko = {
       fineTuneExport: "채팅을 학습 데이터로 사용",
       fineTuneExportDescription:
         "채팅으로 파인튜닝용 JSONL 데이터셋을 만듭니다. 학습에서 불러오거나, 레시피에서 다듬거나, 그대로 내보낼 수 있습니다.",
+      fineTuneIncludes:
+        "추론, 도구 호출과 그 결과가 포함되지만 사용 가능한 도구 목록은 포함되지 않습니다.",
+      fineTuneLimits:
+        "많은 모델은 채팅의 마지막 답변에만 추론을 남깁니다. 긴 도구 결과는 컨텍스트 길이를 넘을 수 있으며 나머지는 잘립니다. 학습의 '토큰 보기'에서 무엇이 학습되는지 확인할 수 있습니다.",
       fineTuneExportAction: "JSONL 내보내기",
       fineTuneRunAction: "실행",
       fineTuneExportingAction: "내보내는 중...",
@@ -5664,13 +5669,13 @@ export const ko = {
       streaming: {
         label: "스트리밍 활성화",
         description:
-          "Hugging Face 텍스트 데이터셋을 다운로드하지 않고 스트리밍합니다.",
+          "모든 데이터를 먼저 다운로드하거나 준비하는 대신 학습하는 동안 Hugging Face 또는 로컬 파일의 텍스트 데이터셋을 읽습니다.",
         unavailable: "스트리밍을 사용할 수 없습니다. 활성화하려면:",
         completionsUnavailable:
           "데이터셋 스트리밍이 활성화된 동안에는 사용할 수 없습니다.",
         blockers: {
           source:
-            "Hugging Face 데이터셋을 사용하세요(로컬 업로드 또는 S3 소스는 사용할 수 없음).",
+            "Hugging Face 또는 로컬 데이터셋을 사용하세요(S3 소스는 사용할 수 없음).",
           maxSteps:
             "최대 스텝을 0보다 크게 설정하세요. 스트리밍 데이터셋은 길이를 미리 알 수 없습니다.",
           trainOnCompletions: '"어시스턴트 응답만"을 끄세요.',
@@ -5713,6 +5718,17 @@ export const ko = {
       endPlaceholder: "끝",
       clear: "지우기",
       dropFileOrClick: "파일 1개를 여기에 놓거나 클릭하여 업로드하세요",
+      addLocalLabel: "로컬 파일 또는 폴더 사용",
+      dropOrChoose: "파일이나 폴더를 놓거나 선택하세요",
+      inPlaceDetails:
+        "크기에 상관없이 복사하지 않고 현재 위치에서 사용합니다. PDF, DOCX, TXT는 바로 학습할 수 있는 데이터셋이 아니므로 먼저 Learning Recipes에서 변환하세요.",
+      chooseFolder: "폴더 선택",
+      chooseTitle: "데이터셋 선택",
+      chooseConfirm: "선택",
+      chooseEvalFile: "평가 파일 선택",
+      chooseLargeFile: "복사하지 않고 사용하려면 여기에서 {file}을(를) 선택하세요.",
+      datasetAdded: "데이터셋이 추가됨",
+      usedInPlace: "{file}을(를) 현재 위치에서 사용합니다. 아무것도 복사하지 않았습니다.",
       uploadDetails: "업로드 세부정보",
       uploadDetailsTooltip:
         "파일당 최대 {limit}입니다. PDF, DOCX 및 TXT는 바로 학습할 수 있는 데이터셋이 아니므로 먼저 레시피에서 변환하세요.",

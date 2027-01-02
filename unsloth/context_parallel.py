@@ -6,6 +6,8 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import os
+import re
 import sys
 import threading
 import types
@@ -453,6 +455,7 @@ from .utils.ulysses_qwen4 import (
 from .utils.ulysses_hybrid import (
     GATED_DELTA_ATTENTION_CLASSES,
     check_ulysses_mixer_heads,
+    hf_attention_forward,
     install_hf_attention_wrapper,
     is_hf_registry_attention,
     is_ulysses_gated_delta,
@@ -1028,6 +1031,150 @@ def _inkling2_model(model) -> bool:
     )
 
 
+# Loss -> positional args before size_average, reduction or the count.
+_MEAN_LOSSES = {"CrossEntropyLoss": 1, "cross_entropy": 3, "loss_function": 3}
+_MEAN_LOSS_KEYWORDS = frozenset(
+    "input target logits labels shift_labels vocab_size weight ignore_index label_smoothing".split()
+)
+
+
+def _takes_own_mean(source) -> bool:
+    import ast
+    import textwrap
+
+    def name(node):
+        return getattr(node, "attr", getattr(node, "id", None))
+
+    def reads_shift_labels(call):
+        return any(k.arg == "shift_labels" for k in call.keywords) or any(
+            "shift_labels" in (getattr(n, "id", None), getattr(n, "value", None))
+            for value in (*call.args, *call.keywords)
+            for n in ast.walk(value)
+        )
+
+    nodes = list(ast.walk(ast.parse(textwrap.dedent(source))))
+    parent = {child: n for n in nodes for child in ast.iter_child_nodes(n)}
+    calls = [n for n in nodes if isinstance(n, ast.Call)]
+    named = [n for n in nodes if name(n) in _MEAN_LOSSES]
+    takers = [c for c in calls if name(c.func) not in ("get", "pop") and reads_shift_labels(c)]
+    if len(named) != 1 or len(takers) != 1:
+        return False
+    maker, loss = parent[named[0]], takers[0]
+    if (
+        getattr(maker, "func", None) is not named[0]
+        or len(maker.args) > _MEAN_LOSSES[name(named[0])]
+        or any(isinstance(a, ast.Starred) for a in maker.args)
+        or not all(
+            k.arg in _MEAN_LOSS_KEYWORDS
+            or (k.arg == "reduction" and getattr(k.value, "value", None) == "mean")
+            for k in maker.keywords
+        )
+    ):
+        return False
+
+    def others(variable):
+        return [n for n in nodes if getattr(n, "id", None) == variable.id and n is not variable]
+
+    def kept_in(call):
+        up = parent[call]
+        target = up.targets[0] if isinstance(up, ast.Assign) and len(up.targets) == 1 else None
+        return target if isinstance(target, ast.Name) else None
+
+    if name(named[0]) != "CrossEntropyLoss":
+        if loss is not maker:
+            return False
+    elif loss.func is not maker:
+        module = kept_in(maker)
+        if module is None or others(module) != [loss.func]:
+            return False
+
+    def harmless(use):
+        up = parent[use]
+        if isinstance(up, ast.Assign):
+            return isinstance(up.value, ast.Constant)
+        if isinstance(up, ast.AugAssign):
+            return isinstance(up.op, ast.Add)
+        if isinstance(up, ast.Attribute):
+            return up.attr in ("device", "dtype")
+        # CausalLMOutput(loss = loss) is harmless; a helper that may rescale it is not
+        if isinstance(up, ast.keyword):
+            return (name(getattr(parent[up], "func", None)) or "")[:1].isupper()
+        return isinstance(use.ctx, ast.Load) and isinstance(
+            up, (ast.Tuple, ast.Return, ast.Compare)
+        )
+
+    if isinstance(parent[loss], ast.Return):
+        return True
+    result = kept_in(loss)
+    return result is not None and all(map(harmless, others(result)))
+
+
+def _shifted_targets_fault(forward) -> str:
+    """Returns "cut": the loss ignores shift_labels. "mean": it ignores num_items_in_batch. "": fine, or unreadable."""
+    import inspect
+
+    try:
+        source = inspect.getsource(forward)
+        named = "shift_labels" in inspect.signature(forward).parameters
+    except (OSError, TypeError, ValueError):
+        return ""
+    if not re.search(r"CrossEntropyLoss\(|cross_entropy\(|loss_function\(", source):
+        return ""
+    if (
+        named
+        or re.search(r"""['"]shift_labels['"]""", source)
+        or re.search(r"loss_function\((?:[^()]|\([^()]*\))*\*\*", source)
+    ):
+        try:
+            own = "num_items_in_batch" not in source and _takes_own_mean(source)
+        except SyntaxError:
+            return ""
+        return "mean" if own else ""
+    return "cut" if "num_items_in_batch" in source else "mean"
+
+
+def _wrapper_reads_count(head) -> bool:
+    """A decorator in the model's own code can turn the mean into a share of num_items_in_batch."""
+    libraries = (
+        "trl",
+        "transformers",
+        "accelerate",
+        "peft",
+        "unsloth",
+        "unsloth_zoo",
+    )
+    return any(
+        "num_items_in_batch"
+        in fn.__code__.co_consts + fn.__code__.co_names + fn.__code__.co_varnames
+        for fn in _forward_functions(head)
+        if str(fn.__globals__.get("__name__")).partition(".")[0] not in libraries
+    )
+
+
+def _check_shifted_targets(model) -> None:
+    from .models._utils import _head_forward, _loss_head
+
+    head = _loss_head(model)
+    try:
+        fault = _shifted_targets_fault(_head_forward(head))
+    except ValueError:
+        return
+    if fault == "mean" and _wrapper_reads_count(head):
+        return
+    if fault == "mean":
+        raise NotImplementedError(
+            "Unsloth: context parallelism needs a model whose loss divides by num_items_in_batch. This model's loss "
+            "takes its own mean on each GPU, so the loss and the gradients would be about as many times too large as "
+            "there are GPUs in one context parallel group. Use context_parallel_size = 1 (cp=1)."
+        )
+    if fault == "cut" and int(os.environ.get("RANK", "0") or 0) == 0:
+        print(
+            "Unsloth: This model's own loss does not use shift_labels. Training goes on, but context parallelism "
+            "leaves out one target per row at each cut between two GPUs: the last one before the cut. To train on "
+            "all targets, use context_parallel_size = 1 (cp=1) or a model class from Transformers."
+        )
+
+
 def _inkling2_loss_takes_kwargs(model) -> bool:
     import inspect
 
@@ -1098,6 +1245,40 @@ def _decoder_layer_pre_forward_hook(_module, module_args, module_kwargs):
     if get_cp_manager() is not None and module_kwargs.get("attention_mask") is not None:
         module_kwargs["attention_mask"] = None
     return module_args, module_kwargs
+
+
+def leave_flex_attention(model) -> str:
+    """Returns the attention taken instead, if any. Gemma 2 and 3's flex block masks do not fit head shards."""
+    from transformers import PretrainedConfig
+
+    from .models._utils import attention_used_in_training
+
+    configs, outer, sdpa, new = {}, {}, True, ""
+    for name, module in model.named_modules():
+        if not _in_media_tower(name) and getattr(module, "_supports_sdpa", True) is False:
+            sdpa = False
+        if isinstance(getattr(module, "config", None), PretrainedConfig):
+            outer[id(module.config)] = module.config
+        if not name.endswith("self_attn") or _in_media_tower(name):
+            continue
+        config = getattr(module, "config", None)
+        runs = implementation = getattr(config, "_attn_implementation", None)
+        if implementation == "eager" and hf_attention_forward(module) is not type(module).forward:
+            # Our own forward runs sdpa for Gemma 3 where its config says eager; transformers' forward would not.
+            runs = attention_used_in_training(getattr(config, "model_type", ""), implementation)
+        if is_hf_registry_attention(module) and (
+            implementation == "flex_attention" or (implementation, runs) == ("eager", "sdpa")
+        ):
+            configs[id(config)] = config
+    for config in configs.values():
+        softcapped = getattr(config, "attn_logit_softcapping", None) is not None
+        new = "sdpa" if sdpa and not softcapped else "eager"
+        config._attn_implementation = new
+        for owner in outer.values():
+            if owner is not config and any(part is config for part in vars(owner).values()):
+                # A dict leaves the towers' configs as they are.
+                owner._attn_implementation = {"": new}
+    return new
 
 
 class ContextParallelManager:
@@ -1194,6 +1375,8 @@ class ContextParallelManager:
                     wrap_inkling2_conv_forward(module, get_cp_manager)
             # Fast forwards exchange inside run_attention; other HF layers run their attention after the exchange.
             generic = not _uses_unsloth_attention(model)
+            if generic:
+                leave_flex_attention(model)
             for name, module in model.named_modules() if generic else ():
                 if _in_media_tower(name):
                     continue
@@ -2656,6 +2839,7 @@ def patch_sft_trainer(install_cp_methods: bool = False) -> None:
                 "Unsloth: context parallelism needs a model whose forward accepts loss kwargs "
                 "(num_items_in_batch)."
             )
+        _check_shifted_targets(getattr(self, "model", None))
         if getattr(self.args, "use_legacy_prediction_loop", False):
             raise NotImplementedError(
                 "Unsloth: context parallelism needs use_legacy_prediction_loop = False."
@@ -2722,7 +2906,9 @@ def patch_sft_trainer(install_cp_methods: bool = False) -> None:
             )
         if manager is None:
             return original_prediction_step(self, model, inputs, *args, **kwargs)
-        inputs = self._prepare_inputs(inputs)
+        from .utils.packing import cut_batch_to_rows
+
+        inputs = cut_batch_to_rows(self._prepare_inputs(inputs), self)
         manager._prepare_inputs(inputs)
         shift_labels = inputs.get("shift_labels")
         if not isinstance(shift_labels, torch.Tensor):

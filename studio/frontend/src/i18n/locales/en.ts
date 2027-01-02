@@ -1330,6 +1330,7 @@ export const en = {
     cancel: "Cancel",
     close: "Close",
     delete: "Delete",
+    remove: "Remove",
     discard: "Discard",
     done: "Done",
     error: "Error",
@@ -4938,6 +4939,10 @@ export const en = {
       fineTuneExport: "Use chats as training data",
       fineTuneExportDescription:
         "Create a fine-tuning JSONL dataset from your chats. Load it in Train, refine in Recipes, or export it.",
+      fineTuneIncludes:
+        "Includes reasoning, tool calls and tool results, but not the list of available tools.",
+      fineTuneLimits:
+        "Many models keep reasoning only in the last answer of a chat. Long tool results can go past the context length, and the rest is cut. Preview tokens in Train shows what is trained.",
       fineTuneExportAction: "Export JSONL",
       fineTuneRunAction: "Run",
       fineTuneExportingAction: "Exporting...",
@@ -5728,13 +5733,13 @@ export const en = {
       streaming: {
         label: "Enable streaming",
         description:
-          "Stream Hugging Face text datasets instead of downloading them.",
+          "Read text datasets from Hugging Face or local files while training, instead of downloading or preparing all the data first.",
         unavailable: "Streaming unavailable. To enable:",
         completionsUnavailable:
           "Not available while dataset streaming is enabled.",
         blockers: {
           source:
-            "Use a Hugging Face dataset (not a local upload or S3 source).",
+            "Use a Hugging Face or local dataset (not an S3 source).",
           maxSteps:
             "Set Max Steps > 0 — streaming datasets have no known length.",
           trainOnCompletions: 'Turn off "Assistant completions only".',
@@ -5775,6 +5780,17 @@ export const en = {
       endPlaceholder: "End",
       clear: "Clear",
       dropFileOrClick: "Drop file or click to upload",
+      addLocalLabel: "Use a local file or folder",
+      dropOrChoose: "Drop or choose a file or folder",
+      inPlaceDetails:
+        "Used where it is, without a copy and whatever its size. PDF, DOCX and TXT are not ready-to-train datasets, so convert them in Learning Recipes first.",
+      chooseFolder: "Choose a folder",
+      chooseTitle: "Choose a dataset",
+      chooseConfirm: "Choose",
+      chooseEvalFile: "Choose eval file",
+      chooseLargeFile: "Choose {file} here to use it without a copy.",
+      datasetAdded: "Dataset added",
+      usedInPlace: "{file} is used where it is. Nothing was copied.",
       uploadDetails: "Upload details",
       uploadDetailsTooltip:
         "Up to {limit} per file. PDF, DOCX and TXT are not ready-to-train datasets, so convert them in Learning Recipes first.",

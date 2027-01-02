@@ -1331,6 +1331,7 @@ export const es = {
     cancel: "Cancelar",
     close: "Cerrar",
     delete: "Eliminar",
+    remove: "Quitar",
     discard: "Descartar",
     done: "Listo",
     error: "Error",
@@ -4963,6 +4964,10 @@ export const es = {
       fineTuneExport: "Usar los chats como datos de entrenamiento",
       fineTuneExportDescription:
         "Crea un conjunto de datos JSONL de fine-tuning a partir de tus chats. Cárgalo en Entrenar, refínalo en Recetas o expórtalo.",
+      fineTuneIncludes:
+        "Incluye el razonamiento, las llamadas a herramientas y sus resultados, pero no la lista de herramientas disponibles.",
+      fineTuneLimits:
+        "Muchos modelos conservan el razonamiento solo en la última respuesta de un chat. Los resultados largos de herramientas pueden superar la longitud de contexto y el resto se corta. Ver tokens en Entrenar muestra qué se entrena.",
       fineTuneExportAction: "Exportar JSONL",
       fineTuneRunAction: "Ejecutar",
       fineTuneExportingAction: "Exportando...",
@@ -5761,13 +5766,13 @@ export const es = {
       streaming: {
         label: "Activar streaming",
         description:
-          "Transmite conjuntos de datos de texto de Hugging Face en lugar de descargarlos.",
+          "Lee conjuntos de datos de texto de Hugging Face o de archivos locales durante el entrenamiento, en lugar de descargar o preparar primero todos los datos.",
         unavailable: "Streaming no disponible. Para activarlo:",
         completionsUnavailable:
           "No disponible mientras el streaming del conjunto de datos esté activado.",
         blockers: {
           source:
-            "Usa un conjunto de datos de Hugging Face (no una subida local ni un origen de S3).",
+            "Usa un conjunto de datos de Hugging Face o local (no un origen de S3).",
           maxSteps:
             "Establece Pasos máximos > 0; los conjuntos de datos en streaming no tienen una longitud conocida.",
           trainOnCompletions:
@@ -5812,6 +5817,17 @@ export const es = {
       endPlaceholder: "Fin",
       clear: "Borrar",
       dropFileOrClick: "Suelta 1 archivo aquí o haz clic para subir",
+      addLocalLabel: "Usar un archivo o carpeta local",
+      dropOrChoose: "Suelta o elige un archivo o una carpeta",
+      inPlaceDetails:
+        "Se usa donde está, sin copiarlo y sea cual sea su tamaño. Los archivos PDF, DOCX y TXT no son conjuntos de datos listos para entrenar; conviértelos primero en Learning Recipes.",
+      chooseFolder: "Elegir una carpeta",
+      chooseTitle: "Elegir un conjunto de datos",
+      chooseConfirm: "Elegir",
+      chooseEvalFile: "Elegir archivo de evaluación",
+      chooseLargeFile: "Elige {file} aquí para usarlo sin copiarlo.",
+      datasetAdded: "Conjunto de datos añadido",
+      usedInPlace: "{file} se usa donde está. No se ha copiado nada.",
       uploadDetails: "Detalles de la subida",
       uploadDetailsTooltip:
         "Hasta {limit} por archivo. Los archivos PDF, DOCX y TXT no son conjuntos de datos listos para entrenar, así que conviértelos primero en Recetas.",

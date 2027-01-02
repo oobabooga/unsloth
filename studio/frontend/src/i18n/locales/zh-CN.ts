@@ -1323,6 +1323,7 @@ export const zhCN = {
     cancel: "取消",
     close: "关闭",
     delete: "删除",
+    remove: "移除",
     discard: "放弃",
     done: "完成",
     error: "错误",
@@ -4834,6 +4835,10 @@ export const zhCN = {
       fineTuneExport: "将聊天用作训练数据",
       fineTuneExportDescription:
         "用你的聊天创建用于微调的 JSONL 数据集。可以在“训练”中加载，在“配方”中调整，或直接导出。",
+      fineTuneIncludes:
+        "包含推理、工具调用和工具结果，但不包含可用工具的列表。",
+      fineTuneLimits:
+        "许多模型只保留聊天中最后一个回答的推理。较长的工具结果可能超出上下文长度，超出部分会被截断。“训练”中的“查看 Token”会显示哪些内容参与训练。",
       fineTuneExportAction: "导出 JSONL",
       fineTuneRunAction: "运行",
       fineTuneExportingAction: "正在导出...",
@@ -5599,12 +5604,12 @@ export const zhCN = {
       streaming: {
         label: "启用流式传输",
         description:
-          "以流式方式读取 Hugging Face 文本数据集，而不是先将其下载。",
+          "在训练时读取 Hugging Face 或本地文件中的文本数据集，而不是先下载或准备全部数据。",
         unavailable: "无法使用流式传输。若要启用：",
         completionsUnavailable: "启用数据集流式传输时不可用。",
         blockers: {
           source:
-            "请使用 Hugging Face 数据集（不能是本地上传或 S3 来源）。",
+            "请使用 Hugging Face 或本地数据集（不能是 S3 来源）。",
           maxSteps: "将最大步数设为大于 0——流式数据集的长度未知。",
           trainOnCompletions: "关闭“仅助手回复”。",
           evalSplit:
@@ -5644,6 +5649,16 @@ export const zhCN = {
       endPlaceholder: "结束",
       clear: "清除",
       dropFileOrClick: "拖放 1 个文件到此处，或点击上传",
+      addLocalLabel: "使用本地文件或文件夹",
+      dropOrChoose: "拖放或选择文件或文件夹",
+      inPlaceDetails: "直接在原位置使用，不复制，大小不限。PDF、DOCX 和 TXT 不是可直接训练的数据集，请先在 Learning Recipes 中转换。",
+      chooseFolder: "选择文件夹",
+      chooseTitle: "选择数据集",
+      chooseConfirm: "选择",
+      chooseEvalFile: "选择评估文件",
+      chooseLargeFile: "在此选择 {file}，无需复制即可使用。",
+      datasetAdded: "已添加数据集",
+      usedInPlace: "{file} 将在原位置使用，没有复制任何内容。",
       uploadDetails: "上传详情",
       uploadDetailsTooltip:
         "每个文件最大 {limit}。PDF、DOCX 和 TXT 不是可直接用于训练的数据集，请先在配方中进行转换。",

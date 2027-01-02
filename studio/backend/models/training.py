@@ -237,7 +237,8 @@ class GRPOSettings(BaseModel):
         max_length = 256,
         description = "Dataset column holding the reference answer for exact_match / numeric_match. Unset picks "
         "answer / solution / final_answer / target / output / label, then ground_truth, also inside reward_model, "
-        "or inside reward_spec for rule-based rewards, then completion next to prompt",
+        "or inside reward_spec for rule-based rewards, then completion next to prompt. If is_correct "
+        "grades answer, ground_truth or expected_answer goes first",
     )
     system_prompt: Optional[str] = Field(
         None, max_length = 8000, description = "System message put before every prompt"
@@ -513,7 +514,10 @@ class TrainingStartRequest(BaseModel):
     eval_split: Optional[str] = Field(None, description = "Eval split name. None = auto-detect")
     dataset_streaming: bool = Field(
         False,
-        description = "Whether to load the Hugging Face dataset in streaming mode",
+        description = (
+            "Read the Hugging Face or local dataset while training instead of preparing all of it "
+            "first. Needs max_steps"
+        ),
     )
     eval_steps: float = Field(0.00, description = "Fraction of total steps between evals (0-1)")
     early_stopping_patience: int = Field(

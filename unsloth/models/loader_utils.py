@@ -3389,6 +3389,30 @@ def _fp8_meta_model(auto_model, config, model_name, trust_remote_code, **hub_kwa
         )
 
 
+def _kept_in_fp32(model):
+    """A test for the names of weights that Transformers keeps in float32 in a bf16 model."""
+    names = list(getattr(model, "_keep_in_fp32_modules_strict", None) or ())
+    if not names:
+        return lambda name: False
+    try:
+        from transformers.core_model_loading import build_glob_alternation
+    except ImportError:  # Transformers 4 matches whole parts of a name only
+        return re.compile("|".join(rf"(?:^|\.){name}(?:$|\.)" for name in names)).search
+    return build_glob_alternation(names)[0].search
+
+
+def _fp8_auto_model(config, trust_remote_code):
+    """The picture class, unless only the text class knows the model although its config has a vision part."""
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+
+    auto_map = (trust_remote_code and getattr(config, "auto_map", None)) or {}
+    pictures, text = (
+        type(config) in auto._model_mapping or auto.__name__ in auto_map
+        for auto in (AutoModelForImageTextToText, AutoModelForCausalLM)
+    )
+    return AutoModelForCausalLM if text and not pictures else AutoModelForImageTextToText
+
+
 def _fp8_block_skips(
     auto_model,
     config,
@@ -3399,7 +3423,8 @@ def _fp8_block_skips(
     classifier = False,
     **hub_kwargs,
 ):
-    """Modules kept 16-bit: a classifier's whole head; in block FP8 also widths torchao cannot take. Or None."""
+    """Modules not quantized: a classifier's whole head, layers the model keeps in float32 (torchao's row mode refuses
+    them); in block FP8 also widths torchao cannot take. Or None."""
     try:
         from transformers.quantizers.base import get_keys_to_not_convert
     except ImportError:
@@ -3409,11 +3434,16 @@ def _fp8_block_skips(
     if model is None:
         return None
     outside = _outside_backbone(model) if classifier else lambda name: False
+    in_fp32 = _kept_in_fp32(model)
     odd = [
         name
         for name, module in model.named_modules()
         if isinstance(module, torch.nn.Linear)
-        and (outside(name) or (block and any(size % 128 for size in module.weight.shape)))
+        and (
+            outside(name)
+            or in_fp32(f"{name}.weight")
+            or (block and any(size % 128 for size in module.weight.shape))
+        )
     ]
     return sorted({*odd, *get_keys_to_not_convert(model)}) if odd else None
 
@@ -3592,7 +3622,6 @@ def _offline_quantize_to_fp8(
     """Quantize to fp8 via torchao and return the saved path; the cache name must name the revision too."""
     from transformers import (
         AutoModelForCausalLM,
-        AutoModelForImageTextToText,
         AutoTokenizer,
         AutoProcessor,
         TorchAoConfig,
@@ -3702,10 +3731,12 @@ def _offline_quantize_to_fp8(
             config = text_config
         if nested_names:
             _merge_key_mapping(load_kwargs, nested_names)
-        auto_model = classifier or (AutoModelForImageTextToText if is_vlm else AutoModelForCausalLM)
+        auto_model = classifier or (
+            _fp8_auto_model(config, trust_remote_code) if is_vlm else AutoModelForCausalLM
+        )
         auto_processor = AutoProcessor if is_vlm else AutoTokenizer
         skips = None
-        if fp8_mode == "block" or classifier is not None:
+        try:
             skips = _fp8_block_skips(
                 auto_model,
                 config,
@@ -3716,6 +3747,10 @@ def _offline_quantize_to_fp8(
                 revision = revision,
                 token = token,
             )
+        except Exception:
+            if fp8_mode == "block" or classifier is not None:
+                raise
+            # from_pretrained reports what is wrong with the model
         qconfig = TorchAoConfig(
             _get_torchao_fp8_config(fp8_mode),
             **({"modules_to_not_convert": skips} if skips else {}),
@@ -6353,7 +6388,8 @@ def _remove_same_device_compressed_tensors_offload(model):
     split = len(onload_devices) > 1
     for module in same_device:
         remove_module_offload(module)
-        if split:
+        # Unsloth's rotary classes answer on their input's device, so they need no wrapper.
+        if split and not hasattr(module, "multi_gpu_cos_cached"):
             # The original mover disables autograd and compares data pointers.
             module.forward = _compressed_tensors_input_forward(
                 module.forward.__func__, module
@@ -6411,7 +6447,14 @@ def unpack_compressed_tensors_while_loading(state):
 
     def unpack_and_evict(i, force = False):
         layer = state.layers[i]
-        if i not in state.done and all(p.device.type != "meta" for p in layer.parameters()):
+        # A layer that misses only its expert stacks leaves for RAM now: unpacked later, the CPU would do it.
+        waiting = getattr(
+            state, "waiting", None
+        )  # an older unsloth_zoo keeps such a layer on the card
+        if i not in {*state.done, *(waiting or ())} and all(
+            p.device.type != "meta" or (waiting is not None and "unsloth_packed_" in name)
+            for name, p in layer.named_parameters()
+        ):
             if not unpacker:
                 unpacker.append(_compressed_tensors_unpacker(state.model_ref()))
             if unpacker[0] is None:
@@ -6956,13 +6999,14 @@ def _freeze_layers_on_disk(model):
 
 def _prepare_compressed_tensors_model(model, full_finetuning = False):
     _read_packed_layers_in_their_own_dtype(model)
+    # Must run before unpacking, which reads the layer names recorded here for the saved ignore list.
+    _tag_compressed_tensors_modules(model)
     offloaded = _unpack_offloaded_compressed_tensors(model)
     # Routed FP8 / NVFP4 weights are frozen, so full finetuning always takes the decompressed bf16 weights.
     if full_finetuning:
         _decompress_compressed_tensors_model(model)
         _prepare_compressed_tensors_full_finetuning(model)
         return
-    _tag_compressed_tensors_modules(model)
     if _route_compressed_tensors_nvfp4_to_unsloth(model):
         # The layers on the card stay packed; the offloaded ones run and save as plain 16-bit layers.
         for module in offloaded:
