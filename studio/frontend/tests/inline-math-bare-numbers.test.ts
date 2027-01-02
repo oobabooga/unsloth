@@ -10,6 +10,7 @@ import { Streamdown } from "streamdown";
 import { stabilizeStreamingMarkdown } from "../src/components/assistant-ui/streaming-markdown.ts";
 import { normalizeEscapedInlineMath } from "../src/lib/escaped-inline-math.ts";
 import { preprocessLaTeX } from "../src/lib/latex.ts";
+import { cpuNow } from "./helpers/cpu-clock.ts";
 
 const math = createMathPlugin({ singleDollarTextMath: true });
 
@@ -136,6 +137,16 @@ test("currency next to numbers stays text", () => {
     const html = render(source);
     assert.deepEqual(renderedMath(html), [], source);
   }
+});
+
+test("space-separated currency stays text while padded math renders", () => {
+  for (const source of [
+    "It costs US$ 13.99 for the basic plan and US$ 9.90 for students.",
+    "Pay $ 5 - $ 3 today.",
+  ]) {
+    assert.deepEqual(renderedMath(render(source)), [], source);
+  }
+  assert.deepEqual(renderedMath(render("So $ 3 + x = 5 $ here.")), ["3 + x = 5"]);
 });
 
 test("a shell parameter right after a positional one stays text", () => {
@@ -333,10 +344,10 @@ test("a trailing numeric closer stays literal while streaming", () => {
 
 test("many unterminated substitutions stay within the streaming budget", () => {
   for (const source of ["$1$(".repeat(51_200), "$1$[".repeat(200_000)]) {
-    const started = performance.now();
+    const started = cpuNow();
     preprocessLaTeX(source, true);
     // linear runs take ~200 ms on a loaded runner; a quadratic scan takes minutes.
-    assert.ok(performance.now() - started < 2000);
+    assert.ok(cpuNow() - started < 2000);
   }
 });
 
@@ -359,8 +370,8 @@ test("spaced inline math at a line start is not a shell prompt", () => {
 
 test("nested emphasis at offset zero does not hang the emphasis scan", () => {
   for (const source of ["*There **are** $3$*", "_There __are__ $3$_"]) {
-    const started = performance.now();
+    const started = cpuNow();
     preprocessLaTeX(source);
-    assert.ok(performance.now() - started < 2000, source);
+    assert.ok(cpuNow() - started < 2000, source);
   }
 });

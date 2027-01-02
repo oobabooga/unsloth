@@ -85,6 +85,7 @@ def _item(
     project_id: Optional[str] = None,
     run_id: Optional[str] = None,
     audio: Optional[dict] = None,
+    agent: bool = False,
     media: Optional[dict] = None,
     unfinished: bool = False,
 ) -> dict:
@@ -103,6 +104,7 @@ def _item(
         "threadTitle": thread_title,
         "pairId": pair_id,
         "projectId": project_id,
+        "agent": agent,
         "runId": run_id,
         "textOnly": text_only,
         "model": model,
@@ -583,6 +585,8 @@ def _media_details(record: dict) -> dict:
         "hasOriginal": source is not None,
         "workflow": record.get("workflow"),
         "sourceId": (source or {}).get("id"),
+        "continuedFrom": record.get("continued_from"),
+        "joined": bool(record.get("joined_from")),
     }
 
 
@@ -855,6 +859,7 @@ class _SandboxSession(NamedTuple):
     title: Optional[str]
     pair_id: Optional[str] = None
     project_id: Optional[str] = None
+    agent: bool = False
 
 
 def _sandbox_sessions() -> list[_SandboxSession]:
@@ -865,7 +870,7 @@ def _sandbox_sessions() -> list[_SandboxSession]:
     conn = get_connection()
     try:
         threads = conn.execute("SELECT id, title, pair_id FROM chat_threads").fetchall()
-        projects = conn.execute("SELECT id, name, root_path FROM chat_projects").fetchall()
+        projects = conn.execute("SELECT id, name, root_path, system FROM chat_projects").fetchall()
     finally:
         conn.close()
     thread_ids = {row["id"] for row in threads}
@@ -880,7 +885,11 @@ def _sandbox_sessions() -> list[_SandboxSession]:
         if row["id"] not in unsaved
     ] + [
         _SandboxSession(
-            f"{_PROJECT_SESSION_PREFIX}{row['id']}", None, row["name"], project_id = row["id"]
+            f"{_PROJECT_SESSION_PREFIX}{row['id']}",
+            None,
+            row["name"],
+            project_id = row["id"],
+            agent = row["system"] == "claw",
         )
         for row in projects
         # A chat with this id owns the directory (_get_project_workdir): listing both walks it twice.
@@ -1037,6 +1046,7 @@ def _delete_sandbox_file(ref: str, expected: Optional[str] = None) -> bool:
 
 
 def _sandbox_items() -> list[dict]:
+    from core.claw.workspace import made_by_agent
     from core.inference import compaction_transcript
     from core.inference.os_sandbox import TOOL_TEMP_DIRNAME
     from core.inference.tools import managed_workdir
@@ -1050,7 +1060,7 @@ def _sandbox_items() -> list[dict]:
     # One entry for all chats: one each would push the listing's other entries out of the memo.
     listed: dict[str, frozenset] = {}
     generation = _LISTING.generation
-    for session_id, thread_id, title, pair_id, project_id in sessions:
+    for session_id, thread_id, title, pair_id, project_id, agent in sessions:
         try:
             directory = os.path.realpath(managed_workdir(session_id))
             names = _sandbox_listing_names(directory) if os.path.isdir(directory) else []
@@ -1066,6 +1076,7 @@ def _sandbox_items() -> list[dict]:
                 os.path.basename(relative).startswith(".")
                 or relative.startswith(scratch)
                 or relative in transcripts
+                or (agent and not made_by_agent(relative))
             ):
                 continue
             try:
@@ -1086,6 +1097,7 @@ def _sandbox_items() -> list[dict]:
                     fingerprint = _fingerprint(info),
                     pair_id = pair_id,
                     project_id = project_id,
+                    agent = agent,
                 )
             )
     _LISTING.put(("names",), listed, generation)
@@ -1219,7 +1231,7 @@ def _merge_chat_copies(items: list[dict], sessions: set[str]) -> list[dict]:
             kept.append(item)
             continue
         if original["threadId"] is None and original["projectId"] is None:
-            for key in ("threadId", "threadTitle", "pairId", "projectId"):
+            for key in ("threadId", "threadTitle", "pairId", "projectId", "agent"):
                 original[key] = item[key]
             original["_copies"] = []
         if "_copies" in original:

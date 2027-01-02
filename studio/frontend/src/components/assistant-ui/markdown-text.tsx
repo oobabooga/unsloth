@@ -38,6 +38,7 @@ import {
   partsImageTokens,
 } from "@/components/assistant-ui/message-derived";
 import { useMessagePartTextSafe } from "@/components/assistant-ui/stale-safe-scopes";
+import { useDetachThreadFromBottom } from "@/components/assistant-ui/use-intent-aware-autoscroll";
 import { useCopyFeedback } from "@/hooks/use-copy-feedback";
 import { cjk } from "@/lib/cjk-emphasis";
 import {
@@ -45,6 +46,7 @@ import {
   normalizeEscapedInlineMath,
 } from "@/lib/escaped-inline-math";
 import { preprocessLaTeX } from "@/lib/latex";
+import { keepLoneNumber } from "@/lib/lone-number";
 import { mathSafeRemendOptions } from "@/lib/math-safe-remend";
 import { withDataImageSupport } from "@/lib/markdown-data-images";
 import { downloadFile, isDownloadCancelled, urlToBlob } from "@/lib/native-files";
@@ -120,12 +122,14 @@ import {
 import { MAX_HIGHLIGHT_CHARS } from "@/lib/markdown-plugins";
 import { markdownBlockFallback } from "./markdown-block-fallback";
 import { createCodePlugin } from "./code-plugin";
+import { setCodeBlockExpanded } from "./code-block-expand";
 import { getCodeFilename } from "./code-filename";
 import { mermaid } from "./mermaid-plugin";
 import { CodeHighlightModeContext } from "./code-highlight-context";
 import { rehypeChatSnippets } from "./chat-snippet-target";
 import { CitationRef, CitationsProvider, type MessageCitations, useMessageCitations } from "./citation-chip";
-import { CITATION_REF_TAG, addMissingCitations, hasCitationMarker, rehypeCitationRefs, rememberCitedReply } from "./citation-refs";
+import { CITATION_REF_TAG, addMissingCitations, hasCitationMarker, rehypeCitationRefs } from "./citation-refs";
+import { holdBackSourceMark } from "@/lib/source-marks";
 import { spellLines } from "./reasoning-code-colour";
 import { useThinkingCodeColour } from "./use-thinking-code-colour";
 import { withMathBlockMarker } from "./math-block-marker";
@@ -801,12 +805,13 @@ export function CodeBlockActions({
       wrapper.removeEventListener("pointerenter", check);
     };
   }, [wrappable]);
+  const detachFromBottom = useDetachThreadFromBottom();
   const expandLabel = expanded ? "Collapse code" : "Expand code";
 
   return (
     <div
       className="pointer-events-none absolute top-3 right-3 z-20 flex items-center justify-end"
-      data-code-block-actions=""
+      data-code-block-actions={wrappable ? "pinned" : ""}
       ref={actionsRef}
     >
       <div className={ACTION_PANEL_CLASS}>
@@ -834,7 +839,8 @@ export function CodeBlockActions({
           aria-expanded={expanded}
           onClick={() => {
             const next = !expanded;
-            actionsRef.current?.parentElement?.toggleAttribute("data-code-expanded", next);
+            if (!disabled) detachFromBottom();
+            if (actionsRef.current) setCodeBlockExpanded(actionsRef.current, next);
             rememberBlockView(viewKey, { expanded: next });
             setExpanded(next);
           }}
@@ -1626,7 +1632,7 @@ function MarkdownTextRenderer({
         rehypeAutoDirection,
         rehypeFootnotePosition,
         rehypeChatSnippets,
-        [rehypeCitationRefs, { numbers: citations?.numbers ?? [] }],
+        [rehypeCitationRefs, { numbers: citations?.numbers ?? [], bracketed: citations?.bracketed }],
       ]),
     [sandboxSession, citations],
   );
@@ -1634,17 +1640,13 @@ function MarkdownTextRenderer({
     () => searchImagesKey ? parseSearchImagesSignature(searchImagesKey) : EMPTY_SEARCH_IMAGES,
     [searchImagesKey],
   );
-  const citedText = useMemo(
-    () =>
-      citations && !isStreaming && !hasCitationMarker(text, new Set(citations.numbers))
-        ? addMissingCitations(text, citations.passages)
-        : text,
-    [citations, isStreaming, text],
-  );
-  useEffect(() => {
-    if (citations && !isStreaming && text) rememberCitedReply(text, citations.numbers);
+  const citedText = useMemo(() => {
+    if (isStreaming) return holdBackSourceMark(text);
+    return citations && !hasCitationMarker(text, new Set(citations.numbers), citations.bracketed)
+      ? addMissingCitations(text, citations.passages)
+      : text;
   }, [citations, isStreaming, text]);
-  const displayText = useCoalescedStreamingText(citedText, isStreaming, messageId);
+  const displayText = keepLoneNumber(useCoalescedStreamingText(citedText, isStreaming, messageId));
   const [settledEscapedMath] = useState<SettledEscapedMath>(() => ({
     prefix: "",
     ranges: [],

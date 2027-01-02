@@ -40,6 +40,15 @@ export {
   loadedChatPage,
   prefetchChatPage,
 } from "./load-chat-page";
+export { readyImageModel } from "./create-image-ready";
+export {
+  connectedGeneratorName,
+  generatorRepo,
+  isConnectedGenerator,
+  useCreateImageConfirmStore,
+  useCreateImagePickerStore,
+  useCreateImageStore,
+} from "./stores/create-image-store";
 export {
   isHeldRenderHtmlToolPart,
   isRenderableRenderHtmlToolPart,
@@ -79,7 +88,12 @@ export {
   type LocalModelInfo,
   CHAT_HISTORY_UPDATED_EVENT,
   fetchSidebarThreadRows,
+  getChatToolResult,
+  updateChatThread,
 } from "./api/chat-api";
+export { fallbackTitleFromUserText, titleCheckpoint } from "./utils/chat-title";
+export { generateTitleWithModel } from "./utils/generate-title";
+export { useServerFolderPick } from "./hooks/use-server-folder-pick";
 export type {
   ApiMonitorEntry,
   BackendModelDetails,
@@ -120,6 +134,7 @@ export {
   useChatShortcutsActive,
 } from "./runtime-provider";
 export { withAttachmentOriginal } from "./attachment-originals";
+export { syncShownThreadScroll, syncThreadScroll } from "./thread-scroll-flag";
 export { lacksPythonCopy } from "./sandbox-attachments";
 export { isMcpToolOnly } from "./api/mcp-image";
 export {
@@ -127,9 +142,7 @@ export {
   CHAT_RAG_OCR_KEY,
   normalizeSpeculativeType,
   readPersistedSpeculativeType,
-  CHAT_GPU_MEMORY_MODE_KEY,
   CHAT_SPECULATIVE_TYPE_KEY,
-  readPersistedGpuMemoryMode,
   reconcilePersistedGpuIds,
   reconcilePersistedGpuSelection,
   GPU_LAYERS_AUTO,
@@ -137,6 +150,7 @@ export {
 export {
   gpuLayersPatch,
   moeCpuOffloadApplies,
+  plannedGpuMemoryMode,
   resolveStagedDiffusionClassification,
 } from "./lib/gpu-placement";
 export { describePlacement, offloadCountsFrom, offloadWarning } from "./lib/partial-offload";
@@ -163,11 +177,13 @@ export {
 } from "./tool-output-scope";
 export { useToolAwaitingApproval } from "./tool-approval";
 export {
+  FullAccessConfirmContent,
   FullAccessConfirmDialog,
   PermissionModeDropdown,
   useActivePermissionMode,
   usePermissionModeChoice,
   useSandboxCapability,
+  PERMISSION_MODE_OPTIONS,
 } from "./permission-mode-select";
 export { SANDBOX_DOCS_URL, sandboxSwitchState } from "./sandbox-level";
 export { pickSandboxLevel } from "./sandbox-pick";
@@ -248,6 +264,7 @@ export {
   isContextCommand,
 } from "./utils/context-command";
 export {
+  formatTokenCount,
   formatTokenCountFull,
   getSeverityColor,
 } from "./lib/context-usage-bar-state";
@@ -664,7 +681,7 @@ export {
 export {
   CONVERSATION_MARKDOWN_FORMAT,
   CONVERSATION_MARKDOWN_LABEL,
-} from "./utils/conversation-markdown";
+} from "./utils/conversation-markdown-format";
 export {
   CONVERSATION_HTML_FORMAT,
   CONVERSATION_HTML_LABEL,
@@ -701,6 +718,8 @@ export {
   renameChatItem,
   unarchiveChatItem,
   useChatSidebarItems,
+  eachChat,
+  writeEachChat,
   type SidebarItem,
 } from "./hooks/use-chat-sidebar-items";
 export {
@@ -826,3 +845,4 @@ export {
   markAskUserLiteralReply,
   takeAskUserLiteralReply,
 } from "./utils/ask-user";
+export { useRunSettingsDock } from "./stores/run-settings-dock";

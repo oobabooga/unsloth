@@ -15,6 +15,7 @@ import {
 import { AppSidebar } from "@/components/app-sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { HolidaySnow } from "@/features/holiday";
+import { useJoinClips } from "@/features/video/join-clips";
 import { NowPlayingMount } from "@/features/library/now-playing-mount";
 import { useEditDownload } from "@/features/images/edit-bar/edit-download";
 import { hasUnfinishedEdits } from "@/features/images/edit-bar/edit-unfinished";
@@ -23,7 +24,7 @@ import { SidebarEdgeTrigger } from "@/components/sidebar-edge-trigger";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { fetchDeviceType, usePlatformStore } from "@/config/env";
 import { openFullInstall } from "@/lib/full-install-prompt";
-import { noteHardwarePageOpened, routeNeedsHardware } from "@/config/hardware-verdict";
+import { noteHardwarePageOpened, routeLoadsTorch, routeNeedsHardware } from "@/config/hardware-verdict";
 import { ApiMonitorOverlay } from "@/features/api-monitor/api-monitor-overlay";
 import { DownloadApprovalDialog } from "@/features/browser/download-approval";
 import {
@@ -34,6 +35,13 @@ import {
   useIsAccountOwner,
 } from "@/features/auth";
 import { type ChatSearch, queryParam } from "@/features/chat/chat-search";
+import type { ChatSurface } from "@/features/claw";
+// eslint-disable-next-line no-restricted-imports -- the index would load the whole Claw window at startup.
+import {
+  ClawBackground,
+  type ClawSearch,
+  validateClawSearch,
+} from "@/features/claw/startup";
 import { loadChatPage, loadedChatPage } from "@/features/chat/load-chat-page";
 import {
   openFolderAsProject,
@@ -196,7 +204,12 @@ function RouteBoundary({
   );
 }
 
-type ChatPageProps = { search: ChatSearch; active: boolean };
+type ChatPageProps = {
+  search: ChatSearch;
+  active: boolean;
+  surface: ChatSurface;
+  clawSearch: ClawSearch;
+};
 type ChatPageAttemptProps = ChatPageProps & { onRetry: () => void };
 
 function ChatPageLoadFailure({
@@ -279,6 +292,19 @@ function EditDownloadMount() {
     <LazyImportBoundary fallback={null}>
       <Suspense fallback={null}>
         <EditDownloadHost offer={offer} />
+      </Suspense>
+    </LazyImportBoundary>
+  ) : null;
+}
+
+const JoinClipsDialog = lazy(() => import("@/features/video/join-clips-dialog"));
+
+function JoinClipsMount() {
+  const asked = useJoinClips((state) => state.asked);
+  return asked ? (
+    <LazyImportBoundary fallback={null}>
+      <Suspense fallback={null}>
+        <JoinClipsDialog key={asked.clipIds.join()} asked={asked} />
       </Suspense>
     </LazyImportBoundary>
   ) : null;
@@ -410,6 +436,7 @@ function CredentialBootstrapGate({
 const CHAT_ONLY_ALLOWED = new Set([
   "/",
   "/chat",
+  "/agent",
   "/projects",
   "/library",
   "/tasks",
@@ -454,6 +481,7 @@ export const Route = createRootRoute({
       // Hover preloads must leave an idle session cold.
       detectHardware: !preload && routeNeedsHardware(location.pathname),
       confirmTorch: true,
+      loadTorch: routeLoadsTorch(location.pathname),
     });
     // Cold checks take seconds, so these pages open at once and wait for the check themselves.
     const opensCold =
@@ -503,7 +531,9 @@ function RootLayout() {
   const trainBlocked = usePlatformStore(
     (s) => s.isTrainUnavailable() && !s.capabilitiesUnknown(),
   );
-  const isChatRoute = pathname === "/chat";
+  const isClawRoute = pathname === "/agent";
+  const isChatRoute = pathname === "/chat" || isClawRoute;
+  const chatSurface: ChatSurface = isClawRoute ? "claw" : "chat";
   // The data-windows-* titlebar names also cover Linux.
   const windowsTitlebar = shouldUseCustomWindowTitlebar();
   const windowsWallpaperPage = !isChatRoute && windowsTitlebar;
@@ -537,13 +567,26 @@ function RootLayout() {
   // Seed only on /chat; another route's ?project= must not create a phantom chat.
   const [frozenChatSearch, setFrozenChatSearch] = useState<ChatSearch>({});
   const [chatMounted, setChatMounted] = useState(isChatRoute);
-  if (isChatRoute && frozenChatSearch !== liveChatSearch) {
+  const onChatSurface = pathname === "/chat";
+  if (onChatSurface && frozenChatSearch !== liveChatSearch) {
     setFrozenChatSearch(liveChatSearch);
   }
   if (isChatRoute && !chatMounted) {
     setChatMounted(true);
   }
-  const chatSearch = isChatRoute ? liveChatSearch : frozenChatSearch;
+  const chatSearch = onChatSurface ? liveChatSearch : frozenChatSearch;
+  const rawConversation =
+    typeof rawSearch?.conversation === "string" ? rawSearch.conversation : undefined;
+  const rawPane = typeof rawSearch?.pane === "string" ? rawSearch.pane : undefined;
+  const liveClawSearch = useMemo<ClawSearch>(
+    () => validateClawSearch({ conversation: rawConversation, pane: rawPane }),
+    [rawConversation, rawPane],
+  );
+  const [frozenClawSearch, setFrozenClawSearch] = useState<ClawSearch>({});
+  if (isClawRoute && frozenClawSearch !== liveClawSearch) {
+    setFrozenClawSearch(liveClawSearch);
+  }
+  const clawSearch = isClawRoute ? liveClawSearch : frozenClawSearch;
   const shouldMountChat = isChatRoute || chatMounted;
 
   const isImagesRoute = pathname === "/images";
@@ -634,8 +677,8 @@ function RootLayout() {
     standalone?: boolean;
   }) => {
     const chatRuntime = useChatRuntimeStore.getState();
-    // Off Chat, the hidden runtime project must not become the new chat's project.
-    const openProjectId = isChatRoute ? chatRuntime.activeProjectId : null;
+    // Off Chat, and in the Agent window, the runtime's hidden project must not become the new chat's project.
+    const openProjectId = pathname === "/chat" ? chatRuntime.activeProjectId : null;
     const projectId = options?.standalone ? null : openProjectId;
     const incognito = options?.incognito ?? (!projectId && newChatsStartTemporary());
     chatRuntime.setActiveThreadId(null);
@@ -865,7 +908,12 @@ function RootLayout() {
                   }
                   inert={!isChatRoute || undefined}
                 >
-                  <ChatPageSlot search={chatSearch} active={isChatRoute} />
+                  <ChatPageSlot
+                    search={chatSearch}
+                    active={isChatRoute}
+                    surface={chatSurface}
+                    clawSearch={clawSearch}
+                  />
                 </div>
               )}
               {shouldMountImages && (
@@ -957,6 +1005,13 @@ function RootLayout() {
       {/* Keep these mounts last so existing React useId paths do not shift. */}
       {!isAuthFlowRoute && <HubSourceNoticeMount />}
       {!isAuthFlowRoute && <ScheduledTaskRunNotifier />}
+      {!isAuthFlowRoute && isOwner && (
+        <LazyImportBoundary fallback={null}>
+          <Suspense fallback={null}>
+            <ClawBackground />
+          </Suspense>
+        </LazyImportBoundary>
+      )}
       {!isAuthFlowRoute && <NowPlayingMount />}
       {!isAuthFlowRoute && <BlockedOriginPrompt />}
       {!isAuthFlowRoute && (
@@ -967,6 +1022,7 @@ function RootLayout() {
         </LazyImportBoundary>
       )}
       {!isAuthFlowRoute && <EditDownloadMount />}
+      {!isAuthFlowRoute && <JoinClipsMount />}
     </>
   );
 

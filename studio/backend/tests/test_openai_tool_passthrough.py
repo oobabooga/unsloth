@@ -99,6 +99,14 @@ _BLUE_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
 )
 
+OPENAI_USAGE_FIELDS = [
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "prompt_tokens_details",
+    "completion_tokens_details",
+]
+
 
 # Generous bound: the worker starts on a pool thread, so tight waits measure the scheduler.
 _DRAIN_BUDGET_S = 30.0
@@ -3454,16 +3462,20 @@ class TestOpenAICompatibilityHelpers:
 
         single = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
         line = _openai_stream_usage_chunk(payload, "c", 1, "m", single, None)
-        assert "context_tokens" not in json.loads(line.removeprefix("data: "))["usage"]
+        assert list(json.loads(line.removeprefix("data: "))["usage"]) == OPENAI_USAGE_FIELDS
 
     def test_non_streaming_usage_omits_unset_context_tokens(self):
         from models.inference import CompletionUsage
 
-        assert "context_tokens" not in json.loads(CompletionUsage(total_tokens = 5).model_dump_json())
-        assert "context_tokens" not in CompletionUsage(total_tokens = 5).model_dump()
+        unset = CompletionUsage(total_tokens = 5)
+        assert list(json.loads(unset.model_dump_json())) == OPENAI_USAGE_FIELDS
+        assert list(unset.model_dump()) == OPENAI_USAGE_FIELDS
         assert (
             json.loads(CompletionUsage(context_tokens = 4).model_dump_json())["context_tokens"] == 4
         )
+        prior = {"input": 100, "cached": 50}
+        kept = CompletionUsage(prior_tool_prompts = prior).model_dump()
+        assert kept["prior_tool_prompts"] == prior
 
     def test_completion_stream_monitor_reads_usage_before_client_strip(self, monkeypatch):
         import routes.inference as inf_mod
@@ -5540,7 +5552,8 @@ class TestGgufVisionToolRouting:
     def test_gguf_decision_reaches_other_tabs_while_another_chat_holds_the_slot(
         self, monkeypatch, outcome
     ):
-        """Other tabs clear their prompt on the first post-decision frame, so it must not wait for the model slot."""
+        """Other tabs clear their prompt on the first frame after a decision, so it must not wait for the
+        model slot. An approved tool runs without the slot; the model writes once it is back."""
         import routes.inference as inf_mod
         from state.tool_approvals import TOOL_APPROVAL_EXPIRED_MESSAGE, TOOL_REJECTED_MESSAGE
 
@@ -5643,11 +5656,11 @@ class TestGgufVisionToolRouting:
                 first = '"tool_approved"' if outcome == "allow" else '"tool_end"'
                 await asyncio.wait_for(next_frame(first), timeout = 2)
 
-                # The run itself waits for the slot before it goes on.
                 rest = asyncio.create_task(next_frame("next-turn-answer"))
                 await asyncio.sleep(0.2)
-                assert not rest.done()
-                assert not resumed.is_set(), "the run went on while another chat held its slot"
+                assert not rest.done(), "the model wrote while another chat held its slot"
+                if outcome != "allow":
+                    assert not resumed.is_set(), "the run went on while another chat held its slot"
                 blocker.release()
                 blocker = None
                 await asyncio.wait_for(rest, timeout = 2)

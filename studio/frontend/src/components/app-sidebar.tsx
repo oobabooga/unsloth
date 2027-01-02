@@ -111,6 +111,7 @@ import { useUiSpaceScale } from "@/hooks/use-ui-space-scale";
 import { useHoverFlyout } from "@/hooks/use-hover-flyout";
 import { NAV_FLYOUT_INTENT, NAV_TOOLTIP_INTENT } from "@/lib/hover-intent";
 import {
+  AiMagicIcon,
   ArchiveIcon,
   Cancel01Icon,
   GiftIcon,
@@ -187,6 +188,7 @@ import {
   archiveChatItem,
   type ChatSleepTarget,
   deleteChatItem,
+  eachChat,
   renameChatItem,
   type SidebarItem,
   sleepChatItems,
@@ -413,6 +415,14 @@ import { useChatRowActionsStore } from "@/features/chat/stores/chat-row-actions-
 import { PinnedPageRow, usePinnedPages } from "@/features/browser/pinned-page-row";
 import type { PinnedPage } from "@/features/browser/pinned-pages-store";
 import { useUnseenScheduledRuns } from "@/features/scheduled-tasks";
+// eslint-disable-next-line no-restricted-imports -- the index would load the whole Claw window at startup.
+import {
+  reopenAgent,
+  returnToAgent,
+  useClawAttention,
+  useRunningOutsideClaw,
+  useWaitingOutsideClaw,
+} from "@/features/claw/startup";
 import { translate, useLocale, useT, type TranslationKey } from "@/i18n";
 import { Tick02Icon } from "@/lib/tick-icon";
 
@@ -466,6 +476,7 @@ type NavRowDef = {
 };
 
 const CLOCK_NOTICE_ICON = withNoticeDot(Clock01Icon);
+const AGENT_NOTICE_ICON = withNoticeDot(AiMagicIcon);
 
 // Hugeicons draws these dots half a unit low.
 const MoreVerticalCenteredIcon = MoreVerticalIcon.map(([tag, attrs]) => [
@@ -1333,7 +1344,7 @@ export function AppSidebar() {
   const sidebarMenu = useAppearanceCustomStore(
     (s) => s.customization.sidebarMenu,
   );
-  const sidebarNav = useAppearanceCustomStore(
+  const sidebarNavPrefs = useAppearanceCustomStore(
     (s) => s.customization.sidebarNav,
   );
   const sidebarNavAuto = useAppearanceCustomStore(
@@ -1363,6 +1374,8 @@ export function AppSidebar() {
   const routeTourId = getTourId(pathname);
   const scheduledNotice =
     useUnseenScheduledRuns((state) => state.page) && pathname !== "/tasks";
+  const clawAttention = useClawAttention(pathname === "/agent");
+  const agentOpenedAt = useRef(0);
   const tourAvailable = useTourAvailable(routeTourId);
   const {
     pinned,
@@ -1441,13 +1454,16 @@ export function AppSidebar() {
   // chatOnly is a platform guess until /api/health answers; gate rows on a measured verdict.
   const capabilitiesUnknown = usePlatformStore((s) => s.capabilitiesUnknown());
   const fullInstallOffered = useFullInstallOffered();
-  const { open: fullInstallOpen, openAfter: openAfterFullInstall, model: pyTorchModel } = useFullInstallPrompt();
-  // A Mac whose training is blocked still gets PyTorch for a picked image or video model.
+  const { open: fullInstallOpen, openAfter: openAfterFullInstall, model: pyTorchModel, forTraining } = useFullInstallPrompt();
+  // A Mac whose training is blocked still gets PyTorch for a picked image or video model, and for Restyle.
   const videoInstall = useFullInstallBringsVideo();
-  const askedInstall = fullInstall ?? (pyTorchModel ? videoInstall : null);
+  const askedInstall = fullInstall ?? (forTraining ? null : videoInstall);
+  // Never where the question would close at once; before the verdict, the click measures first.
+  const offerable = fullInstall !== null || (fullInstallOffered && capabilitiesUnknown);
+  const offerableForMedia = offerable || videoInstall !== null;
   useEffect(() => {
-    useFullInstallPrompt.setState({ offerable: fullInstallOffered });
-  }, [fullInstallOffered]);
+    useFullInstallPrompt.setState({ offerable, offerableForMedia });
+  }, [offerable, offerableForMedia]);
   // Asked for before the hardware was looked at: find out first, then ask or drop it.
   useEffect(() => {
     if (!fullInstallOpen || askedInstall) return;
@@ -2087,9 +2103,13 @@ export function AppSidebar() {
     });
   const storeThreadId = useChatRuntimeStore((s) => s.activeThreadId);
   const setActiveThreadId = useChatRuntimeStore((s) => s.setActiveThreadId);
-  const runningByThreadId = useChatRuntimeStore((s) => s.runningByThreadId);
+  const runningByThreadId = useRunningOutsideClaw(
+    useChatRuntimeStore((s) => s.runningByThreadId),
+  );
   // Watched here, not by the tool cards: only the open chat mounts those.
-  const approvalWaitingThreadIds = useApprovalWaitingStore((s) => s.threadIds);
+  const approvalWaitingThreadIds = useWaitingOutsideClaw(
+    useApprovalWaitingStore((s) => s.threadIds),
+  );
   useEffect(() => watchApprovalWaiting(useChatRuntimeStore), []);
   // Shared with the thread's own Fork, so neither surface can post a second one.
   const forkInFlight = useForkInFlight((s) => s.forking);
@@ -2970,28 +2990,24 @@ export function AppSidebar() {
   }
 
   async function archiveChatItems(items: SidebarItem[]) {
-    // Sequential: concurrent archives would race resetting the active thread.
-    let archived = 0;
-    let failure: unknown;
-    for (const item of items) {
-      try {
-        await archiveChatItem(item, activeThreadId, (view) => {
+    // One at a time: concurrent archives would race resetting the active thread.
+    const { done, error } = await eachChat(
+      items,
+      (item) =>
+        archiveChatItem(item, activeThreadId, (view) => {
           navigate({
             to: "/chat",
             search: item.projectId
               ? { project: item.projectId }
               : { new: view.newThreadNonce },
           });
-        });
-        archived += 1;
-      } catch (err) {
-        failure = err;
-      }
-    }
-    if (archived > 0) showArchivedChatsToast();
-    if (archived < items.length) {
+        }),
+      1,
+    );
+    if (done.length > 0) showArchivedChatsToast();
+    if (error) {
       toast.error(translate("settings.data.failedToArchiveChats"), {
-        description: failure instanceof Error ? failure.message : undefined,
+        description: error.message,
       });
     }
   }
@@ -3004,13 +3020,7 @@ export function AppSidebar() {
       return;
     }
     clearSelection();
-    void (async () => {
-      for (const item of items) {
-        await deleteChatWithCleanup(item, {
-          deleteFiles: alwaysDeleteChatFiles,
-        });
-      }
-    })();
+    void deleteChatsWithCleanup(items, { deleteFiles: alwaysDeleteChatFiles });
   }
 
   const dropContext = useCallback(
@@ -3602,6 +3612,29 @@ export function AppSidebar() {
         preloadSilently(router.preloadRoute({ to: "/api-monitor" }));
       },
     },
+    claw: {
+      icon: clawAttention.notice ? AGENT_NOTICE_ICON : AiMagicIcon,
+      label: t("shell.navigation.claw"),
+      description:
+        clawAttention.approvals > 0
+          ? t("shell.navigation.clawApprovals", { count: clawAttention.approvals })
+          : t("shell.navigation.clawDescription"),
+      active: pathname === "/agent",
+      dot: clawAttention.notice,
+      badge: clawAttention.approvals > 0 ? String(clawAttention.approvals) : undefined,
+      onClick: () => {
+        if (pathname === "/agent") {
+          if (Date.now() - agentOpenedAt.current > 600) reopenAgent();
+        } else {
+          agentOpenedAt.current = Date.now();
+          navigateFromRow({ to: "/agent", search: returnToAgent() });
+        }
+        closeMobileIfOpen();
+      },
+      onIntent: () => {
+        preloadSilently(router.preloadRoute({ to: "/agent" }));
+      },
+    },
     tasks: {
       icon: scheduledNotice ? CLOCK_NOTICE_ICON : Clock01Icon,
       label: t("shell.navigation.tasks"),
@@ -3741,6 +3774,7 @@ export function AppSidebar() {
   };
   const navRowPinned = (item: SidebarNavItemPref) =>
     sidebarNavRowPinned(item, sidebarNavAuto, { projectsSectionShowing });
+  const sidebarNav = sidebarNavPrefs.filter((item) => item.id !== "claw");
   const { inline: inlineNavIds, overflow: overflowNavIds } = placeNavRows(
     sidebarNav.map((item) => ({ id: item.id, pinned: navRowPinned(item) })),
     (["audio", "images", "video"] as const).find(onPage) ?? null,
@@ -3830,19 +3864,29 @@ export function AppSidebar() {
     );
   }
 
-  async function deleteChatWithCleanup(
-    item: SidebarItem,
+  async function deleteChatsWithCleanup(
+    items: SidebarItem[],
     args: { deleteFiles?: boolean } = {},
   ) {
-    try {
-      await handleDeleteThread(item, args);
-      unpinChat(item.id);
-    } catch (err) {
+    const { error } = await eachChat(
+      items,
+      async (item) => {
+        await handleDeleteThread(item, args);
+        unpinChat(item.id);
+      },
+      1,
+    );
+    if (error) {
       toast.error(translate("shell.toast.failedToDeleteChat"), {
-        description: err instanceof Error ? err.message : undefined,
+        description: error.message,
       });
     }
   }
+
+  const deleteChatWithCleanup = (
+    item: SidebarItem,
+    args: { deleteFiles?: boolean } = {},
+  ) => deleteChatsWithCleanup([item], args);
 
   function showArchivedChatsToast() {
     const toastId = toast(
@@ -4204,11 +4248,9 @@ export function AppSidebar() {
     }
     if (target.kind === "chats") {
       clearSelection();
-      for (const item of target.items) {
-        await deleteChatWithCleanup(item, {
-          deleteFiles: shouldDeleteChatFiles,
-        });
-      }
+      await deleteChatsWithCleanup(target.items, {
+        deleteFiles: shouldDeleteChatFiles,
+      });
       return;
     }
     if (target.kind === "projects") {
@@ -6569,6 +6611,19 @@ export function AppSidebar() {
               active={false}
               onClick={() => openNewChat(null)}
             />
+            {isOwner ? (
+              <NavItem
+                icon={navRows.claw.icon}
+                label={navRows.claw.label}
+                badge={navRows.claw.badge}
+                active={navRows.claw.active}
+                tooltip={sidebarRowsLabelled ? navRows.claw.description : undefined}
+                alwaysTooltip={sidebarRowsLabelled}
+                testId="nav-row-claw"
+                onClick={navRows.claw.onClick}
+                onIntent={navRows.claw.onIntent}
+              />
+            ) : null}
             {/* Hidden when the header has a search button, except in the collapsed rail. */}
             <NavItem
               icon={Search01Icon}

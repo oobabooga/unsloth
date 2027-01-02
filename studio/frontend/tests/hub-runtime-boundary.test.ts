@@ -205,7 +205,7 @@ test("the Hub routes Run to its owning workflow without owning runtime actions",
   );
   assert.match(
     hubPage,
-    /to: `\/\$\{mediaPage\}`,[\s\S]*?mediaPage === "audio"[\s\S]*?audioPickSearch\(selectedModel\.hubRepoId,[\s\S]*?diffusionRouteSearch\(selectedModel\.hubRepoId, selection\)/,
+    /to: `\/\$\{mediaPage\}`,[\s\S]*?mediaPage === "audio"[\s\S]*?audioPickSearch\(selectedModel\.hubRepoId,[\s\S]*?diffusionRouteSearch\(selection\.repoId \?\? selectedModel\.hubRepoId, selection\)/,
   );
   assert.match(
     hubPage,
@@ -255,7 +255,7 @@ test("the Hub routes Run to its owning workflow without owning runtime actions",
   );
   assert.match(
     modelInspector,
-    /nonGgufRuntimeAvailable:\s*\(!chatOnlyMeasured \|\| mlxRunsHere\) &&\s*unslothSupport\.status !== "unsupported"/,
+    /nonGgufRuntimeAvailable:\s*\(!chatOnlyMeasured \|\| mlxRunsHere \|\| cpuRunsHere\) &&\s*unslothSupport\.status !== "unsupported"/,
   );
   assert.match(modelInspector, /const runEligible = isHubModelRunEligible\(/);
   assert.match(
@@ -268,7 +268,7 @@ test("the Hub routes Run to its owning workflow without owning runtime actions",
   );
   assert.match(
     modelInspector,
-    /<ModelStatusChips[\s\S]*?chatOnly=\{chatOnly && !mlxRunsHere\}/,
+    /<ModelStatusChips[\s\S]*?chatOnly=\{chatOnly && !mlxRunsHere && !\(loadsCpuCheckpoints && audioPage\)\}\s*runsOnCpu=\{cpuRunsHere\}/,
   );
   assert.doesNotMatch(
     HUB_RENDER_SOURCES,
@@ -327,7 +327,7 @@ test("the Run handoff opens configuration immediately and remains nonce-scoped",
   );
   assert.match(
     chatPage,
-    /const runSettingsOpen = active && modelConfigRequest === null && settingsOpen;[\s\S]*open=\{runSettingsOpen\}/,
+    /const runSettingsOpen =\s*active && modelConfigRequest === null && \(claw \? clawRunSettings : settingsOpen\);[\s\S]*open=\{runSettingsOpen\}/,
   );
   // On a first Chat mount the new composer's autofocus would dismiss the handed-off settings.
   const thread = readFileSync(

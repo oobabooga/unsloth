@@ -19,13 +19,17 @@ import {
 } from "@/features/native-intents";
 import { getAuthSessionEpoch } from "@/features/auth";
 import { rangeBetween } from "@/features/chat";
+import { ForeignFilesNote } from "@/features/hub";
 import { isMacPlatform, useSettingsDialogStore } from "@/features/settings";
 import { type TranslationKey, useT } from "@/i18n";
 import { createHaystackCache, haystackHasTerms, searchTerms } from "@/lib/search-match";
+import { nameFailures } from "@/lib/name-failures";
 import { cn } from "@/lib/utils";
 import { toast } from "@/lib/toast";
 import {
+  AiMagicIcon,
   Cancel01Icon,
+  FilmRoll01Icon,
   FlimSlateIcon,
   Download01Icon,
   ImageIcon,
@@ -67,6 +71,7 @@ import { CardSelectionProvider } from "./components/card-selection";
 import { removeExamples } from "@/features/create/example-marks";
 import { LibraryExamples, exampleSelectKey, useLibraryExamples } from "@/features/create/library-examples";
 import { FolderGrid, ItemCard, Masonry, cardRatio } from "./components/library-cards";
+import { canJoin, joinItems } from "@/features/video/join-clips";
 import { ConfirmDestructiveDialog } from "@/components/confirm-destructive-dialog";
 import { NameDialog } from "./components/library-dialogs";
 import { LibraryList } from "./components/library-list";
@@ -78,6 +83,7 @@ import {
   type NewAction,
 } from "./components/library-toolbar";
 import { audioWorkflowOptions } from "./audio-items";
+import { currentDay } from "./format";
 import { EMPTY_FILTERS, type LibraryFilters, filtersActive, matchesFilters } from "./filters";
 import { LIBRARY_TABS, type LibrarySearch, type LibraryTab } from "./search";
 import { searchNames, shownName } from "./shown-name";
@@ -89,6 +95,7 @@ import {
   includedBySettings,
   nextSort,
   sortParam,
+  tabVisibility,
   useLibrarySettingsStore,
   useLibraryViewStore,
   useLibraryVisitStore,
@@ -104,6 +111,7 @@ const TAB_LABELS: Record<LibraryTab, TranslationKey> = {
   models: "library.tabs.models",
   all: "library.tabs.all",
   chats: "library.tabs.chats",
+  agent: "shell.navigation.claw",
 };
 
 type EmptyCopy = [icon: typeof Folder01Icon, title: TranslationKey, description: TranslationKey];
@@ -111,6 +119,7 @@ const EMPTY_COPY: Record<LibraryTab, EmptyCopy> = {
   suggested: [Upload01Icon, "library.empty.suggestedTitle", "library.empty.suggestedDescription"],
   favorites: [StarPointedIcon, "library.empty.favoritesTitle", "library.empty.favoritesDescription"],
   folders: [FolderClosedIcon, "library.empty.foldersTitle", "library.empty.foldersDescription"],
+  agent: [AiMagicIcon, "library.empty.agentTitle", "library.empty.agentDescription"],
   images: [ImageIcon, "library.empty.imagesTitle", "library.empty.imagesDescription"],
   videos: [FlimSlateIcon, "library.empty.videosTitle", "library.empty.videosDescription"],
   audio: [AiSpeechIcon, "library.empty.audioTitle", "library.empty.audioDescription"],
@@ -124,9 +133,11 @@ const EMPTY_LINKS = {
   videos: ["/video", "library.empty.generateVideo"],
   audio: ["/audio", "library.empty.generateAudio"],
   models: ["/studio", "library.empty.trainModel"],
+  agent: ["/agent", "library.preview.viewInAgent"],
 } as const;
 
 const KIND_TABS: Partial<Record<LibraryTab, (item: LibraryItem) => boolean>> = {
+  agent: (item) => Boolean(item.agent),
   images: (item) => fileKind(item) === "image",
   videos: (item) => fileKind(item) === "video",
   audio: (item) => fileKind(item) === "audio",
@@ -250,7 +261,7 @@ function LibraryView({
     useLibraryStore();
   const settings = useLibrarySettingsStore();
   const items = useMemo(
-    () => allItems.filter((item) => includedBySettings(item.id, settings, Boolean(item.threadId || item.projectId))),
+    () => allItems.filter((item) => item.agent || includedBySettings(item.id, settings, Boolean(item.threadId || item.projectId))),
     [allItems, settings],
   );
   const view = useLibraryViewStore((s) => s.view);
@@ -275,7 +286,7 @@ function LibraryView({
   const loaded = status === "ready";
   // "auto" tabs count as shown until the listing lands, so the start tab is not swapped mid-load.
   const tabVisible = (entry: LibraryTab) => {
-    const visibility = settings.tabs[entry] ?? "always";
+    const visibility = tabVisibility(settings, entry);
     if (visibility === "hidden" || (entry === "models" && !settings.showFineTunes)) return false;
     return visibility === "always" || !loaded || items.some(KIND_TABS[entry] ?? (() => true));
   };
@@ -357,7 +368,8 @@ function LibraryView({
   const favoriteChats = useFavoriteChatMatches(query, tab === "favorites" && !folderId);
 
   const kindFilter = folderId ? undefined : KIND_TABS[tab];
-  const filterMode = folderId || tab === "folders" ? "none" : kindFilter ? "source" : "all";
+  const oneType = Boolean(kindFilter) && tab !== "agent";
+  const filterMode = folderId || tab === "folders" ? "none" : oneType ? "source" : "all";
   const filters = filterMode === "none" ? EMPTY_FILTERS : chosenFilters;
   const workflowOptions = useMemo(
     () => (tab === "audio" && !folderId ? audioWorkflowOptions(items) : []),
@@ -377,7 +389,7 @@ function LibraryView({
     else if (kindFilter) pool = pool.filter(kindFilter);
     else if (tab === "folders") pool = [];
     pool = pool.filter(
-      (item) => nameMatches(item, terms) && matchesFilters(item, filters, !kindFilter),
+      (item) => nameMatches(item, terms) && matchesFilters(item, filters, !oneType),
     );
     if (tab === "suggested" && !folderId) {
       const activity = (item: LibraryItem) => activityBeforeVisit(item, openedBefore);
@@ -386,7 +398,7 @@ function LibraryView({
       if (sort.key === "modified") return sort.desc ? pool : pool.reverse();
     }
     return [...pool].sort(compareBySort(sort, shownName));
-  }, [items, folderId, tab, terms, searching, filters, kindFilter, settings.suggestedLimit, sort, openedBefore]);
+  }, [items, folderId, tab, terms, searching, filters, kindFilter, oneType, settings.suggestedLimit, sort, openedBefore]);
 
   const visibleFolders = useMemo(() => {
     const showsFolders = folderId || tab === "folders" || tab === "all";
@@ -489,7 +501,7 @@ function LibraryView({
   const fail = (message: string) => (err: unknown) =>
     toast.error(message, { description: errorMessage(err) });
 
-  const filesInFolder = (id: string) => {
+  const filesInFolder = useCallback((id: string) => {
     const inside = new Set([id]);
     for (let grew = true; grew; ) {
       grew = false;
@@ -503,12 +515,31 @@ function LibraryView({
     return items.filter(
       (item) => item.folderId !== null && inside.has(item.folderId) && isFileItem(item),
     );
-  };
+  }, [folders, items]);
 
   const chatAbout = (item: LibraryItem) =>
     void (item.model ? chatWithModel(navigate, item) : chatAboutItems(navigate, [item]));
 
+  const failureOf = (
+    targets: readonly LibraryTarget[],
+    results: readonly PromiseSettledResult<void>[],
+    epoch: number,
+  ): unknown => {
+    const failures = results.flatMap((result, i) => {
+      if (result.status === "fulfilled") return [];
+      const target = targets[i]!;
+      const name = target.kind === "item" ? shownName(target.item) : target.folder.name;
+      return [{ name, reason: result.reason }];
+    });
+    return targets.length === 1 || getAuthSessionEpoch() !== epoch
+      ? failures.at(-1)?.reason
+      : failures.length > 0
+        ? nameFailures(failures)
+        : undefined;
+  };
+
   const moveAll = async (targets: LibraryTarget[], destination: string | null) => {
+    const epoch = getAuthSessionEpoch();
     const folder = destination
       ? (folderById.get(destination)?.name ?? t("library.toast.folderFallback"))
       : null;
@@ -532,8 +563,8 @@ function LibraryView({
           : patchFolder(target.folder.id, { parentId: destination }),
       ),
     );
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed) fail(t("library.toast.moveFailed"))(failed.reason);
+    const failed = failureOf(roots, results, epoch);
+    if (failed) fail(t("library.toast.moveFailed"))(failed);
     else if (folder === null) toast.success(t("library.toast.movedToLibrary"));
     else toast.success(t("library.toast.movedToFolder", { folder }));
   };
@@ -665,6 +696,7 @@ function LibraryView({
   };
 
   async function confirmDelete(targets: LibraryTarget[]) {
+    const epoch = getAuthSessionEpoch();
     setPendingDelete(null);
     setSelection(new Set());
     if (targets.some((t) => t.kind === "item" && t.item.id === search.item)) closePreview();
@@ -677,8 +709,8 @@ function LibraryView({
           : removeFolder(target.folder.id),
       ),
     );
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed) fail(t("library.toast.deleteFailed"))(failed.reason);
+    const failed = failureOf(targets, results, epoch);
+    if (failed) fail(t("library.toast.deleteFailed"))(failed);
     if (folderId && targets.some((t) => t.kind === "folder" && t.folder.id === folderId)) {
       go({ folder: currentFolder?.parentId ?? undefined, show: "folders" }, true);
     }
@@ -759,14 +791,28 @@ function LibraryView({
     return () => window.removeEventListener("keydown", onKey);
   }, [showsChats, selecting, orderedKeys, setSelection]);
 
-  const selectedTargets = (): LibraryTarget[] => {
+  const selectedTargets = useMemo(() => {
     const out: LibraryTarget[] = [];
+    if (selection.size === 0) {
+      return out;
+    }
     for (const folder of visibleFolders)
       if (selection.has(`folder:${folder.id}`)) out.push({ kind: "folder", folder });
     for (const item of visibleItems)
       if (selection.has(`item:${item.id}`)) out.push({ kind: "item", item });
     return out;
-  };
+  }, [selection, visibleFolders, visibleItems]);
+  const selectedFiles = useMemo(() => {
+    const out = new Map<string, LibraryItem>();
+    for (const target of selectedTargets) {
+      const files =
+        target.kind === "item"
+          ? [target.item].filter(isFileItem)
+          : filesInFolder(target.folder.id);
+      for (const file of files) out.set(file.id, file);
+    }
+    return [...out.values()];
+  }, [selectedTargets, filesInFolder]);
 
   const bulkDestinations = () =>
     folders.filter((folder) => {
@@ -816,6 +862,31 @@ function LibraryView({
   );
 
 
+  const day = currentDay();
+  const pictureGrid = tab === "images" && !folderId;
+  const itemsGrid = useMemo(
+    () =>
+      visibleItems.length > 0 && (
+        <Masonry
+          items={visibleItems}
+          getKey={(item) => item.id}
+          render={(item, index) => <ItemCard item={item} order={index} day={day} />}
+          ratio={cardRatio}
+          pictures={pictureGrid}
+        />
+      ),
+    [visibleItems, pictureGrid, day],
+  );
+  const favoriteCards = useMemo(
+    () =>
+      visibleItems.map((item, index) => ({
+        key: item.id,
+        node: <ItemCard item={item} order={index} day={day} />,
+        file: item,
+      })),
+    [visibleItems, day],
+  );
+
   const uploadButton = (
     <Button variant="muted" className="rounded-full" onClick={() => fileInput.current?.click()}>
       {t("library.empty.uploadFiles")}
@@ -823,15 +894,6 @@ function LibraryView({
   );
 
   function renderCards() {
-    const itemsGrid = visibleItems.length > 0 && (
-      <Masonry
-        items={visibleItems}
-        getKey={(item) => item.id}
-        render={(item, index) => <ItemCard item={item} order={index} />}
-        ratio={cardRatio}
-        pictures={tab === "images" && !folderId}
-      />
-    );
     if (folderId || tab === "all") {
       const sectioned = !folderId;
       return (
@@ -928,15 +990,11 @@ function LibraryView({
                   <Masonry
                     items={[
                       ...entries.cards,
-                      ...visibleItems.map((item, index) => ({
-                        key: item.id,
-                        node: <ItemCard item={item} order={index} />,
-                        ratio: cardRatio(item),
-                      })),
+                      ...favoriteCards,
                     ]}
                     getKey={(entry) => entry.key}
                     render={(entry) => entry.node}
-                    ratio={(entry) => ("ratio" in entry ? entry.ratio : 1)}
+                    ratio={(entry) => ("file" in entry ? cardRatio(entry.file) : 1)}
                   />
                 </CardSelectionProvider>
               </div>
@@ -1042,40 +1100,32 @@ function LibraryView({
         };
 
   const selectedCount = selection.size;
-  const selectedFiles = () => {
-    const out = new Map<string, LibraryItem>();
-    for (const target of selectedTargets()) {
-      const files =
-        target.kind === "item"
-          ? [target.item].filter(isFileItem)
-          : filesInFolder(target.folder.id);
-      for (const file of files) out.set(file.id, file);
-    }
-    return [...out.values()];
-  };
   const selectedModel = () => {
-    const targets = selectedTargets();
-    const only = targets.length === 1 ? targets[0] : undefined;
+    const only = selectedTargets.length === 1 ? selectedTargets[0] : undefined;
     return only?.kind === "item" && isModelItem(only.item) ? only.item : null;
   };
   const bulkChat = () => {
     const model = selectedModel();
     if (model) chatAbout(model);
-    else void chatAboutItems(navigate, selectedFiles());
+    else void chatAboutItems(navigate, [...selectedFiles, ...selectedExamples]);
     setSelection(new Set());
   };
   const selectedExamples = examples.filter(({ id }) => selection.has(exampleSelectKey(id)));
+  const bulkJoin = () => {
+    joinItems(selectedFiles);
+    setSelection(new Set());
+  };
   const bulkDownload = () => {
-    const files = selectedFiles();
+    const files = selectedFiles;
     setSelection(new Set());
     void downloadLibraryItems(files, selectedExamples);
   };
   const bulkMove = (destination: string | null) => {
-    void moveAll(selectedTargets(), destination);
+    void moveAll(selectedTargets, destination);
     setSelection(new Set());
   };
   const deletableSelection = () =>
-    selectedTargets().filter((t) => t.kind === "folder" || isDeletable(t.item));
+    selectedTargets.filter((t) => t.kind === "folder" || isDeletable(t.item));
   const deleteText = pendingDelete ? deleteCopy(pendingDelete) : null;
 
   const headerTabs = {
@@ -1182,7 +1232,9 @@ function LibraryView({
             </span>
             <button
               type="button"
-              disabled={selectedModel() === null && selectedFiles().length === 0}
+              disabled={selectedModel() !== null
+                ? selectedExamples.length > 0
+                : selectedFiles.length === 0 && selectedExamples.length === 0}
               onClick={bulkChat}
               className={cn(BAR_PILL, "bg-action text-background transition-opacity hover:opacity-85")}
             >
@@ -1191,7 +1243,7 @@ function LibraryView({
             </button>
             <button
               type="button"
-              disabled={selectedFiles().length === 0 && selectedExamples.length === 0}
+              disabled={selectedFiles.length === 0 && selectedExamples.length === 0}
               onClick={bulkDownload}
               className={cn(
                 BAR_PILL,
@@ -1201,6 +1253,16 @@ function LibraryView({
               <HugeiconsIcon icon={Download01Icon} strokeWidth={1.75} className="size-4" />
               {t("library.menu.download")}
             </button>
+            {selectedExamples.length === 0 && canJoin(selectedFiles) && (
+              <button
+                type="button"
+                onClick={bulkJoin}
+                className={cn(BAR_PILL, "btn-fill transition-colors")}
+              >
+                <HugeiconsIcon icon={FilmRoll01Icon} strokeWidth={1.75} className="size-4" />
+                {t("library.selection.joinClips")}
+              </button>
+            )}
             <button
               type="button"
               disabled={deletableSelection().length === 0 && selectedExamples.length === 0}
@@ -1230,7 +1292,7 @@ function LibraryView({
               </DropdownMenuTrigger>
               <DropdownMenuContent align="center" side="top" className="library-menu w-48">
                 <DropdownMenuSub>
-                  <DropdownMenuSubTrigger className="gap-2.5" disabled={selectedTargets().length === 0}>
+                  <DropdownMenuSubTrigger className="gap-2.5" disabled={selectedTargets.length === 0}>
                     <HugeiconsIcon icon={FolderExportIcon} strokeWidth={1.75} className="size-icon" />
                     {t("library.selection.move")}
                   </DropdownMenuSubTrigger>
@@ -1270,7 +1332,14 @@ function LibraryView({
       <ConfirmDestructiveDialog
         open={pendingDelete !== null}
         title={deleteText?.title ?? ""}
-        description={deleteText?.description ?? ""}
+        description={
+          <>
+            {deleteText?.description}
+            {pendingDelete?.length === 1 && pendingDelete[0]?.kind === "item" && (
+              <ForeignFilesNote path={pendingDelete[0].item.model?.path} />
+            )}
+          </>
+        }
         confirmLabel={t("common.delete")}
         onConfirm={() => pendingDelete && void confirmDelete(pendingDelete)}
         onOpenChange={(open) => !open && setPendingDelete(null)}

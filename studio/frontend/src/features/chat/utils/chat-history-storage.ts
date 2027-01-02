@@ -29,6 +29,7 @@ import {
   type ChatThreadWritePatch,
   type PatchedThreadRecord,
   updateChatThread,
+  type ChatMessagesView,
 } from "../api/chat-api";
 import { DEXIE_DB_NAME, db } from "../db";
 import type {
@@ -791,8 +792,9 @@ function inheritedMessageIds(
 
 export async function listStoredChatMessages(
   threadId: string,
+  options: { view?: ChatMessagesView } = {},
 ): Promise<MessageRecord[]> {
-  return (await readStoredChatMessages(threadId)).messages;
+  return (await readStoredChatMessages(threadId, options)).messages;
 }
 
 type StoredChatMessagesRead = {
@@ -805,6 +807,7 @@ type StoredChatMessagesRead = {
 
 export async function readStoredChatMessages(
   threadId: string,
+  options: { view?: ChatMessagesView } = {},
 ): Promise<StoredChatMessagesRead> {
   if (isThreadIncognito(threadId)) return { messages: [], fromBackend: false };
   if (isChatThreadDeleted(threadId)) return { messages: [], fromBackend: false };
@@ -818,6 +821,7 @@ export async function readStoredChatMessages(
   const [backendThread, backendMessages] = await Promise.all([
     getChatThread(threadId, { share: true }).catch(() => undefined),
     listChatMessages(threadId, {
+      ...options,
       onRevision: (value, origin) => {
         revision = value;
         source = origin;
@@ -841,7 +845,8 @@ export async function readStoredChatMessages(
         !isLegacyChatImportDone() ||
         (backendMessages.length === 0 && legacyMessages.length > 0),
     });
-    if (legacyMessages.length > 0 && merged.shouldSync) {
+    // A display read may hold previews, never written back.
+    if (legacyMessages.length > 0 && merged.shouldSync && !options.view) {
       const messages = await syncChatMessages(threadId, merged.messages, {
         pruneMissing: false,
       }).catch(() => merged.messages);
@@ -1068,6 +1073,7 @@ export async function deleteStoredChatProject(
 export async function moveStoredChatItemToProject(
   item: { type: "single" | "compare"; id: string },
   projectId: string | null,
+  options: { ifDeleted?: string } = {},
 ): Promise<MovedFiles[]> {
   const threads: Pick<ThreadRecord, "id" | "projectId">[] =
     item.type === "single"
@@ -1078,7 +1084,7 @@ export async function moveStoredChatItemToProject(
   const done: typeof threads = [];
   for (const thread of threads) {
     try {
-      const files = (await updateStoredChatThread(thread.id, { projectId }))?.movedFiles;
+      const files = (await updateStoredChatThread(thread.id, { projectId }, options))?.movedFiles;
       if (files) moved.push(files);
       done.push(thread);
     } catch (error) {
@@ -1230,7 +1236,7 @@ export async function saveStoredChatThread(
 export async function updateStoredChatThread(
   threadId: string,
   patch: ChatThreadWritePatch,
-  options: { notify?: boolean; signal?: AbortSignal } = {},
+  options: { notify?: boolean; signal?: AbortSignal; ifDeleted?: string } = {},
 ): Promise<PatchedThreadRecord | undefined> {
   if (isThreadIncognito(threadId)) return undefined;
   // Bound like the next write, or the settings write chain can hang.
@@ -1238,7 +1244,10 @@ export async function updateStoredChatThread(
     bounded: true,
     signal: options.signal,
   });
-  if (!thread) return undefined;
+  if (!thread) {
+    if (!options.ifDeleted) return undefined;
+    throw new ChatThreadDeletedError(options.ifDeleted);
+  }
   return updateChatThread(threadId, patch, options);
 }
 
@@ -1276,6 +1285,8 @@ export async function listStoredChatMessagesMany(
   return out;
 }
 
+const SURVIVOR_READS = 12;
+
 export async function deleteStoredChatThreads(
   idsToDelete: string[],
   args: { deleteFiles?: boolean; archivedOnly?: boolean } = {},
@@ -1290,16 +1301,19 @@ export async function deleteStoredChatThreads(
   } catch (error) {
     if (ids.length === 0 || isChatNotArchived(error)) throw error;
     // An aborted response doesn't prove failure; confirm rows survived.
-    const survived = await Promise.all(
-      ids.map((id) =>
-        getChatThread(id, { bounded: true }).then(
-          (thread) => thread !== null,
-          () => true,
+    // A few at a time: a browser drops requests past about a thousand. One survivor is enough.
+    for (let at = 0; at < ids.length; at += SURVIVOR_READS) {
+      const survived = await Promise.all(
+        ids.slice(at, at + SURVIVOR_READS).map((id) =>
+          getChatThread(id, { bounded: true }).then(
+            (thread) => thread !== null,
+            () => true,
+          ),
         ),
-      ),
-    );
-    if (survived.some(Boolean)) {
-      throw error;
+      );
+      if (survived.some(Boolean)) {
+        throw error;
+      }
     }
   }
   for (const id of ids) {

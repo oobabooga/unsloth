@@ -71,6 +71,15 @@ import {
   runBoundedVariantsRequest,
 } from "./gguf-variants-request";
 import { assertCompletedPaddedBody } from "./padded-response";
+import {
+  type DeltaAnswer,
+  type DeltaSnapshot,
+  deltaSnapshot,
+  forgetDelta,
+  knownDigests,
+  mergeDelta,
+  rememberDelta,
+} from "./message-delta-cache";
 import { copyChatEditedSamplingKeys } from "../utils/chat-edited-sampling-keys";
 import {
   type LengthStopCause,
@@ -470,6 +479,8 @@ function isApiMonitorEntry(
   return typeof entry?.id === "string" && typeof entry.endpoint === "string";
 }
 
+let heldEntries: { token: string; entries: ApiMonitorEntry[] } | null = null;
+
 // Reject truncated 2xx here: callers merge in a React state updater, where a throw replaces the page.
 export async function getApiMonitor(
   windowSeconds?: number,
@@ -478,13 +489,29 @@ export async function getApiMonitor(
   const params = new URLSearchParams();
   if (windowSeconds) params.set("window_seconds", String(windowSeconds));
   if (since != null) params.set("since", String(since));
-  const response = await authFetch(
-    `/api/inference/monitor${params.size ? `?${params}` : ""}`,
-  );
-  const snapshot = await parseJsonOrThrow<ApiMonitorResponse | null>(response);
-  if (!Array.isArray(snapshot?.entries) || !snapshot.entries.every(isApiMonitorEntry)) {
+  // The token names the content, so an answer to another account or an older poll never matches.
+  const held = heldEntries;
+  params.set("known", held?.token ?? "");
+  const response = await authFetch(`/api/inference/monitor?${params}`);
+  const answer = await parseJsonOrThrow<
+    | (ApiMonitorResponse & {
+        // biome-ignore lint/style/useNamingConvention: API schema
+        entries_token?: string;
+        // biome-ignore lint/style/useNamingConvention: API schema
+        entries_unchanged?: boolean;
+      })
+    | null
+  >(response);
+  if (!Array.isArray(answer?.entries) || !answer.entries.every(isApiMonitorEntry)) {
     throw new Error("Invalid API monitor response");
   }
+  const {
+    entries_token: token,
+    entries_unchanged: unchanged,
+    ...snapshot
+  } = answer;
+  if (unchanged && held) return { ...snapshot, entries: held.entries };
+  if (token) heldEntries = { token, entries: snapshot.entries };
   return snapshot;
 }
 
@@ -784,6 +811,7 @@ export interface CachedGgufRepo {
   repo_id: string;
   load_id?: string | null;
   size_bytes: number;
+  total_size_bytes?: number | null;
   cache_path: string;
   last_modified?: number;
   has_vision?: boolean;
@@ -866,7 +894,7 @@ export async function getDatasetDownloadProgress(
   return parseJsonOrThrow(response);
 }
 
-export type ModelLoadPhase = "fit" | "mmap" | "ready" | null;
+export type ModelLoadPhase = "fit" | "mmap" | "check" | "ready" | null;
 
 export interface LoadProgressResponse {
   phase: ModelLoadPhase | "starting" | "downloading" | "loading_weights" | "warming_up";
@@ -942,6 +970,7 @@ export interface CachedModelRepo {
   repo_id: string;
   load_id?: string | null;
   size_bytes: number;
+  total_size_bytes?: number | null;
   model_format?: string | null;
   opaque?: boolean;
   last_modified?: number;
@@ -1867,6 +1896,18 @@ export function confirmedChatMessageIds(threadId: string): Set<string> {
   return new Set(confirmedMessageIdsByThread.get(threadId));
 }
 
+export type ChatMessagesView = "display";
+
+type OnChatRevision = (revision: number, source: string) => void;
+
+function reportChatRevision(response: Response, onRevision?: OnChatRevision): void {
+  const revision = response.headers?.get(CHAT_REVISION_HEADER);
+  const source = response.headers?.get(CHAT_SOURCE_HEADER);
+  if (source && revision && Number.isSafeInteger(Number(revision))) {
+    onRevision?.(Number(revision), source);
+  }
+}
+
 // WebKit takes seconds to receive one very large answer, and the page stands still meanwhile.
 const MESSAGES_PAGE_BYTES = 4_000_000;
 
@@ -2009,13 +2050,73 @@ async function readMessages(threadId: string): Promise<MessagesRead> {
 
 export async function listChatMessages(
   threadId: string,
-  options: { onRevision?: (revision: number, source: string) => void } = {},
+  options: { view?: ChatMessagesView; onRevision?: OnChatRevision } = {},
 ): Promise<MessageRecord[]> {
+  if (options.view) {
+    const rows = await readChatMessagesDelta(threadId, options.view, options.onRevision);
+    if (rows) {
+      confirmChatMessages(threadId, rows);
+      return rows;
+    }
+  }
   const { messages, at } = await readMessages(threadId);
   confirmChatMessages(threadId, messages);
   if (at) options.onRevision?.(at.revision, at.source);
   // Callers reorder the list and set fields on its records.
   return messages.map((message) => ({ ...message }));
+}
+
+async function readChatMessagesDelta(
+  threadId: string,
+  view: ChatMessagesView,
+  onRevision?: OnChatRevision,
+): Promise<MessageRecord[] | null> {
+  const epoch = getAuthSessionEpoch();
+  for (const snapshot of [
+    deltaSnapshot<MessageRecord>(threadId, view, epoch),
+    new Map() as DeltaSnapshot<MessageRecord>,
+  ]) {
+    const response = await authFetch(
+      `/api/chat/threads/${encodeURIComponent(threadId)}/messages:delta`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ view, known: knownDigests(snapshot) }),
+      },
+    );
+    if (response.status === 404 || response.status === 405) {
+      forgetDelta(threadId);
+      return null;
+    }
+    const text = await response.text();
+    if (!response.ok) {
+      await parseJsonOrThrow(new Response(text, { status: response.status }));
+    }
+    const answer = JSON.parse(text) as DeltaAnswer<MessageRecord>;
+    const merged = mergeDelta(snapshot, answer, text.length);
+    if (!merged) continue;
+    reportChatRevision(response, onRevision);
+    if (getAuthSessionEpoch() !== epoch) return merged.rows;
+    return rememberDelta(threadId, view, epoch, merged.kept, merged.chars)
+      ? structuredClone(merged.rows)
+      : merged.rows;
+  }
+  forgetDelta(threadId);
+  return null;
+}
+
+export async function getChatToolResult(
+  threadId: string,
+  messageId: string,
+  toolCallId: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const response = await authFetch(
+    `/api/chat/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(messageId)}/tool-results/${encodeURIComponent(toolCallId)}`,
+    signal ? { signal } : undefined,
+  );
+  const data = await parseJsonOrThrow<{ result: unknown }>(response);
+  return data.result;
 }
 
 type MessagesBatch = {
@@ -2432,6 +2533,7 @@ export interface BrowseFoldersResponse {
   entries: BrowseEntry[];
   suggestions: string[];
   places?: BrowsePlace[];
+  files?: { name: string; size_bytes: number }[];
   truncated?: boolean;
   model_files_here?: number;
 }
@@ -2458,11 +2560,13 @@ export async function browseFolders(
   showHidden = false,
   signal?: AbortSignal,
   modelHints = true,
+  files: readonly string[] = [],
 ): Promise<BrowseFoldersResponse> {
   const params = new URLSearchParams();
   if (path !== undefined && path !== null) params.set("path", path);
   if (showHidden) params.set("show_hidden", "true");
   if (!modelHints) params.set("model_hints", "false");
+  if (files.length > 0) params.set("files", files.join(","));
   const qs = params.toString();
   const response = await authFetch(
     `/api/models/browse-folders${qs ? `?${qs}` : ""}`,

@@ -56,6 +56,7 @@ const {
       windowEvidenceCount: () => null,
     },
     "./gguf-variants-request": {},
+    "./message-delta-cache": {},
     "./padded-response": { assertCompletedPaddedBody: () => {} },
     "../utils/chat-edited-sampling-keys": { copyChatEditedSamplingKeys: () => {} },
     "@/features/hf-auth": { prepareHfTokenForUse: async () => undefined },
@@ -367,6 +368,34 @@ test("a broken monitor poll rejects before the overlay merges it, then polling r
   const empty = { ...valid, entries: [] };
   nextResponse = () => Response.json(empty);
   assert.deepEqual(await getApiMonitor(), empty);
+});
+
+test("entries the server calls unchanged come from the last answer", async () => {
+  const entries = [{ id: "a", endpoint: "/v1/chat" }];
+  const rest = { status: "ready", active_requests: 0 };
+  nextResponse = () =>
+    Response.json({ ...rest, entries, entries_token: "t1", entries_unchanged: false });
+  assert.deepEqual(await getApiMonitor(), { ...rest, entries });
+
+  nextResponse = () =>
+    Response.json({ ...rest, status: "idle", entries: [], entries_token: "t1", entries_unchanged: true });
+  const second = await getApiMonitor(60, 5);
+  assert.deepEqual(second, { ...rest, status: "idle", entries });
+  assert.equal(fetched.at(-1)?.url, "/api/inference/monitor?window_seconds=60&since=5&known=t1");
+
+  const answers: ((body: object) => void)[] = [];
+  nextResponse = () =>
+    new Promise((resolve) => answers.push((body) => resolve(Response.json(body))));
+  const early = getApiMonitor();
+  const late = getApiMonitor();
+  const other = [{ id: "b", endpoint: "/v1/chat" }];
+  answers[1]({ ...rest, entries: other, entries_token: "t2", entries_unchanged: false });
+  assert.deepEqual((await late).entries, other);
+  answers[0]({ ...rest, entries: [], entries_token: "t1", entries_unchanged: true });
+  assert.deepEqual((await early).entries, entries);
+
+  nextResponse = () => Response.json({ ...rest, entries: [] });
+  assert.deepEqual((await getApiMonitor()).entries, []);
 });
 
 test("a broken monitor detail read rejects before the page caches it", async () => {

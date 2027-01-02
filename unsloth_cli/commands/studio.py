@@ -2349,24 +2349,27 @@ def _consume_legacy_short_aliases(
     return value, out
 
 
-class _LlamaPassthroughCommand(TyperCommand):
+def _pass_unknown_short_opts(parser):
     """Pass unknown short tokens to llama-server whole; Click would split `-dev` into `-de` plus our -v."""
+    match_short = getattr(parser, "_match_short_opt", None)
+    short_opts = getattr(parser, "_short_opt", None)
+    if match_short is None or short_opts is None:
+        return parser
 
+    def _match_short_opt(arg, state):
+        if len(arg) > 2 and arg[:2] not in short_opts:
+            state.largs.append(arg)
+            return
+        match_short(arg, state)
+
+    parser._match_short_opt = _match_short_opt
+    return parser
+
+
+class _LlamaPassthroughCommand(TyperCommand):
     def make_parser(self, ctx):
         parser = super().make_parser(ctx)
-        match_short = getattr(parser, "_match_short_opt", None)
-        short_opts = getattr(parser, "_short_opt", None)
-        if match_short is None or short_opts is None or not ctx.ignore_unknown_options:
-            return parser
-
-        def _match_short_opt(arg, state):
-            if len(arg) > 2 and arg[:2] not in short_opts:
-                state.largs.append(arg)
-                return
-            match_short(arg, state)
-
-        parser._match_short_opt = _match_short_opt
-        return parser
+        return _pass_unknown_short_opts(parser) if ctx.ignore_unknown_options else parser
 
 
 _RUN_PANEL_MODEL = "Model"
@@ -2438,7 +2441,8 @@ def run(
         help = (
             "GPU memory strategy for GGUF models. Auto lets Unsloth select GPUs "
             "and cap context to fit VRAM. Manual with default layers and context "
-            "delegates placement and sizing to llama.cpp --fit."
+            "delegates placement and sizing to llama.cpp --fit, which uses every GPU; "
+            "one GPU is planned as auto."
         ),
     ),
     speculative_type: Optional[SpeculativeType] = typer.Option(

@@ -1595,6 +1595,44 @@ def test_an_mcp_app_result_keeps_its_widget_out_of_the_replayed_text():
     assert scheduler_module._tool_result("mcp__docs__find", "plain") == "plain"
 
 
+def test_a_task_saves_images_and_files_as_chat_does_and_the_agent_as_returned():
+    image = {"data": "aGk=", "mimeType": "image/png"}
+    viewed = "cat.png\n__MCP_IMAGES__:" + json.dumps([image])
+    plotted = 'ok\n__FILES__:[{"name": "p.png", "size": 7}]\n__IMAGES__:["p.png"]'
+    events = []
+    for call_id, name, result in (("a", "view_image", viewed), ("b", "python", plotted)):
+        call = {"tool_call_id": call_id, "tool_name": name}
+        events += [{"type": "tool_start", **call}, {"type": "tool_end", **call, "result": result}]
+
+    def saved(steps):
+        for event in events:
+            steps._tool_event(event)
+        return [part["result"] for part in steps.parts]
+
+    assert saved(scheduler_module._ToolSteps(card_session = "chat-1")) == [
+        {"text": "cat.png", "images": [image]},
+        {
+            "text": "ok",
+            "images": ["p.png"],
+            "sessionId": "chat-1",
+            "files": [{"name": "p.png", "size": 7}],
+        },
+    ]
+    assert saved(scheduler_module._ToolSteps()) == [viewed, plotted]
+
+
+@pytest.mark.parametrize("tool_name", ["computer", "view_image"])
+def test_scheduled_image_tools_unpack_mcp_images_envelope(tool_name):
+    raw = (
+        'Screenshot captured (1280x720)\n__MCP_IMAGES__:[{"data": "aGk=", "mimeType": "image/png"}]'
+    )
+    assert scheduler_module._tool_result(tool_name, raw, "chat-1") == {
+        "text": "Screenshot captured (1280x720)",
+        "images": [{"data": "aGk=", "mimeType": "image/png"}],
+    }
+    assert scheduler_module._tool_result(tool_name, "plain", "chat-1") == "plain"
+
+
 @pytest.mark.parametrize("source", ["schedule", "manual"])
 def test_a_run_can_call_only_its_selected_stdio_mcp_server(monkeypatch, source):
     from core.inference import mcp_client, tools
@@ -2829,6 +2867,34 @@ def test_a_connection_task_names_its_level_and_a_local_one_resolves_it():
     ) == {"reasoning_effort": "medium"}
 
 
+@pytest.mark.parametrize(
+    "enabled, effort, level",
+    [
+        (True, "lowest", "medium"),
+        (True, "highest", "max"),
+        (True, "off", "none"),
+        (False, "highest", "high"),
+    ],
+)
+def test_a_connection_task_uses_the_levels_set_on_the_connection(
+    monkeypatch, enabled, effort, level
+):
+    from storage import providers_db
+
+    own = {"max": "m", "medium": "n", "xhigh": "o"}
+    config = {
+        "id": "conn-1",
+        "is_enabled": 1,
+        "display_name": "C",
+        "provider_type": "custom",
+        "reasoning_config": {"enabled": enabled, "style": "reasoning", "effort_levels": own},
+    }
+    monkeypatch.setattr(providers_db, "get_provider", lambda provider_id: config)
+    producer = FakeProducer(completion("Fine."))
+    generate(monkeypatch, producer, make_task(model = "external::conn-1::m", reasoningEffort = effort))
+    assert producer.payload.reasoning_effort == level
+
+
 def test_a_chosen_model_that_is_not_loaded_fails_rather_than_switching(monkeypatch):
     from utils import openai_auto_switch_settings
 
@@ -2848,6 +2914,25 @@ def test_a_chosen_model_that_is_not_loaded_fails_rather_than_switching(monkeypat
     producer = LoadsItsModel(monkeypatch, completion("Dawn light."))
     generate(monkeypatch, producer, make_task(model = "unsloth/Qwen3-1.7B-GGUF"))
     assert producer.payload.model == "unsloth/Qwen3-1.7B-GGUF"
+
+
+def test_a_chosen_model_that_idle_unload_freed_still_answers(monkeypatch):
+    from utils import openai_auto_switch_settings
+
+    model = "unsloth/Qwen3-1.7B-GGUF"
+    monkeypatch.setattr(inference_routes, "_loaded_satisfies", lambda model: False)
+    monkeypatch.setattr(inference_routes, "_loaded_identity_satisfies", lambda model: False)
+    monkeypatch.setattr(inference_routes, "_loaded_slot_ident", lambda: None)
+    monkeypatch.setattr(llama_keepwarm, "_last_unloaded_model", ("/cache/snap/q", "Q4_K_M", model))
+    for name, value in (
+        ("get_openai_auto_switch_enabled", False),
+        ("idle_unload_is_configured", True),
+    ):
+        monkeypatch.setattr(openai_auto_switch_settings, name, lambda value = value: value)
+    producer = FakeProducer(completion("Dawn light."))
+    generate(monkeypatch, producer, make_task(model = model))
+    assert producer.payload.model == model
+    assert not inference_routes._model_switch_allowed_for_request(producer.request)
 
 
 def test_a_task_allowed_to_load_its_model_lets_only_its_own_request_switch(monkeypatch):
@@ -5664,6 +5749,13 @@ def test_run_tools_code_results_are_saved_as_chat_saves_them(name, result, text,
     assert [file["name"] for file in row["files"]] == files and "folder" not in row
 
 
+def test_run_tools_a_table_is_saved_apart_from_the_text():
+    table = {"shape": [1, 1], "index": [""], "columns": ["a"], "dtypes": ["int64"], "rows": []}
+    result = f"   a\n0  1\n__TABLE__:{json.dumps(table)}\n__FOLDER__:2\n__FILES__:[]"
+    row = scheduler_module._tool_result("python", result, "chat-1")
+    assert (row["text"], row["table"], row["folder"]) == ("   a\n0  1", table, 2)
+
+
 def test_run_tools_a_failed_edit_stays_text():
     failed = "Error: no match\n__FOLDER__:1"
     assert scheduler_module._tool_result("edit_file", failed, "project-p") == "Error: no match"
@@ -5810,6 +5902,17 @@ def test_a_decoded_object_arguments_delta_does_not_fail_the_run():
     assert json.loads(reply.body)["choices"][0]["message"]["content"] == "Done."
 
 
+def test_a_fit_that_only_left_out_thoughts_does_not_rename_the_policy_of_the_cut():
+    merge = scheduler_module._merge_truncation
+    rolling = {"dropped_messages": 2, "boundary_messages": 2, "fits": True}
+    reset = {**rolling, "checkpoint": True}
+    thoughts = {**reset, "dropped_messages": 0}
+    assert "checkpoint" not in merge(rolling, thoughts)
+    assert "checkpoint" not in merge(thoughts, rolling)
+    assert merge(reset, thoughts)["checkpoint"] is True
+    assert merge(thoughts, thoughts)["checkpoint"] is True
+
+
 def test_scheduled_chat_keeps_reported_usage_separate_from_active_context(monkeypatch):
     from storage.profile_stats_db import compute_profile_stats, export_usage_csv
 
@@ -5842,3 +5945,28 @@ def test_scheduled_chat_keeps_reported_usage_separate_from_active_context(monkey
     assert compute_profile_stats()["totals"]["totalTokens"] == 100
     _, row = export_usage_csv().splitlines()
     assert row.endswith(f",chat,{answer.model},95,5,100,30")
+
+
+def test_scheduled_chat_counts_the_prompts_of_earlier_tool_passes(monkeypatch):
+    from storage.profile_stats_db import compute_profile_stats
+
+    _serving_llama(monkeypatch, reasoning = False)
+    usage = {
+        "prompt_tokens": 140,
+        "completion_tokens": 40,
+        "total_tokens": 180,
+        "context_tokens": 150,
+        "prompt_tokens_details": {"cached_tokens": 20},
+        "prior_tool_prompts": {"input": 100, "cached": 50},
+    }
+    task, run = claim_manual_run()
+    final = {"choices": [], "usage": usage}
+    stream = _local_stream(
+        _delta("Done."), "data: " + json.dumps(final) + "\n\n", "data: [DONE]\n\n"
+    )
+    answer = generate(monkeypatch, FakeProducer(stream), task)
+    thread_id = scheduler_module.save_chat(task, run, answer, 1_000, 2_000)
+    saved = studio_db.list_chat_messages(thread_id)[1]["metadata"]["contextUsage"]
+    assert (saved["promptTokens"], saved["contextTokens"]) == (140, 150)
+    totals = compute_profile_stats()["totals"]
+    assert (totals["totalTokens"], totals["promptTokens"]) == (280, 240)

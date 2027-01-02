@@ -95,6 +95,7 @@ import {
   useAvatarImageRetry,
   useAvatarImageUrl,
 } from "@/features/hub/catalog/owner-avatar";
+import { shareRows } from "@/features/hub/inventory/share-rows";
 import {
   checkpointQuantFormat,
   hasMlxCardTag,
@@ -285,6 +286,7 @@ import {
   PICKER_EDGE,
   PICKER_GAP,
   pickerDropOffset,
+  roomierSide,
   pickerMinHeight,
   pickerWidth,
   pickerZoomOut,
@@ -311,7 +313,6 @@ import {
   pickerAlignOffset,
   pickerSide,
   expandQuantFavorites,
-  favoritePinKey,
   quantUpdateCachePath,
   readBounded,
   repoSection,
@@ -336,6 +337,8 @@ interface Row extends PickerRow {
   partial?: boolean;
   resumable?: boolean;
   favoriteQuant?: string;
+  /** Every pin this favorite row stands for, in saved order. */
+  favoriteKeys?: string[];
   inventoryKey?: string;
   variant?: string;
 }
@@ -2032,7 +2035,8 @@ function pickerSource(
 export const ComposerModelPicker = memo(function ComposerModelPicker({
   side = "top",
   align = "end",
-}: { side?: "top" | "bottom"; align?: "start" | "end" }) {
+  gapAbove = PICKER_GAP,
+}: { side?: "top" | "bottom"; align?: "start" | "end"; gapAbove?: number }) {
   const t = useT();
   const rawSource = useComposerModelPickerSource();
   // Chat cannot load audio, so an audio pick opens its page; a ref, as routing needs inventory built later.
@@ -2058,6 +2062,9 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   );
   const browseOnly = source?.browseOnly === true;
   const hiddenIds = source?.hiddenIds;
+  const clearsTrigger = source?.clearsTrigger === true;
+  const onlyHere = source?.downloadsDisabled === true;
+  const first = source?.first;
   const runtimeCheckpoint = useChatRuntimeStore((s) => s.params.checkpoint);
   const runtimeVariant = useChatRuntimeStore((s) => s.activeGgufVariant);
   const runtimeLoading = useChatRuntimeStore((s) => s.modelLoading);
@@ -2076,6 +2083,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const chatModels = useChatRuntimeStore((s) => s.models);
   const pinned = usePinnedModelsStore((s) => s.pinned);
   const togglePinned = usePinnedModelsStore((s) => s.togglePinned);
+  const unpinKeys = usePinnedModelsStore((s) => s.unpinKeys);
   const unpinRepo = usePinnedModelsStore((s) => s.unpinRepo);
   const toggleRepoPinned = usePinnedModelsStore((s) => s.toggleRepoPinned);
   const pinnedConnected = usePinnedConnectedModelsStore((s) => s.pinned);
@@ -3190,11 +3198,15 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         label: t("composerModelPicker.tabs.favorites"),
         icon: glyph(StarIcon, "scale-[1.1]"),
       },
-      {
-        value: RECOMMENDED_TAB,
-        label: t("composerModelPicker.tabs.discover"),
-        icon: glyph(Navigation05Icon, "scale-[1.1]"),
-      },
+      ...(onlyHere
+        ? []
+        : [
+            {
+              value: RECOMMENDED_TAB,
+              label: t("composerModelPicker.tabs.discover"),
+              icon: glyph(Navigation05Icon, "scale-[1.1]"),
+            },
+          ]),
       {
         value: DEVICE_TAB,
         label: t("composerModelPicker.tabs.onDevice"),
@@ -3260,7 +3272,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       )
       .map(({ t }) => t);
     return [...pinned, ...movable];
-  }, [externalModels, makerTabs, connectionsOn, tabOrder, t]);
+  }, [externalModels, makerTabs, connectionsOn, onlyHere, tabOrder, t]);
   const moveTab = (from: string, to: TabDrop) => {
     const order = tabs.filter((t) => t.movable).map((t) => t.value);
     const at = order.indexOf(from);
@@ -3354,7 +3366,9 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
             : null) ??
           (chosen?.tab === RECOMMENDED_TAB ? DEVICE_TAB : chosen?.tab) ??
           DEVICE_TAB)
-        : RECOMMENDED_TAB);
+        : onlyHere
+          ? DEVICE_TAB
+          : RECOMMENDED_TAB);
   useEffect(() => {
     setOnRecommended(viewed === RECOMMENDED_TAB);
   }, [viewed]);
@@ -3363,9 +3377,9 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       if (row.kind === "external") {
         return pinnedConnected.includes(row.id) ? row.id : null;
       }
-      return favoritePinKey(pinned, row.id, row.favoriteQuant);
+      return row.favoriteKeys?.[0] ?? null;
     },
-    [pinned, pinnedConnected],
+    [pinnedConnected],
   );
   const [deviceSort, setDeviceSort] = useState<DeviceSort>("recent");
   const [deviceSortDesc, setDeviceSortDesc] = useState(DEVICE_SORT_DESC.recent);
@@ -3570,6 +3584,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     }
     return [];
   }, [foundRows, viewed, query, npuCatalog]);
+  // Each quant listing that lands rebuilds these; equal ones must not redraw.
+  const favoriteRows = useRef<Row[]>([]);
   const shownRows = useMemo(() => {
     const found = foundRows;
     if (listSections.length > 0) {
@@ -3592,11 +3608,23 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         ? pinned.length + pinnedConnected.indexOf(key ?? "")
         : pinned.indexOf(key ?? "");
     };
-    return expandQuantFavorites(found, pinned).sort(
-      (a, b) => rank(a) - rank(b),
+    const soleQuantOf = (row: Row) => {
+      const onDisk = deviceQuants.get(row.key) ?? NO_QUANTS;
+      return onDisk.length === 1 && !devicePartials.get(row.key)?.length
+        ? onDisk[0].quant
+        : null;
+    };
+    favoriteRows.current = shareRows(
+      favoriteRows.current,
+      expandQuantFavorites(found, pinned, soleQuantOf).sort(
+        (a, b) => rank(a) - rank(b),
+      ),
     );
+    return favoriteRows.current;
   }, [
     viewed,
+    deviceQuants,
+    devicePartials,
     favoriteKeyOf,
     pinned,
     pinnedConnected,
@@ -3618,14 +3646,10 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     scope: "composer-favorites",
     order: () => favoriteDragOrder(false),
     onDrop: (fromKey, drop) => {
-      const store = usePinnedModelsStore.getState();
-      const anchor = pinDropAnchor(store.pinned, fromKey, drop.key, drop.edge);
-      if (!anchor) {
-        return;
-      }
-      store.beginPinnedDrag();
-      store.movePinned(fromKey, anchor);
-      store.endPinnedDrag(true);
+      const moved = shownRows.find((row) => row.favoriteKeys?.[0] === fromKey);
+      usePinnedModelsStore
+        .getState()
+        .movePinnedKeys(moved?.favoriteKeys ?? [], drop.key, drop.edge);
     },
   });
   const connectedFavoriteDrag = usePinnedRowDrag({
@@ -3650,7 +3674,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       : reasoning.supportsReasoning ||
         reasoning.supportsPreserve ||
         reasoning.supportsFast);
-  const isExpanded = expanded || !chosenName || noThinking || smallScreen;
+  const isExpanded = expanded || !chosenName || noThinking || smallScreen || first !== undefined;
   const chosenIndex = useMemo(
     () => shownRows.findIndex((row) => row.id === chosen?.id),
     [shownRows, chosen?.id],
@@ -3723,7 +3747,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     !pane && Boolean(checkpoint && isExternalModelId(checkpoint));
   const chosenEjectable = chosenLoaded || chosenExternal;
   // A Compare pane ejects nothing, and the API page only once its load has settled.
-  const canEject = !pane || pane.loaded === true;
+  const canEject = !pane || pane.loaded === true || pane.ejectsAny === true;
   const eject = (row: Row) => {
     source?.eject(ejectTargetId(row, chosen?.id, servedId));
   };
@@ -4231,10 +4255,8 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       togglePinnedConnected(row.id);
       return;
     }
-    const pinnedKey = row.favoriteQuant ? favoriteKeyOf(row) : null;
-    if (pinnedKey) {
-      const at = pinnedKey.indexOf("::");
-      togglePinned(pinnedKey.slice(0, at), pinnedKey.slice(at + 2));
+    if (row.favoriteKeys) {
+      unpinKeys(row.favoriteKeys);
       return;
     }
     const target =
@@ -4279,7 +4301,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
   const dropsDown = openSide === "bottom";
   // Layout effect: the first painted frame must already have the measured offset.
   useLayoutEffect(() => {
-    if (!(open && dropsDown && panel)) {
+    if (!(open && dropsDown && panel) || clearsTrigger) {
       return;
     }
     const place = () => {
@@ -4298,7 +4320,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       observer.disconnect();
       window.removeEventListener("resize", place);
     };
-  }, [open, dropsDown, panel]);
+  }, [open, dropsDown, panel, clearsTrigger]);
   // The open-time rect is stale once the trigger moves or lays out late.
   useEffect(() => {
     const trigger = triggerRef.current;
@@ -4337,7 +4359,11 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       // Not in onOpenChange: the shortcut, tour and the Hub's Run open it from outside.
       const trigger = triggerRef.current;
       const rect = trigger?.getBoundingClientRect() ?? null;
-      setOpenSide(pickerSide(side, rect, window.innerHeight));
+      setOpenSide(
+        clearsTrigger
+          ? roomierSide(rect, window.innerHeight)
+          : pickerSide(side, rect, window.innerHeight),
+      );
       setDropOffset(PICKER_GAP);
       const scale = trigger
         ? Number.parseFloat(
@@ -4975,12 +5001,18 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     };
   };
 
+  const hasConnectedSettings = (row: Row) =>
+    source?.connectedSettings === undefined || source.connectedSettings?.id === row.id;
   const openConnectedSettings = (
     row: Row,
     view: "settings" | "info" = "settings",
   ) => {
     // The dialog sits outside the panel, which would take its clicks as a dismiss.
     setOpen(false);
+    if (view === "settings" && source?.connectedSettings) {
+      source.connectedSettings.open();
+      return;
+    }
     setConnectedSettings({ row, view });
   };
   // Not navigator.clipboard: undefined in the desktop shell and over plain HTTP.
@@ -5018,6 +5050,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     if (lora && trained && !isExportedGguf(row)) {
       return {
         title: t("composerModelPicker.dialogs.deleteFineTunedTitle"),
+        trainedPath: row.id,
         description: richText(t("composerModelPicker.dialogs.removeUndoable"), {
           model: <span className="font-medium text-foreground">{rowName(row)}</span>,
         }),
@@ -5190,7 +5223,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
     const actionClass =
       "opacity-0 transition-opacity group-hover/row:opacity-100 group-data-[active=true]/row:opacity-100 group-data-[current=true]/row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100";
     const rowActive = highlight && index === active;
-    const rowCurrent = isChosen || Boolean(row.loaded);
+    const rowCurrent = isChosen || (Boolean(row.loaded) && !pane?.ejectsAny);
     // No hover on a phone; the last row keeps its buttons for Shift+Tab.
     const allButtons = smallScreen || index === shownRows.length - 1;
     const rowEl = (
@@ -5552,18 +5585,22 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                         : undefined
                     }
                     items={[
-                      {
-                        key: "model-settings",
-                        label: t("composerModelPicker.row.modelSettings"),
-                        icon: (
-                          <HugeiconsIcon
-                            icon={Settings01Icon}
-                            strokeWidth={1.75}
-                            className="size-icon"
-                          />
-                        ),
-                        onSelect: () => openConnectedSettings(row),
-                      },
+                      ...(hasConnectedSettings(row)
+                        ? [
+                            {
+                              key: "model-settings",
+                              label: t("composerModelPicker.row.modelSettings"),
+                              icon: (
+                                <HugeiconsIcon
+                                  icon={Settings01Icon}
+                                  strokeWidth={1.75}
+                                  className="size-icon"
+                                />
+                              ),
+                              onSelect: () => openConnectedSettings(row),
+                            },
+                          ]
+                        : []),
                       {
                         key: "model-info",
                         label: t("composerModelPicker.row.modelInfo"),
@@ -5593,13 +5630,15 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                     iconClassName="composer-row-dots"
                     contentClassName="composer-row-menu"
                   />
-                  <ModelLoadSettingsAction
-                    ariaLabel={t("composerModelPicker.row.settingsFor", { name: row.label })}
-                    tooltip={t("composerModelPicker.row.modelSettings")}
-                    onConfigure={() => openConnectedSettings(row)}
-                    className={cn(ACTION_ROUND, actionClass, TOUCH_IN_MENU)}
-                    iconClassName="composer-row-icon"
-                  />
+                  {hasConnectedSettings(row) ? (
+                    <ModelLoadSettingsAction
+                      ariaLabel={t("composerModelPicker.row.settingsFor", { name: row.label })}
+                      tooltip={t("composerModelPicker.row.modelSettings")}
+                      onConfigure={() => openConnectedSettings(row)}
+                      className={cn(ACTION_ROUND, actionClass, TOUCH_IN_MENU)}
+                      iconClassName="composer-row-icon"
+                    />
+                  ) : null}
                 </>
               ) : null}
               {canStar ? (
@@ -6498,7 +6537,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                   {chipVariant}
                 </span>
               ) : null}
-              {(chipName || modelLoading || pending) && !pane ? null : (
+              {(pane ? pane.chevron === false : chipName || modelLoading || pending) ? null : (
                 <HugeiconsIcon
                   icon={ChevronDownStandardIcon}
                   strokeWidth={1.75}
@@ -6534,7 +6573,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         align={align}
         alignOffset={alignOffset}
         ref={setPanel}
-        sideOffset={dropsDown ? dropOffset : PICKER_GAP}
+        sideOffset={dropsDown ? dropOffset : gapAbove}
         data-composer-model-picker=""
         style={
           {
@@ -6565,7 +6604,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         className={cn(
           monoIcons && "picker-mono",
           "unsloth-plus-menu composer-model-picker relative w-(--composer-picker-w) gap-0 overflow-hidden p-2",
-          openSide !== "bottom" &&
+          (openSide !== "bottom" || clearsTrigger) &&
             "[--picker-floor:var(--radix-popover-content-available-height)]",
           configTarget || isExpanded
             ? "h-(--composer-picker-min-h) max-h-[var(--picker-floor,calc(100dvh-16px))]"
@@ -6664,7 +6703,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                   />
                 ))}
               </div>
-              {(!pane || pane.loaded) &&
+              {canEject &&
               (chosenEjectable || loadedModels.length > 0) &&
               !pending &&
               !modelLoading ? (
@@ -6980,6 +7019,23 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
                 </Hint>
               ) : null}
             </div>
+            {first && !query ? (
+              <button
+                type="button"
+                aria-pressed={first.selected}
+                onClick={() => {
+                  setOpen(false);
+                  first.onPick();
+                }}
+                className={cn(
+                  "mt-2 flex h-[calc(32px*var(--ui-space-scale,1))] shrink-0 cursor-pointer items-center rounded-full px-3 text-left text-ui-14 transition-colors hover:bg-sidebar-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring max-md:h-10",
+                  first.selected && CURRENT_ROW_BG,
+                )}
+                data-picker-first=""
+              >
+                <span className="min-w-0 truncate">{first.label}</span>
+              </button>
+            ) : null}
             <ButtonsInPortions
               list={listRef}
               listKey={`${viewed}:${query}`}
