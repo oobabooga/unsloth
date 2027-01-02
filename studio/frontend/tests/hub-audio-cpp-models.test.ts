@@ -68,6 +68,19 @@ test("Separate keeps only matching Hub models as the parameter limit changes", (
   assert.deepEqual(visible(), [small.id, large.id]);
 });
 
+test("a ModelScope model with its task only in the tags stays under the linked tool", () => {
+  const whisper = {
+    id: "openai-mirror/whisper-small",
+    tags: ["transformers", "audio", "automatic-speech-recognition"],
+  };
+  assert.equal(resultServesTool(whisper, "transcribe", CATALOG), true);
+  assert.equal(resultServesTool(whisper, "separate", CATALOG), false);
+  assert.equal(
+    resultServesTool({ ...whisper, pipelineTag: "text-to-speech" }, "transcribe", CATALOG),
+    false,
+  );
+});
+
 test("Discover lists audio.cpp's models by name, by tool, and never one Unsloth cannot run", () => {
   const all = { query: "", tool: null };
   assert.deepEqual(ids(audioCppResults(LISTED, [], all)), ids([KOKORO, DEMUCS, DENOISE]));

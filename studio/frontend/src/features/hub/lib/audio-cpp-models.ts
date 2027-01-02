@@ -71,7 +71,9 @@ export function resultServesTool(
   tool: AudioTool,
   catalog: AudioCppCatalog,
 ): boolean {
-  return servesTool({ id, task: pipelineTag, tags }, tool, catalog);
+  const serves = (task?: string) => servesTool({ id, task, tags }, tool, catalog);
+  // ModelScope often names the task only in the tags.
+  return serves(pipelineTag) || (!pipelineTag && tags?.some(serves) === true);
 }
 
 export function audioCppUnknown(
